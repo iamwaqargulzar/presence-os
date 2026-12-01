@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-11-25 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-01 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -968,6 +968,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Owner delegation, 2026-12-01: for the R0 pull requests built overnight on 2026-12-01, the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that night; afterwards only the owner adds the label again.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
@@ -8772,6 +8773,10 @@ No independent review. The owner reviews the protected files before adding the l
 
 ## Cost/tokens/cache
 Not measured. CI runs on free standard runners (public repository); one run takes about 2 minutes.
+
+## Fixed after the first parallel runs
+- `make scan-secrets` scanned every fetched branch, so one pull request failed on another branch's commit. It now scans only `HEAD`'s history.
+- The gitleaks container could not read a git worktree's `.git` file, so the pre-commit hook and the self-test failed inside worktrees. The shared `.git` directory is now mounted as well. Checked: a seeded credential in a worktree is rejected.
 
 ## Known limitations
 - `uv audit` is experimental.
