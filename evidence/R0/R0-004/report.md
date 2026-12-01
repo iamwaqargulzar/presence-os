@@ -9,8 +9,8 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
 - Reasoning: default for the session.
 - Task/spec hash: sha256 `d149b69d1c5ad353d2d8fb34bc755ac036e3f886afbc5e5177353e56e6df508a` of `specs/R0/R0-004-identity-kernel.md` (revision 3).
-- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 and 0002). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
-- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) and 0002 (grants on Django session and allauth tables). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
+- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 to 0003). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
+- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) 0002 (grants on Django session and allauth tables) and 0003 (`invitation.expires_at`). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
 - Rollback: revert the branch; R0 has no production data.
 
 ## What was built
@@ -24,8 +24,8 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 |---|---|
 | no endpoint accepts a password | yes: password URLs return 404, the login form authenticates nobody, the database refuses a usable hash (tested) |
 | uninvited Google account creates no user, session or tenant-visible record | yes, tested (also for an unverified email) |
-| recycled email on a different Google subject inherits nothing | yes, tested |
-| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left |
+| recycled email on a different Google subject inherits nothing | yes, tested; an unused invitation expires (7 days, 1 for operator; tested); a signed-in person cannot link a second Google account (tested) |
+| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left; the last owner cannot be removed (tested) |
 | person operates individual and company profiles; sees only their own memberships | yes, tested |
 | profile switch audited; switch to a profile without membership denied | yes, tested |
 | tenant lifecycle base states | yes; R0 reaches PROVISIONING → ACTIVE, other moves validated (tested) |
@@ -50,12 +50,21 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 - Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
 
 ## Reviewer
-**Independent review of the authentication and context-resolution code is pending.** The spec's definition of done requires it before merge. Points for the reviewer: the pointer design (ADR-0039 decision 6), the internal allauth rate-limit call, `InvitationOnlyAdapter`, `ActingContextMiddleware` and `accept_invitations`.
+Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR; the fixes have not been re-reviewed.
+
+| Finding | Fix | Test |
+|---|---|---|
+| F1 major: the connect flow links a second Google subject to a signed-in person | adapter refuses every process except login; only the allauth routes in use are mounted (no connections page, no social signup) | `test_connect_cannot_link_a_second_google_account` |
+| F2 minor: invitations never expire | `Invitation.expires_at` (7 days, 1 day for operator), filtered in `_pending`, returned by the invite endpoint; expired pointers deleted | `test_expired_invitation_is_refused`, `test_last_owner_cannot_be_removed` (response field) |
+| F3 minor: the last owner can be removed | 409 `last_owner`, owner rows locked with `select_for_update` | `test_last_owner_cannot_be_removed` |
+| F4 minor: provider error text in audit | only allauth's error codes are logged, anything else as `other` | `test_provider_error_text_is_not_audited` |
+| N2 nit: sign-up race leaves a person row | new person, social account and acceptance in one transaction; rolled back and denied when nothing was accepted | `test_invitation_revoked_during_sign_in_leaves_nothing` |
+| N1 nit: rate limit keys on `REMOTE_ADDR` | follow-up: set `ALLAUTH_TRUSTED_PROXY_COUNT` with the proxy and shared cache (R0-007/R0-008) | — |
+| N3 nit: revoke filters on the acting profile | follow-up: fails safe; noted in the person-profile model doc for multi-profile tenants | — |
 
 ## Shortcuts (marked `shortcut:` in code)
 - Audit is a structured log line until R0-006 merges; then `append_audit` inside the operation's transaction.
 - Rate limit uses allauth's internal API (pinned at 65.22.1) and Django's local-memory cache, so each worker counts alone until a shared cache exists.
-- An invitation revoked between the two adapter steps leaves a person with no access; the middleware signs them out on the next request.
 - Membership pointers are not removed with the membership (harmless, one empty query).
 - Two concurrent sign-ins for the same address can race on deleting an invitation pointer; the worst case is a leftover pointer.
 

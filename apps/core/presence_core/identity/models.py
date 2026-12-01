@@ -5,11 +5,20 @@ Every other table here is a tenant table under row-level security (migration 000
 """
 
 import uuid
+from datetime import datetime, timedelta
 
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.utils import timezone
+
+INVITATION_LIFETIME = timedelta(days=7)
+OPERATOR_INVITATION_LIFETIME = timedelta(days=1)
+
+
+def invitation_expiry() -> datetime:
+    return timezone.now() + INVITATION_LIFETIME
 
 
 class Person(AbstractBaseUser):
@@ -147,6 +156,8 @@ class Invitation(models.Model):
     accepted_by = models.ForeignKey(Person, null=True, blank=True, on_delete=models.SET_NULL)
     accepted_at = models.DateTimeField(null=True, blank=True)
     revoked_at = models.DateTimeField(null=True, blank=True)
+    # An unused invitation must not outlive its address's holder (a reassigned or re-registered address).
+    expires_at = models.DateTimeField(default=invitation_expiry)
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
 

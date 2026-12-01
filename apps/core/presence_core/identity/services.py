@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from presence_core.identity.audit import AuditEvent, emit_audit
 from presence_core.identity.models import (
+    OPERATOR_INVITATION_LIFETIME,
     Invitation,
     InvitedEmail,
     Membership,
@@ -72,15 +73,18 @@ def create_tenant(
 def invite(tenant_id: UUID, profile_id: UUID, email: str, role: str, grants_operator: bool = False) -> Invitation:
     """Create a pending invitation; call inside tenant_context(tenant_id)."""
     email = email.lower()
-    invitation = Invitation.objects.create(
+    invitation = Invitation(
         tenant_id=tenant_id, profile_id=profile_id, email=email, role=role, grants_operator=grants_operator
     )
+    if grants_operator:
+        invitation.expires_at = timezone.now() + OPERATOR_INVITATION_LIFETIME
+    invitation.save()
     InvitedEmail.objects.get_or_create(email=email, tenant_ref=tenant_id)
     return invitation
 
 
 def _pending(email: str) -> QuerySet[Invitation]:
-    return Invitation.objects.filter(email=email, accepted_by=None, revoked_at=None)
+    return Invitation.objects.filter(email=email, accepted_by=None, revoked_at=None, expires_at__gt=timezone.now())
 
 
 def _invited_tenants(email: str) -> list[UUID]:
@@ -92,6 +96,7 @@ def has_pending_invitation(email: str) -> bool:
         with tenant_context(tenant_id):
             if _pending(email).exists():
                 return True
+            InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()  # expired: nothing left to find
     return False
 
 
@@ -129,6 +134,6 @@ def accept_invitations(person: Person, email: str) -> int:
                     )
                 )
                 accepted += 1
-            if not _pending(email).exists():  # accepted or revoked: the pointer has nothing left to find
+            if not _pending(email).exists():  # accepted, revoked or expired: the pointer has nothing left to find
                 InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()
     return accepted

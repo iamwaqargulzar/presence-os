@@ -11,6 +11,8 @@ from allauth.core.exceptions import ImmediateHttpResponse
 from allauth.core.internal import ratelimit
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 from allauth.socialaccount.models import SocialLogin
+from allauth.socialaccount.providers.base.constants import AuthError, AuthProcess
+from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 
 from presence_core.identity.audit import AuditEvent, emit_audit
@@ -40,6 +42,8 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
     def pre_social_login(self, request: HttpRequest, sociallogin: SocialLogin) -> None:
         if not consume_sign_in_attempt(request):
             deny(request, "rate_limited", status=429)
+        if sociallogin.state.get("process") != AuthProcess.LOGIN:
+            deny(request, "connect_disabled")  # one Google subject per person (ADR-0039); no linking or redirect flow
         email = verified_email(sociallogin)
         if sociallogin.is_existing:
             person: Person = sociallogin.user
@@ -60,10 +64,15 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
         return person
 
     def save_user(self, request: HttpRequest, sociallogin: SocialLogin, form: Any = None) -> Person:
-        person: Person = super().save_user(request, sociallogin, form)
-        # shortcut: an invitation revoked between pre_social_login and here leaves a person with no access; the
-        # acting-context middleware then signs them out. Wrap the signup in one transaction if that matters.
-        accept_invitations(person, verified_email(sociallogin))
+        # One transaction: if the invitation was revoked since pre_social_login, the new person and social account
+        # are rolled back and nothing is left behind.
+        with transaction.atomic():
+            person: Person = super().save_user(request, sociallogin, form)
+            accepted = accept_invitations(person, verified_email(sociallogin))
+            if not accepted:
+                transaction.set_rollback(True)
+        if not accepted:
+            deny(request, "not_invited")  # outside the rollback, so the session flush sticks
         return person
 
     def on_authentication_error(
@@ -75,6 +84,6 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
         extra_context: Any = None,
     ) -> None:
         consume_sign_in_attempt(request)
-        emit_audit(
-            AuditEvent(action="auth.login_failed", result="error", actor="anonymous", detail={"error": str(error)})
-        )
+        # Provider-supplied text never reaches the audit stream; only allauth's own error codes do.
+        code = error if error in (AuthError.UNKNOWN, AuthError.CANCELLED, AuthError.DENIED) else "other"
+        emit_audit(AuditEvent(action="auth.login_failed", result="error", actor="anonymous", detail={"error": code}))

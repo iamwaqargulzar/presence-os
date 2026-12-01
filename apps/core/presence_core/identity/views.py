@@ -170,7 +170,10 @@ def invite(request: HttpRequest, acting: Acting) -> JsonResponse:
     with tenant_context(acting.tenant_id):
         invitation = invite_person(acting.tenant_id, acting.profile_id, email, role)
         _audit_membership(acting, "invited", role=role)
-    return JsonResponse({"invitation_id": str(invitation.id), "version": invitation.version}, status=201)
+    return JsonResponse(
+        {"invitation_id": str(invitation.id), "version": invitation.version, "expires_at": invitation.expires_at},
+        status=201,
+    )
 
 
 def _version(request: HttpRequest) -> int | None:
@@ -207,8 +210,13 @@ def remove_membership(request: HttpRequest, acting: Acting, membership_id: UUID)
         found = target.first()
         if found is None:
             return _error("not_found", 404)
-        if found.role == Role.OWNER and acting.role != Role.OWNER:
-            return _error("forbidden", 403)
+        if found.role == Role.OWNER:
+            if acting.role != Role.OWNER:
+                return _error("forbidden", 403)
+            # Locked so two concurrent removals cannot both pass; a profile always keeps an owner.
+            owners = Membership.objects.select_for_update().filter(profile_id=acting.profile_id, role=Role.OWNER)
+            if len(owners) <= 1:
+                return _error("last_owner", 409)
         if not target.filter(version=version).delete()[0]:
             return _error("version_conflict", 409)
         _audit_membership(acting, "removed", role=found.role)

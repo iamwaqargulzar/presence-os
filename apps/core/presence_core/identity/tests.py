@@ -2,6 +2,7 @@
 
 import json
 import time
+from datetime import timedelta
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -16,6 +17,7 @@ from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import DatabaseError, IntegrityError, connections
 from django.test import Client, RequestFactory, SimpleTestCase, override_settings, tag
+from django.utils import timezone
 
 from presence_core.identity.adapter import InvitationOnlyAdapter
 from presence_core.identity.backends import GoogleOnlyBackend
@@ -153,8 +155,8 @@ class IdentityTestCase(TenantIsolationTestCase):
     def setUp(self) -> None:
         cache.clear()  # rate-limit counters
 
-    def google_login(self, client: Client, sub: str, email: str, verified: bool = True) -> Any:
-        start = client.post("/accounts/google/login/")
+    def google_login(self, client: Client, sub: str, email: str, verified: bool = True, process: str = "login") -> Any:
+        start = client.post("/accounts/google/login/", {"process": process})
         self.assertEqual(start.status_code, 302)
         state = parse_qs(urlparse(start["Location"]).query)["state"][0]
         now = int(time.time())
@@ -263,6 +265,49 @@ class GoogleSignInTests(IdentityTestCase):
         self.assertEqual(self.audit_actions(logs), ["auth.login_failed"])
         self.assertEqual(Person.objects.count(), 0)
 
+    def test_connect_cannot_link_a_second_google_account(self) -> None:
+        create_tenant(name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t")
+        create_tenant(name="Other", kind=ProfileKind.COMPANY, owner_email="second@example.com", actor="t")
+        client = self.signed_in("sub-owner", "owner@example.com")
+        with self.assertLogs("presence.audit") as logs:
+            response = self.google_login(client, "sub-second", "second@example.com", process="connect")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.audit_actions(logs), ["auth.login_failed"])
+        self.assertEqual(logs.records[0].fields["audit"]["detail"], {"reason": "connect_disabled"})  # type: ignore[attr-defined]
+        self.assertEqual(list(SocialAccount.objects.values_list("uid", flat=True)), ["sub-owner"])
+        self.assertTrue(has_pending_invitation("second@example.com"))  # the second invitation was not taken
+        self.assertEqual(Client().get("/accounts/3rdparty/").status_code, 404)  # no connections page at all
+        self.assertEqual(Client().get("/accounts/3rdparty/signup/").status_code, 404)
+
+    def test_expired_invitation_is_refused(self) -> None:
+        _, _, invitation = create_tenant(
+            name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t"
+        )
+        self.assertGreater(invitation.expires_at, timezone.now() + timedelta(days=6))
+        with tenant_context(invitation.tenant_id):
+            Invitation.objects.filter(pk=invitation.pk).update(expires_at=timezone.now())
+        with self.assertLogs("presence.audit") as logs:
+            response = self.google_login(Client(), "sub-owner", "owner@example.com")
+        self.assert_denied_leaves_nothing(response, logs)
+        self.assertFalse(InvitedEmail.objects.exists())  # the expired pointer is gone
+
+    def test_invitation_revoked_during_sign_in_leaves_nothing(self) -> None:
+        # pre_social_login saw an invitation, but it is gone by save_user: the new person is rolled back.
+        with (
+            patch("presence_core.identity.adapter.has_pending_invitation", return_value=True),
+            self.assertLogs("presence.audit") as logs,
+        ):
+            response = self.google_login(Client(), "sub-late", "late@example.com")
+        self.assert_denied_leaves_nothing(response, logs)
+
+    def test_provider_error_text_is_not_audited(self) -> None:
+        request = RequestFactory().get("/accounts/google/login/callback/")
+        adapter = InvitationOnlyAdapter()
+        for error, logged in (("cancelled", "cancelled"), ("<script>secret text from provider", "other")):
+            with self.subTest(error), self.assertLogs("presence.audit") as logs:
+                adapter.on_authentication_error(request, None, error=error)
+            self.assertEqual(logs.records[0].fields["audit"]["detail"], {"error": logged})  # type: ignore[attr-defined]
+
 
 class PasswordLoginDisabledTests(IdentityTestCase):
     def test_no_password_endpoint_exists(self) -> None:
@@ -347,6 +392,22 @@ class MembershipChangeTests(IdentityTestCase):
         self.assertEqual(owner.post(revoke_url, {"version": 1}, "application/json").status_code, 200)
         self.assertEqual(owner.post(revoke_url, {"version": 2}, "application/json").status_code, 404)
         self.assertEqual(self.google_login(Client(), "sub-late", "late@example.com").status_code, 403)
+
+    def test_last_owner_cannot_be_removed(self) -> None:
+        create_tenant(name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t")
+        owner = self.signed_in("sub-owner", "owner@example.com")
+        own_id = owner.get("/api/context").json()["acting"]["membership_id"]
+        remove = f"/api/memberships/{own_id}/remove"
+        self.assertEqual(owner.post(remove, {"version": 1}, "application/json").json()["error"], "last_owner")
+        invited = owner.post("/api/invitations", {"email": "co@example.com", "role": "OWNER"}, "application/json")
+        self.assertIn("expires_at", invited.json())
+        co_owner = self.signed_in("sub-co", "co@example.com")
+        co_id = co_owner.get("/api/context").json()["acting"]["membership_id"]
+        self.assertEqual(
+            owner.post(f"/api/memberships/{co_id}/remove", {"version": 1}, "application/json").status_code, 200
+        )
+        self.assertEqual(owner.post(remove, {"version": 1}, "application/json").status_code, 409)
+        self.assertEqual(owner.get("/api/context").json()["acting"]["role"], Role.OWNER)
 
     def test_only_managers_invite_and_only_owners_invite_owners(self) -> None:
         create_tenant(name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t")
