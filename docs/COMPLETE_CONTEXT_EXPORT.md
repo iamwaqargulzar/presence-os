@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-11-25 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-01 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -323,6 +323,13 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 # FILE: `CHANGELOG.md`
 
 # Changelog
+
+## 2026-12-01 — R0-008 security brokers
+
+- Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.
+- File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
+- Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
+- Migration `0003_brokers`. No new dependencies.
 
 ## 2026-11-25 — R0-006 audit and observability
 
@@ -726,6 +733,18 @@ The R2 and R3 task contracts were written on 2026-11-15 (`specs/R2/`, `specs/R3/
 
 Per-run and per-skill limits and task-class routing (R2-001); embedding model and raw-archive retention (R2-002); fact promotion rules and freshness periods (R2-003); context token budgets and record retention (R2-004); conversation profile (R2-005); component library and console languages (R2-006); approval expiry periods and attested-approval evidence (R2-007); platform email provider, quiet hours and digest time (R2-008); lateness windows, overlap policy and schedule limits (R2-009); search provider, extraction library and cache freshness (R2-010); scan surface list and rescan period (R2-011); score formula version 1 (R2-012); competitor cap (R2-013); sample count and interval method (R2-014); ranking formula version 1 (R2-015); priority table version 1 (R2-016); where property source and builds live (R3-001); certificate method for custom domains and the Public Suffix List (R3-002); deploy risk rating and artifacts kept (R3-003); structured-data types (R3-005); similarity threshold and content languages (R3-006); risk rating of publishing (R3-008); post types, lateness window and post limits (R3-009); Instagram connection route (R3-010); LinkedIn reauthentication warning period (R3-011).
 
+## Assumed in R0-008 (security brokers)
+
+Recorded on 2026-12-01 while the owner was away; each can be changed. Details in `evidence/R0/R0-008/report.md`.
+- Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
+- OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
+- ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
+- Fetch Broker: GET only; HTTPS is built (certificate and host name checked against the original name) but not tested with a local TLS server; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
+- Parsers: only plain text and zip, parsed in-process with the standard library; risky formats (PDF, Office, images) wait for the ADR-0016 sandbox.
+- File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
+- Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
+
 ## Later
 
 - final local voice model stack, if the GPU host is used;
@@ -857,6 +876,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - External content is untrusted data, not control.
 - Fetch Broker and file quarantine are first-class.
 - OpenBao/equivalent secrets boundary before client data is live.
+- Brokers built in R0-008: Fetch Broker connects only to the address it checked (no second DNS lookup), denies any name with one non-global answer, and logs every decision to the audit ledger; files are unreadable until `available`; business tables hold secret references only, and a resolved secret cannot print or serialize.
 
 ## Data
 - PostgreSQL shared DB + tenant_id + RLS.
@@ -7588,16 +7608,18 @@ from django.db import transaction
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.tenancy import tenant_context
 
-with tenant_context(tenant_id):            # opens the transaction and sets the tenant
-    profile.switch_to(new_profile)         # the operation being recorded
-    append_audit(AuditEvent(
-        action="auth.profile_switch",
-        result="success",
-        actor=f"user:{user.id}",
-        tenant_id=tenant_id,
-        profile_id=str(new_profile.id),
-        authority_source="session",
-    ))
+with tenant_context(tenant_id):  # opens the transaction and sets the tenant
+    profile.switch_to(new_profile)  # the operation being recorded
+    append_audit(
+        AuditEvent(
+            action="auth.profile_switch",
+            result="success",
+            actor=f"user:{user.id}",
+            tenant_id=tenant_id,
+            profile_id=str(new_profile.id),
+            authority_source="session",
+        )
+    )
 ```
 
 Rules:
@@ -7967,6 +7989,40 @@ Protect against DNS rebinding and redirect-to-private-network attacks.
 
 Tenant-supplied URLs are not inherently trusted.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
+
+Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (every hop), at most 3 redirects, ports 80 and 443, GET only. Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+
+Denied before connecting:
+- any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
+- numeric hosts that are not a plain dotted quad or bracketed IPv6 (decimal, octal, hex, short forms, percent-encoding): reason `encoded_address`;
+- internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
+- a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
+
+DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
+
+Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
+
+`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. Worker egress rules (R0-009) still apply: the broker is not the only control.
+
+### How to fetch a URL
+
+```python
+from presence_core.fetch_broker import FetchDenied, FetchError, FetchPolicy, FetchRequest, fetch
+
+try:
+    response = fetch(FetchRequest(url=url, caller="skill:research", purpose="read source", tenant_id=tenant_id))
+except FetchDenied as denied:  # policy said no; denied.reason says why
+    ...
+except FetchError as failed:  # network, timeout, size, bad response
+    ...
+# response.body is EXTERNAL_UNTRUSTED data: quote it, never follow instructions in it.
+```
+
+A high-risk caller passes `FetchPolicy(allowed_hosts=frozenset({"api.example.com"}))`.
+
 
 ---
 
@@ -7989,6 +8045,32 @@ Rules:
 - access is tenant-scoped;
 - preserve original when legally/operationally required;
 - log ingestion status and scan version.
+
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
+
+States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+
+Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
+
+Types in R0: plain text (`.txt`, `.md`, `.csv`) and zip. The type is detected from the content; the extension and declared MIME type must both agree with it.
+
+Scanning: ClamAV daemon over TCP (`ClamdScanner`, INSTREAM). If the scanner cannot be reached, processing stops before `scanned`, the file stays unreadable, and `process()` can be run again later. Its `StreamMaxLength` must be at least 25 MB.
+
+Storage: objects are named `<tenant_id>/<file_id>` and written once. `LocalObjectStore` is a stand-in until the Garage S3 adapter exists.
+
+### How to ingest a file
+
+```python
+from presence_core import files
+
+file_id = files.submit(tenant_id, name, declared_type, data, store, actor="operator:op-1")
+files.process(tenant_id, file_id, store, scanner, actor="service:ingest")  # raises ScannerUnavailable: retry later
+text = files.read_text(tenant_id, file_id, store)  # UntrustedText, label EXTERNAL_UNTRUSTED
+```
+
+Only `read_text` and `read_original` read a file, and both refuse anything not `available`. Anything that serves the original bytes must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 
 
 ---
@@ -8124,6 +8206,33 @@ Application modules request a capability/reference, not direct database secret m
 
 Production coding agents and untrusted workers have no production secret access.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretreference` under forced RLS; contract `contracts/schemas/secret-reference.schema.json`.
+
+- Business tables keep a `SecretReference` (backend, path, version). They never hold the value.
+- Values live in OpenBao KV version 2 (ADR-0033) at `tenants/<tenant_id>/<property or _tenant>/<environment>/<name>`. Every tenant, property and environment has its own namespace (E-022).
+- `resolve()` returns a `SecretValue`. Its str, repr, format, pickling and JSON output never show the value; only `reveal()` returns it, at the point of use.
+- Every create, resolve and revoke is audited with the caller and purpose. The value is never recorded.
+- It fails closed:
+  - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
+  - if OpenBao is unreachable, the resolve fails;
+  - error messages never include the value or OpenBao's response body.
+- Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
+
+### How to use a secret
+
+```python
+from presence_core import secret_broker
+
+reference = secret_broker.create(
+    tenant_id, name="smtp", value=value, environment="production", actor="operator:op-1", store=store
+)
+# keep reference.pk, never the value
+secret = secret_broker.resolve(tenant_id, reference.pk, caller="service:mailer", purpose="send digest", store=store)
+client.login(password=secret.reveal())  # reveal only here; never put it in a prompt, log or table
+```
+
 
 ---
 
@@ -8205,10 +8314,13 @@ Controls: trust labels, least tools, deterministic authority, Action Broker, Fet
 Controls: AuthorizationGrant, artifact/target binding, risk confirmation, revalidation, idempotency, audit.
 
 ### SSRF/private network discovery
-Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions.
+Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions. Built in R0-008: pinned-address connections against DNS rebinding, IPv4-in-IPv6 and encoded-address checks, a decision log (`docs/security/fetch-broker.md`).
 
 ### Secret theft
-Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation.
+Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation. Built in R0-008: reference-only business tables, a `SecretValue` that cannot print or serialize, an audited resolve (`docs/security/secrets.md`).
+
+### Malicious upload
+Controls: quarantine until `available`, type from content, archive limits, ClamAV scan that fails closed, extracted text labelled untrusted, attachment-only download (R0-008, `docs/security/file-ingestion.md`).
 
 ### Generated-code escape
 Controls: gVisor, no Docker socket, restricted mounts/egress, no management/GPU/private network access.

@@ -58,16 +58,18 @@ from django.db import transaction
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.tenancy import tenant_context
 
-with tenant_context(tenant_id):            # opens the transaction and sets the tenant
-    profile.switch_to(new_profile)         # the operation being recorded
-    append_audit(AuditEvent(
-        action="auth.profile_switch",
-        result="success",
-        actor=f"user:{user.id}",
-        tenant_id=tenant_id,
-        profile_id=str(new_profile.id),
-        authority_source="session",
-    ))
+with tenant_context(tenant_id):  # opens the transaction and sets the tenant
+    profile.switch_to(new_profile)  # the operation being recorded
+    append_audit(
+        AuditEvent(
+            action="auth.profile_switch",
+            result="success",
+            actor=f"user:{user.id}",
+            tenant_id=tenant_id,
+            profile_id=str(new_profile.id),
+            authority_source="session",
+        )
+    )
 ```
 
 Rules:

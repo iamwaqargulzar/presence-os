@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-01 — R0-008 security brokers
+
+- Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.
+- File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
+- Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
+- Migration `0003_brokers`. No new dependencies.
+
 ## 2026-11-25 — R0-006 audit and observability
 
 - Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.

@@ -34,6 +34,7 @@
 - External content is untrusted data, not control.
 - Fetch Broker and file quarantine are first-class.
 - OpenBao/equivalent secrets boundary before client data is live.
+- Brokers built in R0-008: Fetch Broker connects only to the address it checked (no second DNS lookup), denies any name with one non-global answer, and logs every decision to the audit ledger; files are unreadable until `available`; business tables hold secret references only, and a resolved secret cannot print or serialize.
 
 ## Data
 - PostgreSQL shared DB + tenant_id + RLS.

@@ -40,6 +40,10 @@ DATABASES: dict[str, Any] = {
 }
 DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 
+# Fetch Broker: extra blocked ranges (comma-separated CIDRs) beyond the built-in non-public ones, such as the home's
+# own public address. Docs: docs/security/fetch-broker.md.
+PRESENCE_FETCH_DENY_NETWORKS = os.environ.get("PRESENCE_FETCH_DENY_NETWORKS", "")
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 
