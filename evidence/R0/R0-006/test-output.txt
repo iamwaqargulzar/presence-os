@@ -1,18 +1,47 @@
-test_log_line_redacts_message_fields_and_exceptions (presence_core.tests.RedactionTests.test_log_line_redacts_message_fields_and_exceptions) ... ok
-test_ordinary_values_are_kept (presence_core.tests.RedactionTests.test_ordinary_values_are_kept) ... ok
 test_context_ids_reach_log_lines_and_end_with_the_block (presence_core.tests.CorrelationTests.test_context_ids_reach_log_lines_and_end_with_the_block) ... ok
-test_continues_valid_incoming_trace (presence_core.tests.CorrelationTests.test_continues_valid_incoming_trace) ... {"ts": "2026-11-25T12:54:42+0000", "level": "INFO", "logger": "presence.request", "msg": "request", "request_id": "6c17eb65cc984adfaf953803436ee444", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "method": "GET", "path": "/healthz", "status": 200, "duration_ms": 0.2}
-test_replaces_missing_or_invalid_trace (presence_core.tests.CorrelationTests.test_replaces_missing_or_invalid_trace) ... {"ts": "2026-11-25T12:54:42+0000", "level": "INFO", "logger": "presence.request", "msg": "request", "request_id": "570a2dbb08914286868d9747b97ace1d", "trace_id": "22aabdd068656eb6ed11adba77143826", "method": "GET", "path": "/healthz", "status": 200, "duration_ms": 0.1}
-Ran 5 tests in 0.004s
+test_continues_valid_incoming_trace (presence_core.tests.CorrelationTests.test_continues_valid_incoming_trace) ... ok (log line omitted)
+test_replaces_missing_or_invalid_trace (presence_core.tests.CorrelationTests.test_replaces_missing_or_invalid_trace) ... ok (log line omitted)
+test_health_rejects_writes (presence_core.tests.HealthTests.test_health_rejects_writes) ... ok (log line omitted)
+test_health_responds_ok_with_nothing_else (presence_core.tests.HealthTests.test_health_responds_ok_with_nothing_else) ... ok (log line omitted)
+test_alias_exists_only_when_the_migrator_password_is_set (presence_core.tests.MigratorSeparationTests.test_alias_exists_only_when_the_migrator_password_is_set) ... ok
+test_migrate_and_test_jobs_may_hold_the_migrator_alias (presence_core.tests.MigratorSeparationTests.test_migrate_and_test_jobs_may_hold_the_migrator_alias) ... ok
+test_no_runtime_code_uses_the_migrator_or_sets_the_tenant (presence_core.tests.MigratorSeparationTests.test_no_runtime_code_uses_the_migrator_or_sets_the_tenant) ... ok
+test_runtime_process_with_migrator_alias_refuses_to_start (presence_core.tests.MigratorSeparationTests.test_runtime_process_with_migrator_alias_refuses_to_start) ... ok
+test_scan_detects_seeded_violations (presence_core.tests.MigratorSeparationTests.test_scan_detects_seeded_violations) ... ok
+test_protect_tenant_table_is_frozen (presence_core.tests.ProtectTenantTableTests.test_protect_tenant_table_is_frozen) ... ok
+test_common_secret_shapes_are_redacted (presence_core.tests.RedactionTests.test_common_secret_shapes_are_redacted) ... ok
+test_fields_cannot_overwrite_reserved_keys (presence_core.tests.RedactionTests.test_fields_cannot_overwrite_reserved_keys) ... ok
+test_log_line_redacts_message_fields_and_exceptions (presence_core.tests.RedactionTests.test_log_line_redacts_message_fields_and_exceptions) ... ok
+test_non_text_values_are_redacted_through_their_text_form (presence_core.tests.RedactionTests.test_non_text_values_are_redacted_through_their_text_form) ... ok
+test_ordinary_values_are_kept (presence_core.tests.RedactionTests.test_ordinary_values_are_kept) ... ok
+test_formatter_output_is_one_json_line (presence_core.tests.RequestIdTests.test_formatter_output_is_one_json_line) ... ok
+test_generates_request_id_and_logs_json (presence_core.tests.RequestIdTests.test_generates_request_id_and_logs_json) ... ok
+test_keeps_safe_incoming_id (presence_core.tests.RequestIdTests.test_keeps_safe_incoming_id) ... ok (log line omitted)
+test_replaces_unsafe_incoming_id (presence_core.tests.RequestIdTests.test_replaces_unsafe_incoming_id) ... ok (log line omitted)
+Ran 20 tests in 0.008s
 OK
-  Applying contenttypes.0001_initial... OK
-  Applying contenttypes.0002_remove_content_type_name... OK
-  Applying presence_core.0001_tenant_rls_fixtures... OK
-  Applying presence_core.0002_audit...test_append_outside_a_transaction_is_refused (presence_core.tests.AuditTests.test_append_outside_a_transaction_is_refused) ... ok
-test_failed_audit_write_rolls_back_the_operation (presence_core.tests.AuditTests.test_failed_audit_write_rolls_back_the_operation) ... {"ts": "2026-11-25T12:54:55+0000", "level": "WARNING", "logger": "presence.rls", "msg": "rls_denied", "request_id": null, "tenant_id": "00000000-0000-4000-8000-00000000000a", "sqlstate": "42501"}
+test_append_outside_a_transaction_is_refused (presence_core.tests.AuditTests.test_append_outside_a_transaction_is_refused) ... ok
+test_database_sets_id_and_time (presence_core.tests.AuditTests.test_database_sets_id_and_time) ... ok (log line omitted)
+test_failed_audit_write_raises_and_rolls_back_the_operation (presence_core.tests.AuditTests.test_failed_audit_write_raises_and_rolls_back_the_operation) ... ok (log line omitted)
+test_owner_role_cannot_change_or_delete_audit_rows_either (presence_core.tests.AuditTests.test_owner_role_cannot_change_or_delete_audit_rows_either) ... ok (log line omitted)
 test_platform_event_has_no_tenant (presence_core.tests.AuditTests.test_platform_event_has_no_tenant) ... ok
-test_runtime_role_cannot_change_or_delete_audit_rows (presence_core.tests.AuditTests.test_runtime_role_cannot_change_or_delete_audit_rows) ... {"ts": "2026-11-25T12:54:55+0000", "level": "WARNING", "logger": "presence.rls", "msg": "rls_denied", "request_id": null, "tenant_id": "00000000-0000-4000-8000-00000000000a", "sqlstate": "42501"}
+test_privilege_matrix (presence_core.tests.AuditTests.test_privilege_matrix)
+test_runtime_role_cannot_change_or_delete_audit_rows (presence_core.tests.AuditTests.test_runtime_role_cannot_change_or_delete_audit_rows) ... ok (log line omitted)
 test_tenant_event_is_stored_redacted_and_correlated (presence_core.tests.AuditTests.test_tenant_event_is_stored_redacted_and_correlated) ... ok
-test_tenant_reads_and_writes_only_its_own_audit_rows (presence_core.tests.AuditTests.test_tenant_reads_and_writes_only_its_own_audit_rows) ... {"ts": "2026-11-25T12:54:55+0000", "level": "ERROR", "logger": "presence.audit", "msg": "audit_write_failed", "request_id": null, "tenant_id": "00000000-0000-4000-8000-00000000000a", "action": "test.event", "table": "audit.tenant_event"}
-Ran 6 tests in 0.038s
+test_tenant_reads_and_writes_only_its_own_audit_rows (presence_core.tests.AuditTests.test_tenant_reads_and_writes_only_its_own_audit_rows) ... ok (log line omitted)
+test_database (presence_core.tests.DatabaseTests.test_migrations_ran_from_empty_on_the_test_database) ... ok
+test_presence_core_migrations_reverse_and_reapply (presence_core.tests.DatabaseTests.test_presence_core_migrations_reverse_and_reapply) ... ok
+test_every_tenant_table_is_protected (presence_core.tests.RuntimeRoleTests.test_every_tenant_table_is_protected) ... ok
+test_runtime_role_is_least_privileged (presence_core.tests.RuntimeRoleTests.test_runtime_role_is_least_privileged) ... ok
+test_child_cannot_reference_other_tenants_parent (presence_core.tests.TenantIsolationTests.test_child_cannot_reference_other_tenants_parent) ... ok
+test_child_crud_is_isolated (presence_core.tests.TenantIsolationTests.test_child_crud_is_isolated) ... ok (log line omitted)
+test_context_cleared_after_error (presence_core.tests.TenantIsolationTests.test_context_cleared_after_error) ... ok
+test_joins_show_only_own_rows (presence_core.tests.TenantIsolationTests.test_joins_show_only_own_rows) ... ok
+test_parent_crud_is_isolated (presence_core.tests.TenantIsolationTests.test_parent_crud_is_isolated) ... ok (log line omitted)
+test_reused_connection_does_not_leak_tenant (presence_core.tests.TenantIsolationTests.test_reused_connection_does_not_leak_tenant) ... ok
+test_rls_denial_is_logged_without_row_data (presence_core.tests.TenantIsolationTests.test_rls_denial_is_logged_without_row_data) ... ok
+test_session_level_tenant_is_reset_at_request_start (presence_core.tests.TenantIsolationTests.test_session_level_tenant_is_reset_at_request_start) ... ok (log line omitted)
+test_seeded_unprotected_table_is_detected (presence_core.tests.UnprotectedTableDetectionTests.test_seeded_unprotected_table_is_detected) ... ok
+test_views_and_security_definer_functions_are_detected (presence_core.tests.UnprotectedTableDetectionTests.test_views_and_security_definer_functions_are_detected) ... ok
+Ran 23 tests in 0.228s
 OK

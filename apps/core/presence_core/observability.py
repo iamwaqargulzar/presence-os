@@ -47,7 +47,8 @@ def correlation() -> Mapping[str, str]:
 REDACTED = "[REDACTED]"
 # Keys whose values are never kept, whatever they contain.
 _SENSITIVE_KEY = re.compile(
-    r"pass(word|wd|phrase)?|secret|token|authorization|cookie|api[-_]?key|credential|private[-_]?key|session|otp",
+    r"pass(word|wd|phrase)?|secret|token|authorization|cookie|api[-_]?key|credential|private[-_]?key|session|otp"
+    r"|signature|refresh",
     re.IGNORECASE,
 )
 # Values that look like credentials or personal data, wherever they appear in text.
@@ -59,7 +60,12 @@ _SENSITIVE_TEXT = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"  # AWS access key IDs
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|(?i:pass(?:word|wd)?|secret|token|api[-_]?key|session(?:id)?)\s*[=:]\s*[^\s&;,]+"  # key=value pairs
+    r"|(?i:authorization)[\"']?\s*[=:]\s*[^\r\n\"']+"  # Authorization with any scheme, up to the line end
+    r"|(?i:pass(?:word|wd)?|secret|token|api[-_]?key|session(?:id)?|signature|credential|refresh)"
+    r"[\"']?\s*[=:]\s*[\"']?[^\s&;,\"']+"  # key=value pairs, also JSON-quoted
+    r"|\b1//[0-9A-Za-z_-]{20,}|\bya29\.[0-9A-Za-z_-]+|\b4/0A[0-9A-Za-z_-]{10,}"  # Google refresh/access/auth code
+    r"|(?:^|(?<=[?&]))code=[^&\s]+"  # OAuth authorization code in a query string
+    r"|(?<=://)[^/\s:@]+:[^/\s@]+@"  # user:password in a URL or DSN
     r"|(?i:cookie):\s*[^\r\n]+"  # Cookie / Set-Cookie header lines
     r"|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"  # email addresses (personal data)
 )
@@ -82,20 +88,24 @@ def redact(value: Any) -> tuple[Any, int]:
     if isinstance(value, list | tuple):
         pairs = [redact(item) for item in value]
         return [item for item, _ in pairs], sum(n for _, n in pairs)
-    return value, 0
+    if value is None or isinstance(value, int | float):  # bool is an int
+        return value, 0
+    return redact(str(value))  # bytes, sets, UUIDs, dates and objects: redact their text form
 
 
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        # Caller fields come first so they cannot overwrite the reserved keys (level, msg, correlation IDs).
         entry: dict[str, Any] = {
+            **getattr(record, "fields", {}),
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
             "msg": record.getMessage(),
             "request_id": None,
             **correlation(),
-            **getattr(record, "fields", {}),
         }
+        entry.pop("redactions", None)
         if record.exc_info:
             entry["exc"] = self.formatException(record.exc_info)
         entry, hits = redact(entry)
@@ -105,7 +115,7 @@ class JsonFormatter(logging.Formatter):
 
 
 def _trace_id(traceparent: str) -> str:
-    match = _TRACEPARENT.match(traceparent)
+    match = _TRACEPARENT.fullmatch(traceparent)
     if match and match[1] != "0" * 32 and match[2] != "0" * 16:
         return match[1]
     return secrets.token_hex(16)

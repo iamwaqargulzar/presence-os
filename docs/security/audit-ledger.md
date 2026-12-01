@@ -9,15 +9,15 @@ Built in R0-006 ([ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). C
 
 ## Storage
 - Schema `audit`, owned by `presence_migrator`.
-- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT and SELECT, only inside the matching `tenant_context()`.
-- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back.
-- Neither table grants UPDATE, DELETE or TRUNCATE to `presence_app`. A test proves each is rejected.
+- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT the caller columns and SELECT, only inside the matching `tenant_context()`.
+- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back. Only `presence_audit_reader` (NOLOGIN, for a future operator login role) may SELECT them.
+- Grants are per column after `REVOKE ALL`. No role is granted UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN, and triggers refuse UPDATE, DELETE and TRUNCATE by every role, the owner included (SQLSTATE 42501). A privilege-matrix test checks each role, table and privilege.
 - Retention is not decided; nothing deletes audit rows in R0.
 - Expected row size: about 0.5–1 KB (mostly short text and a small `detail` object).
-- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator audit-reader role.
+- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator login role that is a member of `presence_audit_reader`.
 
 ## Fields
-Every row has `id`, `occurred_at` (UTC, set by the application) and the fields below. Only `action`, `result` and `actor` are required.
+Every row has `id` and `occurred_at` (UTC, set by the database; no role may supply it) and the fields below. A tenant event's `id` comes from the database; a platform event's is a random UUID from `append_audit`. `append_audit` returns the `id`. Only `action`, `result` and `actor` are required.
 
 | Field | Meaning |
 |---|---|
@@ -58,16 +58,18 @@ from django.db import transaction
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.tenancy import tenant_context
 
-with tenant_context(tenant_id):            # opens the transaction and sets the tenant
-    profile.switch_to(new_profile)         # the operation being recorded
-    append_audit(AuditEvent(
-        action="auth.profile_switch",
-        result="success",
-        actor=f"user:{user.id}",
-        tenant_id=tenant_id,
-        profile_id=str(new_profile.id),
-        authority_source="session",
-    ))
+with tenant_context(tenant_id):  # opens the transaction and sets the tenant
+    profile.switch_to(new_profile)  # the operation being recorded
+    append_audit(
+        AuditEvent(
+            action="auth.profile_switch",
+            result="success",
+            actor=f"user:{user.id}",
+            tenant_id=tenant_id,
+            profile_id=str(new_profile.id),
+            authority_source="session",
+        )
+    )
 ```
 
 Rules:
