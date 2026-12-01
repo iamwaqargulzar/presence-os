@@ -330,6 +330,15 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
 - Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
 - `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+- Review fixes: account linking refused and unused allauth routes removed; invitations expire (7 days, 1 for operator; migration 0003); the last owner cannot be removed; provider error text kept out of audit; sign-up rolled back if the invitation is gone.
+
+## 2026-11-25 — R0-005 Temporal foundation
+
+- Temporal worker package `apps/worker/presence_worker`: typed contracts, reference workflow (checkpointed draft, human wait with timeout, revalidated idempotent effect), client with 64 KiB payload limit and workflow ID convention; `make dev-worker`.
+- `temporalio` 1.36.1 added (MIT, review in ADR-0037). Temporal development server 1.10.1 in `compose.yaml`, bound to 127.0.0.1.
+- Unit and replay tests run in `make test`; integration tests (timeout, cancel, retry, duplicate start, oversized payload, worker kill and restart) run in `make test-integration`.
+- Workflow conventions, versioning and worker deployment policy, outbox design: `docs/architecture/workflows-and-temporal.md`; new guide `docs/architecture/how-to-write-a-workflow.md`. ADR-0037.
+- Review repair (2026-12-01): tenant-scoped activities are synchronous on a worker thread pool; `TenantContext.tenant_id` is a UUID; artifact blobs are keyed by tenant; the workflow checks its ID against the input tenant; `revalidate()` refuses unknown actions; atomic checkpoint marker and bounded retries; four replay histories cover the human wait. ADR renumbered from 0036 to 0037.
 
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
@@ -607,11 +616,20 @@ Run with `make dev-web`; test with `make test`. Setup: [developer bootstrap](../
 # FILE: `apps/worker/README.md`
 
 # apps/worker
-Future async/browser/sandbox worker code.
+
+Current as of 2026-11-25. Temporal worker for durable workflows (R0-005). Part of the root Python project (`pyproject.toml`).
+
+- `presence_worker/workflows.py` — workflow definitions. Deterministic; never imports activities.
+- `presence_worker/activities.py` — activities: plain `def` on the worker thread pool, idempotent, small typed inputs, large data by tenant-keyed artifact reference.
+- `presence_worker/contracts.py` — typed inputs and outputs shared by both.
+- `presence_worker/client.py` — connection, payload limit, workflow ID convention, start helper.
+- `presence_worker/__main__.py` — `build_worker` and the worker process: `python -m presence_worker` (or `make dev-worker`) runs a worker on the task queue `presence-default`.
+
+Tests: `make test` runs unit and replay tests (no server). Re-record the replay histories with `PRESENCE_RECORD_HISTORY=1 make test-integration`, only for a new workflow version. `make test-integration` starts Temporal from `compose.yaml` and runs the integration tests, including the worker-kill recovery test.
+
+Rules and conventions: [Durable workflows and Temporal](../../docs/architecture/workflows-and-temporal.md) and [How to write a workflow](../../docs/architecture/how-to-write-a-workflow.md).
 
 Untrusted generated code and risky parsing/browser activity must run under the documented isolation/network policies.
-
-Current as of 2026-11-25: empty. Worker code will join the root Python project (`pyproject.toml`) when its task starts.
 
 
 ---
@@ -984,6 +1002,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
@@ -2301,10 +2320,54 @@ Two extra statements per transaction. `make services-up` reapplies roles and pas
 
 ---
 
+# FILE: `docs/adrs/ADR-0037-temporal-foundation.md`
+
+# ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
+Status: Accepted (2026-11-25). Made during R0-005 under the owner's delegation in ADR-0032 and ADR-0033.
+
+## Context
+R0-005 needs a Temporal service for local and CI use, a Python client and worker, and tests for determinism, cancellation, retries and worker restarts. ADR-0005 chose Temporal; ADR-0033 section 7 chose the newest stable server, the Python SDK and a separate PostgreSQL database in production. Versions below were checked against PyPI, GitHub releases and Docker Hub on 2026-11-25 and must be rechecked before the next upgrade.
+
+## Decision
+1. **Python SDK `temporalio==1.36.1`.** 1.37.0 was released on 2026-11-24, less than one day before; the one-day release cooldown (ADR-0034) applies to Python packages too. Licence MIT. It ships `abi3` wheels for CPython 3.11 and later and works on the pinned Python 3.15.2: imports, unit tests and integration tests pass. No toolchain change is needed.
+2. **Development server: Temporal CLI image `temporalio/temporal:1.10.1`, pinned by digest** in `compose.yaml`. It runs `temporal server start-dev` (embedded server, SQLite in memory). Its port binds only to `127.0.0.1` (default 17233, `PRESENCE_TEMPORAL_PORT`); the web UI is off (`--headless`). History is lost when the container stops. This server is for development and CI only. Production uses the newest stable server (v1.32.2 on 2026-11-02) with PostgreSQL in its own database and role; R0-009 deploys it.
+3. **No time-skipping test server.** The SDK's time-skipping environment downloads a test-server binary at run time without a pinned checksum. Instead: unit tests use the SDK `Replayer` against committed histories, one per path through the human wait (no server), and run activities in the SDK `ActivityEnvironment`; integration tests run against the compose server with timeouts of one or two seconds. Revisit if the SDK can verify a pinned binary.
+4. **Payload limit.** The client and worker share one data converter whose codec rejects any single payload over 64 KiB (`PayloadTooLargeError`). Larger data goes to the artifact store and history carries an `ArtifactRef` (sha256 and size). Temporal's own limits are much higher; 64 KiB keeps history small and makes "data in history" fail loudly in tests.
+5. **Workflow IDs** are `{kind}/{tenant_id}/{business_key}`. A start uses conflict policy "use existing" and reuse policy "reject duplicate", so a repeated start returns the same run and a finished business key cannot start again.
+6. **Package layout.** `presence_worker.workflows` never imports activity code; workflows call activities by name. A unit test checks the imports.
+7. **Synchronous tenant-scoped activities.** They are plain `def` and run on a `ThreadPoolExecutor` given to the worker as `activity_executor`, so R0-003's synchronous `tenant_context(UUID)` can wrap them. `TenantContext.tenant_id` is a `UUID` for the same reason.
+8. **Renumbered.** This ADR was first numbered ADR-0036; R0-003 already used that number, so it is ADR-0037.
+
+## Alternatives considered
+- `temporalio/auto-setup` or a full server with PostgreSQL locally: closer to production, but more containers and memory for every developer. The production database setup belongs to R0-009.
+- SDK time-skipping environment: faster timeout tests, but an unverified binary download (rejected above).
+- Temporal's default payload limits only: oversized payloads would still be accepted until about 2 MiB, so tests would not catch the mistake.
+
+## Consequences
+- Dependency review (ADR-0033 section 3): `temporalio` (MIT) brings `nexus-rpc` 1.5.0 (MIT), `protobuf` 7.36.2 (BSD-3-Clause), `types-protobuf` (Apache-2.0) and `typing-extensions` (PSF-2.0). No duplication: no other workflow engine or protobuf library is in the repository. `uv audit` reports no known vulnerabilities on 2026-11-25. The SDK contains a compiled Rust core; its source is public in the same repository.
+- `make services-up` now also starts Temporal; `make test-integration` runs the worker integration tests; `make test` runs the worker unit and replay tests.
+- Shortcuts until other tasks land are listed in `evidence/R0/R0-005/report.md` (tenant context from R0-003, structured logs from R0-006, object store, authorization recheck from R1-003, outbox table).
+
+## Security impact
+Temporal is reachable only on the loopback interface. No secret is stored in workflow inputs or history; the codec limit and a history-size test guard against large tenant data in history. Signals carry no authority (ADR-0003): the reference workflow calls a revalidation step before its side effect.
+
+## Cost/operational impact
+Measured on 2026-11-25 on the development machine: see the report for the dev server's memory use. No paid service.
+
+## Migration / rollback
+Revert the commit and run `docker compose rm -sf temporal`. No business data is stored.
+
+## Supersedes
+
+## Superseded by
+
+
+---
+
 # FILE: `docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`
 
 # ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
-Status: Accepted (2026-12-01). Made during R0-004 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the authentication and context-resolution code is pending.
+Status: Accepted (2026-12-01). Made during R0-004 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-12-01 requested changes; fixed in the same PR ([review](../../evidence/R0/R0-004/independent-review.md)).
 
 ## Context
 R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting profile resolved on the server for every request. ADR-0030 allows only Google sign-in, by invitation, with no password anywhere. ADR-0033 chose django-allauth with only the Google provider, subject to a dependency review. R0-003 (ADR-0036) gives tenant tables exactly one `tenant_isolation` policy, and its check rejects any other policy, so a person cannot be given a policy that reads their memberships across tenants.
@@ -2312,11 +2375,11 @@ R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting prof
 ## Decision
 1. **Library.** django-allauth 65.22.1 with `socialaccount` and `usersessions`, and only the Google provider. `SOCIALACCOUNT_ONLY` removes allauth's password, signup and email-management views. Review below.
 2. **No password.** `Person.set_password` raises; a database check (`person_no_password`) refuses any usable hash; the only authentication backend (`GoogleOnlyBackend`) refuses every credential, so a login form authenticates nobody. Tests prove each.
-3. **Identity is the Google subject.** A Person is found through `SocialAccount.uid` (Google `sub`), never by email: email authentication and auto-connect are off, and allauth keeps no email rows. A recycled address on another Google account inherits nothing (E-068).
-4. **Invitation only.** `InvitationOnlyAdapter.pre_social_login` admits a new subject only if Google says its email is verified and a pending invitation matches it. A denial flushes the session and creates no person, social account, email or session row (E-067). A returning person picks up new invitations at each sign-in.
+3. **Identity is the Google subject.** A Person is found through `SocialAccount.uid` (Google `sub`), never by email: email authentication and auto-connect are off, and allauth keeps no email rows. A recycled address on another Google account inherits nothing (E-068). Only the login process is accepted: account connecting (linking a second Google subject) and the redirect process are refused, and only the allauth routes in use are mounted (login, logout, inactive, login cancelled and error, Google, sessions); there is no connections page or social signup form.
+4. **Invitation only.** `InvitationOnlyAdapter.pre_social_login` admits a new subject only if Google says its email is verified and a pending invitation matches it. A denial flushes the session and creates no person, social account, email or session row (E-067). A returning person picks up new invitations at each sign-in. An invitation expires after 7 days, or 1 day when it grants operator, so an unused one cannot pass to a later holder of the address. A new person and their social account are saved in one transaction with the acceptance; if the invitation is gone by then, both are rolled back.
 5. **Callback protection.** State check, PKCE, `prompt=select_account`; login starts only by POST with a CSRF token. Google's ID token arrives over TLS from the token endpoint, so allauth's state plus PKCE stand in for a separate nonce. OAuth tokens are not stored. Sign-in attempts, including the callback GET, are rate-limited per IP through allauth's internal `ratelimit.consume(..., limit_get=True)`, because the public helper never counts GET.
 6. **Pointers, not authority.** Tenant tables keep only the R0-003 policy. Two non-tenant pointer stores say where to look: `Person.tenant_ids` (tenants the person has joined) and `InvitedEmail(email, tenant_ref)` (tenants with a pending invitation for an address). Every row a pointer leads to is re-read inside `tenant_context(tenant_id)`, so a stale or forged pointer finds nothing. Pointers hold no role, profile or name.
-7. **Acting context.** `ActingContextMiddleware` resolves `Acting(person, tenant, profile, membership, role)` from current memberships on every request: the session's chosen membership if still valid, otherwise the oldest. A person with no membership who is not the operator is signed out on that request (E-073). Tenant-scoped endpoints take the tenant from `request.acting`, never from input.
+7. **Acting context.** `ActingContextMiddleware` resolves `Acting(person, tenant, profile, membership, role)` from current memberships on every request: the session's chosen membership if still valid, otherwise the oldest. A person with no membership who is not the operator is signed out on that request (E-073). Tenant-scoped endpoints take the tenant from `request.acting`, never from input. A profile's last OWNER cannot be removed (409 `last_owner`; owner rows locked during the check).
 8. **Operator.** `Person.is_operator` lets a person create tenants and nothing else; tenant data still needs a membership. The flag is set only by an invitation with `grants_operator`, which only the `bootstrap_operator` command creates. There is no `TenantAccessGrant` before R1-001.
 9. **Individual profile.** An individual profile is its own tenant (owner, 2026-11-15).
 10. **Audit.** Events go through `presence_core.identity.audit.emit_audit(AuditEvent)` with R0-006's field names; until R0-006 merges it writes a structured log line.
@@ -2342,7 +2405,8 @@ R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting prof
 - Membership pointers are not removed when a membership is; a stale pointer costs one empty query per request. Invitation pointers are deleted once nothing is pending for that address in that tenant.
 - The rate limit uses Django's cache; with the local-memory cache each worker counts alone. Production needs a shared cache (R0-007/R0-008).
 - The internal allauth API in decision 5 must be rechecked on every allauth upgrade.
-- An invitation revoked between `pre_social_login` and `save_user` leaves a person with no access; the middleware signs them out on the next request.
+- The rate limit keys on `REMOTE_ADDR`; behind the planned reverse proxy, set `ALLAUTH_TRUSTED_PROXY_COUNT` together with the shared cache (R0-007/R0-008).
+- Invitations, revocations and removals act on the acting profile only; in a tenant with several profiles an admin must act as the invitation's profile to revoke it.
 - Every tenant the person joined costs one query per request; fine for one operator and a few clients.
 
 ## Security impact
@@ -2352,7 +2416,7 @@ Password guessing is gone; account takeover risk moves to Google, so the operato
 No paid identity provider. One Google OAuth client per environment, set through `PRESENCE_GOOGLE_CLIENT_ID` and `PRESENCE_GOOGLE_CLIENT_SECRET`.
 
 ## Migration/rollback
-`presence_identity` 0001 and 0002 reverse cleanly (tested). Rolling back removes every person and tenant; R0 has no production data.
+`presence_identity` 0001 to 0003 reverse cleanly (tested). Rolling back removes every person and tenant; R0 has no production data.
 
 
 ---
@@ -3615,6 +3679,37 @@ flowchart TD
 
 ---
 
+# FILE: `docs/architecture/how-to-write-a-workflow.md`
+
+# How to Write a Workflow
+
+Current as of 2026-11-25. For later tasks that add workflows. The reference is `ReferenceWorkflow` in `apps/worker/presence_worker/workflows.py`. Rules: [Durable workflows and Temporal](workflows-and-temporal.md).
+
+## Steps
+1. **Contracts.** Add frozen dataclasses for inputs and outputs to `contracts.py`. Every workflow input starts with `ctx: TenantContext`. Inputs and outputs stay small: put large data in the artifact store and pass an `ArtifactRef`.
+2. **Activities.** Add them to `activities.py` (or a new module beside it) with `@activity.defn(name="...")`. Each tenant-scoped activity:
+   - is a plain `def`, not `async def`: it runs on the worker's thread pool, where the synchronous Django transaction of R0-003's `tenant_context()` works;
+   - starts with `with tenant_scope(inp.ctx):`, so logs and (after R0-003) the database use the workflow's tenant;
+   - reads and writes artifacts with the same `ctx` (`put_artifact(ctx, …)`, `read_artifact(ctx, ref)`), so a reference from another tenant finds nothing;
+   - is idempotent: a side effect takes an idempotency key derived from the workflow ID, never a random value;
+   - checkpoints expensive work: store the result, record a marker, and return the stored reference on a retry;
+   - calls `revalidate(ctx, action)` before any external side effect, because time has passed since the human decided. Until R1-003 it refuses every action not on its allowlist, so add a new action there only after review;
+   - heartbeats and sets a `heartbeat_timeout` when it can run long.
+3. **Workflow.** Add it to `workflows.py` with `@workflow.defn(name="...")`. Call activities by name with `result_type=`. Do not import activities, `os`, `time`, `random`, `uuid` or I/O; use `workflow.now()`, `workflow.uuid4()` and `workflow.wait_condition`. Give every activity a timeout and a retry policy with `maximum_attempts`; raise a non-retryable `ApplicationError` for errors a retry cannot fix. Check at the start that the workflow ID belongs to the input tenant, as `ReferenceWorkflow` does. Use `WAIT_CANCELLATION_COMPLETED` when an activity must clean up on cancel.
+4. **Signals.** A signal is a message, not a permission. Record who sent it (the sender's claim, unverified until R1-003), accept only the first decision, and check authority in an activity before acting.
+5. **Start.** The start helper is the trust boundary: build `ctx` from the authenticated server-side session, never from request data. Build the workflow ID with `client.workflow_id(kind, ctx, business_key)` and start it like `client.start_reference`: conflict policy "use existing", reuse policy "reject duplicate".
+6. **Register.** Add the workflow and activities to `build_worker` in `__main__.py`.
+7. **Tests.**
+   - Unit: call activities directly; check idempotency, the checkpoint and tenant separation.
+   - Integration (`test_integration.py`, needs `make services-up`): happy path, timeout, cancel during wait and during an activity, retry keeps the tenant, worker kill and restart.
+   - Replay: record one history per path through each wait (`PRESENCE_RECORD_HISTORY=1 make test-integration`), with any signal sent after the wait has started, commit them under `tests/histories/`, and replay them in the unit tests. Assert that each history contains the timer, so it cannot silently skip the wait.
+
+## Changing a workflow that may be running
+Read the versioning policy in [Durable workflows and Temporal](workflows-and-temporal.md#versioning-and-worker-deployment). Never edit the command order of a released workflow without `workflow.patched(...)` or a new workflow type, and keep the old replay history passing.
+
+
+---
+
 # FILE: `docs/architecture/modular-monolith.md`
 
 # Modular Monolith Boundaries
@@ -3910,6 +4005,8 @@ Control plane, tenant-generated sites, untrusted workers and GPU inference are s
 
 # Durable Workflows and Temporal
 
+Current as of 2026-11-25. Concrete conventions added by R0-005 ([ADR-0037](../adrs/ADR-0037-temporal-foundation.md)); how-to: [How to write a workflow](how-to-write-a-workflow.md).
+
 ## Principle
 
 Agents do bounded work. Temporal (or the durable workflow layer) owns long waits, retries, schedules and recoverability.
@@ -3937,9 +4034,36 @@ Use workflows for:
 - Support cancellation/revocation.
 - Revalidate authorization and entitlements before delayed side effects.
 
-## Worker upgrades
+## Conventions (R0-005)
 
-Use safe versioned deployments and rollback. Temporal Worker Versioning is treated as a capability to exploit, not a reason to deploy Kubernetes early.
+| Topic | Rule |
+|---|---|
+| Code | `apps/worker/presence_worker`: `workflows.py` (deterministic, never imports activities), `activities.py`, `contracts.py`, `client.py`. |
+| Task queue | `presence-default` until a workload needs its own queue. |
+| Workflow ID | `{kind}/{tenant_id}/{business_key}`; repeated start returns the existing run; a finished ID cannot be reused. |
+| Context | Every input carries `TenantContext` (tenant UUID, profile, trace ID). Activities take the tenant from their input, never from the worker, so a retry on another worker keeps the same tenant. The workflow fails unless its ID was built for that tenant. Start helpers are the trust boundary: they build the context from the authenticated server-side session, never from request data. Temporal has no caller authentication yet; mTLS or namespace authorization comes with R0-009. |
+| Activities | Tenant-scoped activities are plain `def` and run on the worker's thread pool (`activity_executor`), so the synchronous tenant transaction from R0-003's `tenant_context()` can wrap them. |
+| Logs | Each activity logs workflow ID, run ID, activity, attempt, tenant, profile and trace ID. |
+| Payloads | One payload at most 64 KiB, enforced by the shared data converter. Larger data goes to the artifact store; history carries `ArtifactRef` (sha256, size). The store is keyed by tenant, and `read_artifact(ctx, ref)` finds only that tenant's blobs. |
+| Idempotency | A side effect uses a key derived from the workflow ID (for example `{workflow_id}/apply`) and records it once. |
+| Checkpoints | An expensive stage stores its result and a marker keyed by tenant and workflow ID, written atomically; a retry returns the stored reference, and an unreadable marker fails without retrying. |
+| Human waits | `wait_condition` with a timeout; the first decision wins; a signal carries no authority (ADR-0003), and `decided_by` is unverified until the Action Broker (R1-003) checks it; authority is rechecked before the side effect, and `revalidate()` refuses any action not on its allowlist. |
+| Cancellation | Workflows let cancellation propagate; activities that must clean up use `WAIT_CANCELLATION_COMPLETED`. An activity that can run long heartbeats and sets a `heartbeat_timeout`; its cancel test then uses the real activity, not a stand-in. |
+| Local service | `compose.yaml` runs the Temporal development server on `127.0.0.1` only. Production: newest stable server with its own PostgreSQL database (ADR-0033, R0-009). |
+
+## Versioning and worker deployment
+
+A running workflow is replayed by whatever worker picks it up, so workflow code must stay compatible with histories already recorded.
+
+1. A change that does not alter the order or kind of commands (activities, timers, signals awaited) may ship directly.
+2. A change that alters them must use `workflow.patched("<change-id>")` around the new path, or ship as a new workflow type (`Reference` → `ReferenceV2`) while the old type drains. Remove a patch only after no run that started before it remains.
+3. Every workflow has recorded histories in `apps/worker/presence_worker/tests/histories/`, one per path through each wait (the reference has approve, reject, timeout and cancel, each entering the timed wait). The replay test must pass before a worker is deployed (E-081). A new incompatible version adds a new history file; old files stay until their runs are gone.
+4. Deploy: start new workers, check they poll, then stop old workers with a graceful shutdown. Roll back by redeploying the previous worker image; histories created by the new version must still replay on it, which rule 2 guarantees.
+5. Temporal Worker Versioning (build IDs) is a capability to adopt when deployments need it, not a reason to deploy Kubernetes early. Rollout automation is out of scope for R0.
+
+## Outbox design (not built yet)
+
+Business code that must both change tenant data and start a workflow or publish an event writes an `outbox` row in the same database transaction. Columns: `id`, `tenant_id` (RLS, R0-003), `kind`, `payload` (small JSON, references only), `idempotency_key` (unique per tenant), `created_at`, `dispatched_at`. A dispatcher reads undispatched rows with `FOR UPDATE SKIP LOCKED`, starts the workflow using the idempotency key as business key (so a repeated dispatch returns the same run) and sets `dispatched_at`. The table is built by the first task that needs it, after R0-003, because it must be under row-level security.
 
 ## Eventing
 
@@ -6732,10 +6856,10 @@ Code: `apps/core/presence_core/identity/`. An individual profile is its own tena
 | Tenant | `tenant_id`, `name`, `state`, `version`, `created_at` | RLS on its own `tenant_id` |
 | Profile | `id`, `tenant`, `kind` (INDIVIDUAL or COMPANY), `name`, `version`, `created_at` | RLS |
 | Membership | `id`, `tenant`, `person`, `profile`, `role`, `version`, `created_at`; one per person and profile | RLS; `(tenant_id, profile_id)` composite key |
-| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `version`, `created_at` | RLS; composite key as above |
+| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `expires_at` (7 days; 1 day for operator), `version`, `created_at` | RLS; composite key as above |
 | InvitedEmail | `email`, `tenant_ref` | not tenant data; pointer only |
 
-- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001.
+- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001. A profile's last OWNER cannot be removed. Revoke and remove act on the acting profile only: once a tenant has several profiles, an admin acts as the invitation's profile to revoke it.
 - `Person.tenant_ids` and `InvitedEmail` are pointers, not authority: each row they lead to is re-read under that tenant's RLS context, and tenant tables keep only the R0-003 policy. A stale pointer finds nothing.
 - The acting context (person, tenant, profile, membership, role) is resolved on the server for every request and returned by `GET /api/context`. Switch with `POST /api/context/switch`; the switch is audited.
 - Endpoints: `GET /api/me`, `GET /api/profiles`, `GET /api/context`, `POST /api/context/switch`, `POST /api/tenants` (operator only), `POST /api/invitations`, `POST /api/invitations/<id>/revoke`, `POST /api/memberships/<id>/remove`. Sign-in and the session list are under `/accounts/`.
@@ -9271,6 +9395,104 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ---
 
+# FILE: `evidence/R0/R0-004/independent-review.md`
+
+# Independent security review — R0-004 identity kernel (d9a6864)
+
+Reviewer: an independent Claude Code session (Opus 5.5) that did not write this code. I read the spec (`specs/R0/R0-004-identity-kernel.md` rev 3), ADR-0039, the report, `git diff origin/main...d9a6864`, and the connected allauth 65.22.1 code. I ran the gates and live probes against PostgreSQL 18.7 on port 15441. The probes used a temporary test module that drives the real allauth Google flow with the repository's fake token endpoint. I deleted the module afterwards: nothing was committed or pushed, and no labels were added.
+
+## Verdict: **changes requested** — 1 major, 3 minor, 3 nits
+
+The core is solid:
+- There is no password path.
+- The invitation gate holds.
+- The acting context is resolved on the server and cannot be forged.
+- Cross-tenant object access is refused.
+- RLS is correct on the new tenant tables.
+
+The major finding is a Google account-linking path that ADR-0039 does not account for. It is a few lines to close.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `make check` | pass |
+| `make test-integration` | pass (37 tests; no missing migrations) |
+| `tools/gate_selftest.sh` | pass |
+| `make audit` | pass (no known vulnerabilities) |
+
+## Live probes
+
+| Probe | Result |
+|---|---|
+| Password endpoints: `/accounts/signup/`, `password/reset/`, `password/reset/key/…`, `confirm-email/`, `login/code/`, `/admin/` (GET and POST) | 404 |
+| `/accounts/login/` with a username and password | does not authenticate (existing test). The backend refuses every credential, and the DB check refuses usable hashes. |
+| Uninvited account, unverified email, recycled email on a new subject | refused; no person, social account, email or session row is created (existing tests) |
+| Forged `ACTING_SESSION_KEY` holding another tenant's membership ID | ignored; the middleware falls back to the person's own membership |
+| Forged `X-Tenant-Id` / `X-Profile-Id` headers | ignored (nothing reads tenant input) |
+| `POST /api/context/switch` to another tenant's membership | 403, and the denial is audited |
+| Owner of A removes a membership in B / revokes an invitation in B (IDOR) | 404 / 404 |
+| Membership removed mid-session | signed out on the next request when no access is left (existing test) |
+| POST without a CSRF token | 403 |
+| **`POST /accounts/google/login/?process=connect` while signed in** | **accepted: a second Google subject is linked to the same Person (F1)** |
+| Disconnect at `/accounts/3rdparty/` | 500: `permission denied for table socialaccount_socialtoken` |
+| A pending invitation signed into by a new holder of the address | accepted; invitations never expire (F2) |
+| Sole OWNER removes their own membership | 200; the tenant is left with no owner (F3) |
+
+RLS: `tenant`, `profile`, `membership` and `invitation` are ENABLE + FORCE with the single R0-003 policy. `unprotected_tenant_tables()` returns `[]`. The CRUD isolation tests pass for all four tables. Grants are per table, and `person` and `invitedemail` get no DELETE. `Person` and `InvitedEmail` are global pointer tables that carry no role or tenant data, which matches ADR-0039 decision 6.
+
+Client roles: `CLIENT_*` roles cannot invite or manage (403, tested). No endpoint starts AI work. R1 must keep that rule once such endpoints exist.
+
+Audit: login, failed login (each denial reason, plus OAuth errors), logout, profile switch (success and denied), tenant created, and membership changed (joined, invited, invitation revoked, removed) are all emitted. Audit detail never contains emails or tokens. For now this is a log line behind the R0-006 interface, which the report records as a shortcut.
+
+Dependency review: django-allauth 65.22.1 is MIT-licensed, pinned exactly in `pyproject.toml` and `uv.lock`, actively maintained, and `make audit` finds nothing. The transitive packages (requests, oauthlib, pyjwt, cryptography and the rest) have permissive licences. certifi is MPL-2.0, which ADR-0033 allows. The review in ADR-0039 is adequate. One addition: the internal `allauth.core.internal.ratelimit` call must be rechecked on every upgrade, and the ADR already says so.
+
+## Findings
+
+### F1 — MAJOR: a signed-in person can link a second Google account (allauth "connect")
+- **Where:** `apps/core/presence_core/identity/adapter.py:40-53` (`pre_social_login` never checks `sociallogin.state["process"]`). Also `apps/core/presence_core/urls.py:14`, where `include("allauth.urls")` exposes `/accounts/3rdparty/` and `?process=connect`, and `identity/migrations/0002_runtime_grants.py:9`, which grants INSERT on `socialaccount_socialaccount`.
+- **Failure scenario:** I demonstrated this live. Person P (`sub-owner`) is signed in. A second Google account (`sub-alt`) has an invitation pending for its address, `alt@`, as OWNER of tenant B. P posts `?process=connect` and completes the callback as `sub-alt`. allauth links `sub-alt` to P, and after that, signing in as `sub-alt` yields P's identity and P's memberships. The invitation to B stays pending. The next sign-in calls `accept_invitations(P, "alt@…")` and merges B into P's identity.
+  - This breaks ADR-0039 decision 3 ("identity is the Google subject"): two subjects now share one Person.
+  - It breaks "one invitation creates one person": an invitation meant for a separate person, such as a contractor or another role, is folded into an existing Person with other memberships. The operator cannot see this.
+  - A connect with no invitation hits `deny()`, which flushes P's own session.
+  - Disconnecting returns a 500, because the runtime role has no grant on `socialaccount_socialtoken`.
+- **Fix:**
+  1. In `pre_social_login`, deny any `sociallogin.state.get("process") == "connect"`, or any call made while `request.user.is_authenticated` and the subject is new, with `deny(request, "connect_disabled")`.
+  2. Route only what is used: `allauth.socialaccount.providers.google.urls`, plus logout and `usersessions`, instead of all of `allauth.urls`. That removes `/accounts/3rdparty/` (connections) and `/accounts/3rdparty/signup/`.
+  3. Add a test: connect while signed in → refused, and the Person still has exactly one `SocialAccount`.
+
+### F2 — MINOR: invitations never expire
+- **Where:** `identity/models.py:138` (`Invitation` has no `expires_at`) and `identity/services.py` (`_pending`).
+- **Failure scenario:** an invitation sits unused for months. The address changes hands, for example a former employee's Workspace address reassigned, or a lapsed consumer domain re-registered. The new holder signs in with a verified email and gets the invited role. That role can be OWNER, or operator for the `bootstrap_operator` invitation. Live: a new subject holding a never-used invited address was admitted (302). This is the pending-invitation version of the spec's recycled-address criterion (E-068).
+- **Fix:** add `expires_at`, defaulting to now plus 7 days and shorter for `grants_operator`. Filter it in `_pending()`, show it in the invite response, and delete the expired `InvitedEmail` pointer. Test: an expired invitation is refused.
+
+### F3 — MINOR: the last OWNER can be removed, which orphans the tenant
+- **Where:** `identity/views.py:201-215` (`remove_membership`).
+- **Failure scenario:** a sole OWNER removes themselves (live: 200), or an OWNER removes the only other OWNER. The tenant then has no one who can invite or manage. R0 has no `TenantAccessGrant`, and the operator flag grants nothing inside a tenant, so the only recovery is database surgery.
+- **Fix:** inside the same `tenant_context`, refuse removing an OWNER membership when it is the last OWNER of that profile (409 `last_owner`). Lock the OWNER rows with `select_for_update()` so two concurrent removals cannot both succeed. Test it.
+
+### F4 — MINOR: OAuth error text goes into the audit detail
+- **Where:** `identity/adapter.py:69-79`, `detail={"error": str(error)}`.
+- **Failure scenario:** allauth passes provider-controlled error values (`error`, `error_description` from the callback query string) through here. An attacker can put arbitrary text, including fake log fields, into the audit stream. That conflicts with the `AuditEvent.detail` rule ("never emails, tokens or names").
+- **Fix:** log only an allow-listed code (`error` if it is in allauth's `AuthError` enum, otherwise `"other"`) and never the raw description.
+
+### N1 — NIT: the rate limit keys on `REMOTE_ADDR` only
+`ALLAUTH_TRUSTED_PROXY_COUNT` is unset (allauth's default is 0). Behind the planned reverse proxy, every user shares one IP, so 30 attempts per minute becomes a global limit and an easy way to lock everyone out. Set `ALLAUTH_TRUSTED_PROXY_COUNT` (or `ALLAUTH_TRUSTED_CLIENT_IP_HEADER`) when R0-007/R0-008 add the proxy, together with the shared cache the ADR already mentions.
+
+### N2 — NIT: the sign-up race is left open
+The `save_user` shortcut (already marked in `adapter.py:64`) can leave a person whose invitation was revoked mid-flow with a person row and no access. They are signed out on the next request, but the row stays. Wrapping social sign-up in `transaction.atomic()`, and denying when `accept_invitations` returns 0 for a new subject, would close it.
+
+### N3 — NIT: `revoke_invitation` filters on `profile_id`
+In a tenant with more than one profile, an ADMIN acting as profile P1 cannot revoke an invitation for P2 in the same tenant. It fails safe. Note it in the person-profile model doc when multi-profile tenants arrive.
+
+## Not checked
+- Real Google behaviour: email changes on Workspace accounts, and the `hd` claim. A fake token endpoint was used.
+- Session behaviour across worker processes (the local-memory cache).
+- The UI.
+
+
+---
+
 # FILE: `evidence/R0/R0-004/report.md`
 
 # Implementation Report — R0-004 Identity, Profile and Tenant Kernel
@@ -9284,8 +9506,8 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
 - Reasoning: default for the session.
 - Task/spec hash: sha256 `d149b69d1c5ad353d2d8fb34bc755ac036e3f886afbc5e5177353e56e6df508a` of `specs/R0/R0-004-identity-kernel.md` (revision 3).
-- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 and 0002). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
-- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) and 0002 (grants on Django session and allauth tables). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
+- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 to 0003). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
+- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) 0002 (grants on Django session and allauth tables) and 0003 (`invitation.expires_at`). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
 - Rollback: revert the branch; R0 has no production data.
 
 ## What was built
@@ -9299,8 +9521,8 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 |---|---|
 | no endpoint accepts a password | yes: password URLs return 404, the login form authenticates nobody, the database refuses a usable hash (tested) |
 | uninvited Google account creates no user, session or tenant-visible record | yes, tested (also for an unverified email) |
-| recycled email on a different Google subject inherits nothing | yes, tested |
-| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left |
+| recycled email on a different Google subject inherits nothing | yes, tested; an unused invitation expires (7 days, 1 for operator; tested); a signed-in person cannot link a second Google account (tested) |
+| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left; the last owner cannot be removed (tested) |
 | person operates individual and company profiles; sees only their own memberships | yes, tested |
 | profile switch audited; switch to a profile without membership denied | yes, tested |
 | tenant lifecycle base states | yes; R0 reaches PROVISIONING → ACTIVE, other moves validated (tested) |
@@ -9325,12 +9547,21 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 - Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
 
 ## Reviewer
-**Independent review of the authentication and context-resolution code is pending.** The spec's definition of done requires it before merge. Points for the reviewer: the pointer design (ADR-0039 decision 6), the internal allauth rate-limit call, `InvitationOnlyAdapter`, `ActingContextMiddleware` and `accept_invitations`.
+Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR; the fixes have not been re-reviewed.
+
+| Finding | Fix | Test |
+|---|---|---|
+| F1 major: the connect flow links a second Google subject to a signed-in person | adapter refuses every process except login; only the allauth routes in use are mounted (no connections page, no social signup) | `test_connect_cannot_link_a_second_google_account` |
+| F2 minor: invitations never expire | `Invitation.expires_at` (7 days, 1 day for operator), filtered in `_pending`, returned by the invite endpoint; expired pointers deleted | `test_expired_invitation_is_refused`, `test_last_owner_cannot_be_removed` (response field) |
+| F3 minor: the last owner can be removed | 409 `last_owner`, owner rows locked with `select_for_update` | `test_last_owner_cannot_be_removed` |
+| F4 minor: provider error text in audit | only allauth's error codes are logged, anything else as `other` | `test_provider_error_text_is_not_audited` |
+| N2 nit: sign-up race leaves a person row | new person, social account and acceptance in one transaction; rolled back and denied when nothing was accepted | `test_invitation_revoked_during_sign_in_leaves_nothing` |
+| N1 nit: rate limit keys on `REMOTE_ADDR` | follow-up: set `ALLAUTH_TRUSTED_PROXY_COUNT` with the proxy and shared cache (R0-007/R0-008) | — |
+| N3 nit: revoke filters on the acting profile | follow-up: fails safe; noted in the person-profile model doc for multi-profile tenants | — |
 
 ## Shortcuts (marked `shortcut:` in code)
 - Audit is a structured log line until R0-006 merges; then `append_audit` inside the operation's transaction.
 - Rate limit uses allauth's internal API (pinned at 65.22.1) and Django's local-memory cache, so each worker counts alone until a shared cache exists.
-- An invitation revoked between the two adapter steps leaves a person with no access; the middleware signs them out on the next request.
 - Membership pointers are not removed with the membership (harmless, one empty query).
 - Two concurrent sign-ins for the same address can race on deleting an invitation pointer; the worst case is a leftover pointer.
 
@@ -9345,6 +9576,242 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ## Docs updated
 ADR-0039, `docs/product/person-profile-tenant-model.md`, `docs/operations/tenant-lifecycle.md`, new `docs/operations/identity-recovery.md`, `docs/security/database-tenancy-rls.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/independent-review.md`
+
+# Independent Review — R0-005 Temporal Durable Workflow Foundation (PR #5)
+
+Written 2026-11-25. Reviewer: independent Claude Code session (Claude Opus 5.5, `claude-opus-5-5`); it did not write the change.
+Reviewed head: `b0eade9` on `feat/R0-005-temporal-foundation`, diff against `origin/feat/R0-002-ci-environments`.
+Read: `AGENTS.md`, the R0-005 spec, `evidence/R0/R0-005/report.md`, ADR-0036, the workflow docs, the full diff and all of `apps/worker/presence_worker/`, plus R0-003's `tenancy.py` and ADR on `origin/feat/R0-003-postgres-rls` for the tenant-context hand-off.
+
+## Gates run
+`.env` from `.env.example`, passwords from `openssl rand -hex 24`, `PRESENCE_DB_PORT=15442`, `PRESENCE_TEMPORAL_PORT=15443`.
+
+| Command | Result |
+|---|---|
+| `make check` | pass (worker unit tests: 7, including the replay test) |
+| `make test-integration` | pass (8 worker integration tests, 44 s; Django integration tests pass) |
+| `tools/gate_selftest.sh` | pass, including "scan-staged rejects a seeded credential" in this worktree |
+| `make services-down` | done |
+
+Extra checks:
+- `docker compose ps`: `127.0.0.1:15442->5432`, `127.0.0.1:15443->7233`; nothing else published. The UI is off (`--headless`).
+- The pulled Temporal image's repo digest is `sha256:b228dadf…41225`, matching `compose.yaml`. `temporalio==1.36.1` is pinned in `pyproject.toml` and `uv.lock`. The licences are recorded in ADR-0036 and the report.
+- Every payload in `tests/histories/reference_v1.json` was decoded. All values are synthetic (`tenant-a`, `r50755406`, hashes); none is a secret.
+- `.gitleaksignore` lists exactly the two reviewed `b8cc918` fingerprints, and the file is in `.github/protected-paths`.
+- Replay-test mutation check (each mutation was reverted afterwards):
+
+| Mutation in `workflows.py` | Replay test |
+|---|---|
+| Extra `workflow.sleep(1)` before `prepare_draft` | fails (good) |
+| `datetime.now()` in the workflow | fails (sandbox, good) |
+| Timeout removed from the human wait | **passes** (see M1) |
+| Extra timer in the `timed_out` branch | **passes** (see M1) |
+
+## Findings
+
+### M1 — major — The replay test does not cover the human wait
+`apps/worker/presence_worker/tests/histories/reference_v1.json` (events 1–3) and `tests/test_integration.py:175-188`.
+- **What is wrong:** the only committed history comes from the approve test, which signals right after the start. The signal is recorded before the first workflow task, so `wait_condition` returns at once. No timer is started and none is cancelled.
+- **Failure scenario:** someone edits the wait. They drop or change the timeout, add a timer to the timeout or reject path, or reorder commands after a late signal. `make test` stays green. Workflows already waiting in production (approvals wait up to 7 days) then hit non-determinism errors on the new worker. Two such mutations passed the replay test above. E-081 and the versioning policy rely on this test.
+- **Suggested fix:** record more histories: the signal arriving after the wait has started (timer started, then cancelled), a timeout, a rejection and a cancel during the wait. Replay all of them. Have the test assert that the approve history contains `EVENT_TYPE_TIMER_STARTED`, so the history cannot silently drop back to the shortcut path.
+
+### M2 — major — `tenant_scope` cannot take R0-003's `tenant_context()` as-is
+`apps/worker/presence_worker/activities.py:44-58, 71-95` and `contracts.py:9-21`.
+- **What is wrong:** the report says R0-003 "plugs in the transaction and `set_config` there" and that the interface does not change. But:
+  - Both activities are `async def` and run on the worker's event loop. R0-003's `tenant_context(tenant_id: UUID)` is a synchronous `transaction.atomic` plus a cursor. Django raises `SynchronousOnlyOperation` when the ORM is used from a thread with a running event loop.
+  - `TenantContext.tenant_id` is a free string matching `[A-Za-z0-9._-]{1,64}`, while R0-003 expects a UUID.
+  - The synchronous file I/O in these async activities already blocks the event loop, which Temporal's Python guidance forbids.
+- **Failure scenario:** R0-003 or R1-003 wires `tenant_context` into `tenant_scope` as the shortcut comment says. Every activity then fails at run time. Or a later author works around the error with `sync_to_async` and loses the per-transaction scoping. The current tests cannot catch this, because `tenant_scope` only logs.
+- **Suggested fix:**
+  - Make tenant-scoped activities plain `def` and give the `Worker` an `activity_executor` (a `ThreadPoolExecutor`), so each attempt runs on a thread where Django transactions work.
+  - Type `tenant_id` as `uuid.UUID`, or validate it as a UUID now, to match R0-003.
+  - Update the shortcut comment, the report and `how-to-write-a-workflow.md` to say so.
+
+### M3 — major — The artifact store is shared across tenants, and `read_artifact` checks no tenant
+`apps/worker/presence_worker/activities.py:27-40`; `contracts.py:24-27`.
+- **What is wrong:** blobs live at `var/artifacts/blobs/<sha256>` for every tenant, and `ArtifactRef` carries no tenant. `read_artifact(ref)` returns any blob whose hash is known. Checkpoints and effects are tenant-scoped, but the content is not. The "Checkpoints" and "Payloads" conventions teach later tasks to copy this store.
+- **Failure scenario (indirect resource access, AGENTS.md):** tenant B's workflow or activity input carries an `ArtifactRef` taken from tenant A, through a bug, a replayed input or a crafted start. The activity then reads A's draft under B's context. Deduplication across tenants also tells a caller whether another tenant already stored the same bytes.
+- **Suggested fix:** key blobs by tenant (`blobs/<tenant_id>/<sha256>`) and make `put_artifact` and `read_artifact` take the `TenantContext`. Add a unit test: tenant B reading tenant A's reference fails. When the store moves to the object store or PostgreSQL (R0-009/R1), it keeps the tenant key, under RLS.
+
+### m1 — minor — ADR number clash
+`docs/adrs/ADR-0036-temporal-foundation.md`. `origin/feat/R0-003-postgres-rls` already has `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`. Whichever branch merges second will have two ADR-0036s, and links will be ambiguous. Renumber this one (for example to ADR-0037) and update the report, the workflow docs, `DECISION_REGISTER.md`, `CHANGELOG.md` and the test docstring. Then run `tools/build_docs.py`.
+
+### m2 — minor — `.` and `..` pass the safe-ID check and break path scoping
+`contracts.py:6` and `activities.py:23-24`.
+- **What is wrong:** `[A-Za-z0-9._-]{1,64}` accepts `..`. `_key_path("effects", ctx, k)` then resolves to `var/artifacts/<hash>`, and so does `_key_path("checkpoints", …)`, so checkpoints and effects share a directory.
+- **Failure scenario:** tenant `..` with `request_key="apply"`. The checkpoint key `{wf_id}/apply` equals the effect's idempotency key, so `apply_effect` finds the file already there. It returns `first_time=False` and the effect is silently never applied. The report presents this regex as the path-safety control.
+- **Suggested fix:** require a UUID (this also fixes part of M2), or reject IDs that start with `.`. Add `"."` and `".."` to `test_tenant_context_rejects_unsafe_ids`.
+
+### m3 — minor — Workflow input carries the tenant, and nothing binds it to the caller or the workflow ID
+`client.py:47-60` and `workflows.py:35-58`.
+- **What already works:** the context fails closed when missing. It is a required field, validated, and a decode error fails the task.
+- **What is missing:**
+  - Any process that can reach the Temporal frontend can start a run with any `tenant_id` and signal any run. Temporal has no auth here, and inside the compose network port 7233 listens on all interfaces, so other containers can reach it.
+  - The workflow does not check that `inp.ctx.tenant_id` matches the tenant segment of its own workflow ID.
+  - `Decision.decided_by` is a string the caller claims, yet the guide says "Record who sent it".
+- **Failure scenario:** a later start path builds `TenantContext` from request data instead of the authenticated session. Activities then act for the named tenant with no second check.
+- **Suggested fix:**
+  - In the workflow, assert that `workflow.info().workflow_id` has the form `{kind}/{inp.ctx.tenant_id}/…`.
+  - Document that `start_*` helpers are the trust boundary and must derive `ctx` from the authenticated server-side session.
+  - Say that `decided_by` is unverified until the Action Broker checks it.
+  - Note mTLS or namespace authorization for R0-009.
+
+### m4 — minor — The checkpoint marker is written non-atomically, and retries are unbounded
+`activities.py:76-79` and `workflows.py:37-42`.
+- **What is wrong:** `marker.write_text(...)` can leave truncated JSON if the worker dies mid-write. `prepare_draft` has no `retry_policy`, so the default applies: unlimited attempts.
+- **Failure scenario:** every later attempt fails in `json.loads` and retries forever. The workflow is stuck and the logs fill up.
+- **Suggested fix:**
+  - Write the marker with tmp-plus-`replace`, as `put_artifact` already does.
+  - Give `prepare_draft` an explicit retry policy with `maximum_attempts`, and mark decode errors non-retryable, as the guide's "timeout and a retry policy" rule says.
+
+### m5 — minor — The real activities do not heartbeat, and the cancel test uses a substitute
+`workflows.py:51-57` and `tests/test_integration.py:214-236`.
+- **What is wrong:** `apply_effect` uses `WAIT_CANCELLATION_COMPLETED` but never heartbeats, so a cancel cannot reach it until it finishes. The test proves cancellation only for a heartbeating stand-in. Neither activity sets a `heartbeat_timeout`.
+- **Failure scenario:** once `prepare_draft` becomes a real model call, a worker killed mid-stage is detected only after `start_to_close` (5 min).
+- **Suggested fix:** when an activity can run long, heartbeat in it and set a `heartbeat_timeout`. Say in the guide that the cancel test must use the real activity once it can block.
+
+### m6 — minor — `revalidate()` fails open
+`activities.py:61-63`. It is documented as a shortcut until R1-003, and the reference effect is harmless. But the guide tells later tasks to call it "before any external side effect", and today it allows every action.
+- **Failure scenario:** a workflow added before R1-003 copies the pattern and performs a real side effect with no authority check.
+- **Suggested fix:** allow only `"reference.apply"` and raise for any other action, so copied code fails closed until the Action Broker lands.
+
+### n1 — nit — The recorded history includes the developer's hostname
+`tests/histories/reference_v1.json` holds the worker identity `949532@pop-os` in a public repository. Set `identity="test-worker"` on test workers before re-recording (M1 needs a re-record anyway).
+
+### n2 — nit — The retry test does not change workers
+`tests/test_integration.py:238-253` retries on the same in-process worker. The test is still valid, because the context comes from the input. The report's wording "after a retry on another worker" claims slightly more than the test shows.
+
+## Checklist summary
+| Area | Result |
+|---|---|
+| Determinism | No wall clock, randomness or I/O in workflow code; the sandbox and replay catch obvious changes. Replay coverage of the wait is missing (M1). |
+| Idempotency | Workflow ID policy and the effect record with `O_EXCL` are correct. Edge cases: m2, m4. |
+| Large payloads | 64 KiB codec on client and worker; the history-size test passes; references only. |
+| Tenant context | Typed, required and fails closed when missing. Not bound to the caller (m3), not UUID-compatible with R0-003, and async activities cannot host the DB scope (M2). The artifact store is not tenant-scoped (M3). |
+| Exposure | 127.0.0.1 only; UI off; verified. |
+| Secrets | None in inputs, history or logs (history decoded). |
+| Dependencies and pins | Image pinned by digest (verified), SDK pinned and its cooldown explained, licences recorded. |
+| Tests | Deterministic and passed on first run. Integration tests use real one- or two-second timeouts and take about 45 s; no flakiness seen in one run. |
+| Allowlist | Exactly the two reviewed fingerprints; protected path. |
+
+## Verdict
+**Changes requested.** No blockers. Three major findings (M1 replay coverage of the human wait, M2 async activities incompatible with R0-003's tenant context, M3 cross-tenant artifact store) should be fixed before merge, because later workflows will copy these conventions. All gates pass. The minor findings and nits can be fixed in the same repair pass. m1 (the ADR-0036 clash) must be settled before whichever of R0-003 and R0-005 merges second.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/report.md`
+
+# Implementation Report — R0-005 Temporal Durable Workflow Foundation
+
+Written 2026-11-25. Spec: [R0-005](../../../specs/R0/R0-005-temporal-foundation.md). Decisions: [ADR-0037](../../../docs/adrs/ADR-0037-temporal-foundation.md).
+
+- Starting commit: `1f5d8a4` (docs(R0-002): record public repository and branch protection on main), on branch `feat/R0-002-ci-environments`.
+- Resulting commit: the head of branch `feat/R0-005-temporal-foundation`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; operator away. No controller yet (R0-011).
+- Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
+- Task/spec hash: sha256 `25be7fc4987814afb96b70652643026e0fc26cd628d7cedad88f2eab018ced95` of `specs/R0/R0-005-temporal-foundation.md`.
+- Changed files: `apps/worker/presence_worker/` (new), `apps/worker/README.md`, `compose.yaml`, `Makefile`, `pyproject.toml`, `uv.lock`, `.env.example`, `.gitignore`, docs listed below.
+- Migrations: none. The development server keeps history in memory.
+- Rollback: revert the branch; `docker compose rm -sf temporal`. No business data.
+
+## Versions (checked against official sources on 2026-11-25)
+Sources: PyPI JSON API, GitHub releases of `temporalio/temporal`, `temporalio/cli` and `temporalio/sdk-python`, Docker Hub.
+
+| Item | Pinned | Rule applied |
+|---|---|---|
+| `temporalio` (Python SDK) | 1.36.1 | 1.37.0 released 2026-11-24, under one day old: cooldown (ADR-0034). abi3 wheels work on Python 3.15.2. |
+| Temporal CLI image (dev server) | `temporalio/temporal:1.10.1`, digest `sha256:b228dadf…41225` | newest CLI release (2026-11-13). |
+| Temporal server (production) | not deployed here | newest stable is v1.32.2 (2026-11-02); R0-009 deploys it with PostgreSQL. |
+
+## Dependencies (review)
+`uv audit` reports no known vulnerabilities across 25 packages on 2026-11-25. No duplication: there is no other workflow engine or protobuf library in the repository.
+
+| Dependency | Licence | Maintenance | Why needed / duplication |
+|---|---|---|---|
+| temporalio 1.36.1 | MIT | official Temporal SDK; frequent releases (latest 2026-11-24) | workflow engine client and worker (ADR-0005, ADR-0033) |
+| nexus-rpc 1.5.0 (transitive) | MIT | Temporal project | required by the SDK |
+| protobuf 7.36.2 (transitive) | BSD-3-Clause | Google | wire format used by the SDK |
+| types-protobuf (transitive) | Apache-2.0 | typeshed | type stubs |
+| typing-extensions 4.16.0 (transitive) | PSF-2.0 | Python core developers | typing backports |
+| Temporal CLI container (not a package) | MIT | Temporal project | development and CI server only |
+
+## Tests
+- `make check` passes: format, lint, mypy strict (now includes `apps/worker`), Django and web tests, and 12 worker unit tests: one effect per idempotency key, checkpointed stage not recomputed, tenants do not share effect records, tenant B cannot read tenant A's artifact reference, an unreadable checkpoint fails without retry, `revalidate()` refuses unknown actions, oversized payload rejected, unsafe IDs (including `.`, `..` and a non-UUID tenant) rejected, workflow module does not import activities, **replay of four committed histories** (`tests/histories/reference_v1_{approve,reject,timeout,cancel}.json`), a check that each history entered the timed wait (`EVENT_TYPE_TIMER_STARTED`; approve also has the timer cancelled, timeout has it fired), and a check that the histories carry only the fixed test identities.
+- `make test-integration` passes (9 worker integration tests against the compose server, about 45 s): approve with the signal sent after the wait has started (history under 64 KiB while the draft is above it, history replays), duplicate start returns the same run then a rejection, human-wait timeout, cancel during the human wait (each of these four replays its history and records it with `PRESENCE_RECORD_HISTORY=1`), a workflow whose ID names another tenant fails with `TenantMismatch`, cancel during the activity (activity sees the cancel and cleans up), retry keeps the same tenant context (attempts 1 and 2 on the same worker both see the workflow's tenant; the context comes from the input, so a different worker would see the same), oversized start rejected, worker killed and restarted.
+- **Recovery test for R0-010** (`test_killed_worker_resumes_without_repeating_checkpoint`): a worker process (`python -m presence_worker`) completed `prepare_draft`, then was killed with SIGKILL while the workflow waited for a human decision. A new worker process started, the decision was signalled, and the workflow completed. History shows `prepare_draft` and `apply_effect` each scheduled exactly once. Result: pass, 2026-11-25; again on 2026-12-01 after the review repair.
+- Review repair, 2026-12-01: `make check`, `make test-integration`, `make scan-secrets` and `tools/gate_selftest.sh` pass (ports 15452 and 15453; `make services-down` afterwards). Replay mutation check: removing the wait's timeout, adding a timer on the timeout path, on the reject path, or before the effect each makes the replay test fail. `tools/ci_run.py` was not rerun after the repair.
+- Earlier: `python3 tools/ci_run.py`, `make scan-secrets` and `tools/gate_selftest.sh`: pass, apart from the protected-paths stage, which needs the owner's label. The first run of this task hit a worktree gap: `make scan-staged` scanned 0 commits and exited 0, so the pre-commit hook ran on every commit but checked nothing. The R0-002 fix (f208a1c, mounting the shared `.git` directory) was merged into this branch, and the self-test now rejects a seeded credential here too.
+
+## Security checks
+- Temporal binds only to `127.0.0.1` (`PRESENCE_TEMPORAL_PORT`, default 17233); the web UI is off.
+- Payloads above 64 KiB are rejected by the shared codec; the integration test checks that a larger draft stays out of history.
+- Signals carry no authority: the decision is recorded and `revalidate()` runs before the effect (ADR-0003).
+- `TenantContext.tenant_id` is a `UUID`, matching R0-003's `tenant_context(UUID)`; profile and trace IDs match `[A-Za-z0-9._-]`, 1 to 64 characters, with no leading dot, so `.` and `..` are rejected.
+- Artifact blobs are stored per tenant (`blobs/<tenant_id>/<sha256>`); `put_artifact` and `read_artifact` take the `TenantContext`, so a reference from another tenant finds nothing.
+- The workflow fails (`TenantMismatch`) unless its ID was built for the input tenant. `start_*` helpers are the trust boundary and must build the context from the authenticated session; `Decision.decided_by` is unverified until R1-003; Temporal caller authentication (mTLS or namespace authorization) is for R0-009.
+- No secret in source, history or fixtures. After the R0-002 fix, `make scan-secrets` flagged two `generic-api-key` matches in commit b8cc918, lines 22 and 132 of `tests/histories/reference_v1.json`. Both are base64 Temporal payloads that decode to a synthetic `request_key` (a uuid4 hex the integration test generated), not a credential. c6e7c94 had already re-recorded the history with a short, low-entropy key. Because b8cc918 stays in branch history, `.gitleaksignore` lists exactly those two fingerprints with the reason. The gitleaks rules are unchanged, and `.gitleaksignore` is now in `.github/protected-paths`.
+- The SDK time-skipping server is not used because it downloads an unpinned binary (ADR-0037).
+
+## Acceptance criteria
+| Criterion | Evidence |
+|---|---|
+| workflow/activity packages separated | `workflows.py` calls activities by name; unit test checks it imports no activity code |
+| deterministic workflow test | replay unit test on four committed histories covering the timed human wait; integration tests replay fresh histories |
+| idempotent activity example | `apply_effect` with key `{workflow_id}/apply`; unit test |
+| cancellation | two integration tests (during wait, during activity) |
+| checkpoint/artifact-reference pattern | `prepare_draft` stores the draft by sha256 and returns `ArtifactRef`; unit and restart tests |
+| versioning/deployment policy documented | `docs/architecture/workflows-and-temporal.md` |
+| large payload not stored in history | codec limit, unit and integration tests |
+| worker killed mid-workflow resumes (R0-010) | recovery test above |
+| tenant context matches after retry | integration retry test |
+
+## Cost/resource budget
+Development server baseline on 2026-11-25, idle after the test run: about 134 MiB memory (`docker stats`), image 180 MB, no volume (history in memory). Production with PostgreSQL will need more; R0-009 should measure there.
+
+## Reviewer
+Independent review on 2026-11-25: [independent-review.md](independent-review.md), changes requested (M1–M3, m1–m6, n1–n2). Repaired on 2026-12-01:
+
+| Finding | Fix |
+|---|---|
+| M1 replay misses the wait | four histories (approve after the wait started, reject, timeout, cancel during the wait); unit test asserts `TIMER_STARTED` in each |
+| M2 async activities vs R0-003 | tenant-scoped activities are plain `def` on a `ThreadPoolExecutor` (`build_worker`); `tenant_id` is a `UUID` |
+| M3 shared artifact store | blobs keyed by tenant; `put_artifact`/`read_artifact` take `ctx`; cross-tenant read test |
+| m1 ADR clash | renumbered to ADR-0037 |
+| m2 `.` and `..` | tenant is a UUID; other IDs reject a leading dot; tests added |
+| m3 tenant not bound | workflow checks its ID against the input tenant; trust boundary, `decided_by` and R0-009 auth documented |
+| m4 marker and retries | atomic marker write; `prepare_draft` retry policy with `maximum_attempts=5`; unreadable marker is non-retryable |
+| m5 heartbeats | follow-up (below); rule added to the guide |
+| m6 `revalidate()` fails open | allowlist of `reference.apply` only; anything else is refused, non-retryable |
+| n1 hostname in history | test client and worker use fixed identities; unit test checks |
+| n2 retry wording | wording fixed |
+
+The owner should review the pull request; it touches protected paths (`compose.yaml`, `Makefile`, `.github/protected-paths`, `.gitleaksignore`), which need the owner's label.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage. No paid service used.
+
+## Shortcuts (marked `shortcut:` in code)
+- `tenant_scope()` only logs the tenant. R0-003 is merged (2026-12-01), but wiring `presence_core.tenancy` into the worker is not small: the worker has no Django setup, no activity touches the database yet (the artifact store is files), and the server-free unit tests would then need PostgreSQL. Follow-up for the first activity that uses tenant tables: call `django.setup()` in `presence_worker.__main__`, and in `tenant_scope()` call `reset_tenant_setting()` (requested by the R0-003 reviewer) and wrap the `yield` in `with tenant_context(ctx.tenant_id):`. Activities are already synchronous and on a thread pool, and `tenant_id` is a `UUID`, so the interface does not change.
+- `revalidate()` allows only `reference.apply` until the Action Broker (R1-003).
+- Artifacts and effect records are local files under `var/`; object store and PostgreSQL in R0-009/R1.
+- Worker logs are plain text with the correlation fields; JSON logs and OpenTelemetry in R0-006.
+- Outbox: design only (in the workflows doc); R0-003's row-level security now exists, and the table is built by the first task that needs it.
+
+## Known limitations
+- Metrics from the spec's Observability section (queue backlog, failures and retries, workflow duration) and spans are not built; R0-006 owns telemetry.
+- Follow-up (review m5): the real activities do not heartbeat and set no `heartbeat_timeout`, and the cancel-during-activity test uses a heartbeating stand-in. Add both when an activity can run long (for example a real model call in `prepare_draft`).
+- `temporalio` 1.37.0 was skipped for the cooldown; upgrade in a later change.
+- Integration tests use real one- or two-second timeouts and take about 45 s.
+- Fixed: `make scan-staged` silently passed inside Git worktrees. The R0-002 fix f208a1c is merged here (see Tests).
+
+## Docs updated
+`docs/architecture/workflows-and-temporal.md`, new `docs/architecture/how-to-write-a-workflow.md`, `apps/worker/README.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, ADR-0037; compiled exports rebuilt with `tools/build_docs.py`.
 
 
 ---
