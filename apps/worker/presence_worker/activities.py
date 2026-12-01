@@ -62,8 +62,8 @@ def read_artifact(ctx: TenantContext, ref: ArtifactRef) -> bytes:
 @contextmanager
 def tenant_scope(ctx: TenantContext) -> Iterator[None]:
     """Everything an activity does for a tenant runs inside this scope."""
-    # shortcut: only logs the context; R0-003 wraps the yield in `with tenant_context(ctx.tenant_id):` (sync, so the
-    # activity must be a plain def on the thread pool).
+    # shortcut: only logs; no activity uses the database yet. The first one that does calls django.setup() in the
+    # worker, then here presence_core.tenancy.reset_tenant_setting() and wraps the yield in tenant_context().
     info = activity.info()
     fields = {
         "workflow_id": info.workflow_id,

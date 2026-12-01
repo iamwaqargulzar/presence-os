@@ -88,11 +88,11 @@ The owner should review the pull request; it touches protected paths (`compose.y
 Not measured; the desktop session does not expose usage. No paid service used.
 
 ## Shortcuts (marked `shortcut:` in code)
-- `tenant_scope()` only logs the tenant; R0-003 wraps its `yield` in `with tenant_context(ctx.tenant_id):`. Activities are already synchronous and on a thread pool, so the interface does not change.
+- `tenant_scope()` only logs the tenant. R0-003 is merged (2026-12-01), but wiring `presence_core.tenancy` into the worker is not small: the worker has no Django setup, no activity touches the database yet (the artifact store is files), and the server-free unit tests would then need PostgreSQL. Follow-up for the first activity that uses tenant tables: call `django.setup()` in `presence_worker.__main__`, and in `tenant_scope()` call `reset_tenant_setting()` (requested by the R0-003 reviewer) and wrap the `yield` in `with tenant_context(ctx.tenant_id):`. Activities are already synchronous and on a thread pool, and `tenant_id` is a `UUID`, so the interface does not change.
 - `revalidate()` allows only `reference.apply` until the Action Broker (R1-003).
 - Artifacts and effect records are local files under `var/`; object store and PostgreSQL in R0-009/R1.
 - Worker logs are plain text with the correlation fields; JSON logs and OpenTelemetry in R0-006.
-- Outbox: design only (in the workflows doc), because the table needs row-level security from R0-003.
+- Outbox: design only (in the workflows doc); R0-003's row-level security now exists, and the table is built by the first task that needs it.
 
 ## Known limitations
 - Metrics from the spec's Observability section (queue backlog, failures and retries, workflow duration) and spans are not built; R0-006 owns telemetry.
