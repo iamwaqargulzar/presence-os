@@ -2,6 +2,16 @@ import uuid
 
 from django.db import models
 
+# AI registries live in their own module (R0-007); imported here so Django finds them.
+from presence_core.ai.models import (  # noqa: F401
+    AiModel,
+    DevelopmentController,
+    EvaluationRun,
+    ExecutionProfile,
+    Harness,
+    TaskClassRoute,
+)
+
 
 # Fixture tables that prove the tenant pattern (R0-003); real entities arrive with R0-004.
 class RlsFixtureParent(models.Model):

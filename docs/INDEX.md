@@ -152,6 +152,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/handoff/log/2026-11-25-r0-001-repository-toolchain.md`](../docs/handoff/log/2026-11-25-r0-001-repository-toolchain.md) — Session Handoff — 2026-11-25 — R0-001 repository and toolchain
 - [`docs/handoff/log/2026-11-25-r0-002-ci-environments.md`](../docs/handoff/log/2026-11-25-r0-002-ci-environments.md) — Session Handoff — 2026-11-25 — R0-002 CI and environments
 - [`docs/handoff/log/2026-11-25-specification-baseline.md`](../docs/handoff/log/2026-11-25-specification-baseline.md) — Session Handoff — 2026-11-25 — Specification baseline
+- [`docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md`](../docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md) — Session Handoff — 2026-12-01 — R0-007 AI capability, execution profiles and PresenceBench
 
 ## infrastructure
 - [`docs/infrastructure/backup-disaster-recovery.md`](../docs/infrastructure/backup-disaster-recovery.md) — Backup, Disaster Recovery, RPO/RTO

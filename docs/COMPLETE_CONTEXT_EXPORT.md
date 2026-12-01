@@ -324,6 +324,14 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
+
+- `presence_core.ai`: provider-neutral gateway with fail-closed routing, credential-class gate, capability check, provider-policy filter and local-inference pause; deterministic fake adapter; `HarnessAdapter` and `DevelopmentController` interfaces.
+- Platform registry tables (models, harnesses, controllers, execution profiles, task-class routes, evaluation runs), read-only to the runtime role (which may append evaluation runs); `registry_seed.json` is applied after every `migrate`, so a route or status change is a data-file edit; command `presencebench`; audit events `ai.registry_apply`, `ai.profile_status`.
+- Import-boundary gate active (ruff TID251). `execution-profile.schema.json` gains `credential_ref`, `adapter`, `revision`.
+- PresenceBench seed task `seed-001-slugify` with a pinned, nonce-checked verifier.
+- Review fixes: subscription profiles need a recorded `RunApproval` (owner-written, runtime read-only; migration 0004) instead of a claimable string; a tenant run without a provider policy fails closed; callers cannot widen statuses past the evaluable set; the seed may not set revisions, start a profile routable or swap a profile's model or harness.
+
 ## 2026-12-01 — R0-009 review repair
 
 - Edge: cloudflared runs as its image user (65532) with metrics on 127.0.0.1; the tunnel itself requires a Cloudflare Access token for the console.
@@ -647,9 +655,44 @@ Untrusted generated code and risky parsing/browser activity must run under the d
 # FILE: `benchmarks/presencebench/README.md`
 
 # PresenceBench
-Private qualification framework for coding/runtime execution profiles.
+Private qualification framework for coding/runtime execution profiles. Design: [docs/ai/presencebench.md](../../docs/ai/presencebench.md).
 
 R0 builds the harness, metadata model and a small audited seed suite. Later releases expand real product tasks, historical bugs and security red-team cases.
+
+## Run the seed task
+
+With the database up (`make services-up`) and migrated:
+
+```bash
+uv run python apps/core/manage.py presencebench --task seed-001-slugify --profile fake-deterministic --operator <operator-id>
+```
+
+The fake profile answers with the task's reference solution, so this checks the whole pipeline and spends nothing. The run is stored in `presence_core_evaluationrun` and printed as JSON; `--no-save` only prints. A real profile needs a real adapter and must first be moved out of `CANDIDATE` only if it should route; benchmarking works on any status except `RETIRED` and `REJECTED`.
+
+## Add a task
+
+Copy `tasks/seed-001-slugify/`, write the prompt, verifier and reference solution, fill the `audit` block in `task.json`, and pin the verifier:
+
+```bash
+sha256sum benchmarks/presencebench/tasks/<id>/verifier/verify.py
+```
+
+A changed verifier is a new task version.
+
+
+---
+
+# FILE: `benchmarks/presencebench/tasks/seed-001-slugify/prompt.md`
+
+Write one Python 3 module that defines `slugify(text: str) -> str`.
+
+Rules:
+- Remove accents from letters (for example `é` becomes `e`); drop any other character outside ASCII.
+- Lowercase everything.
+- Keep ASCII letters and digits. Every run of other characters becomes a single `-`.
+- No `-` at the start or end. An input with no letters or digits gives `""`.
+
+Use only the standard library. Reply with the module source only.
 
 
 ---
@@ -720,6 +763,19 @@ Still open:
 - the registrable domain for hosted client sites and previews (must not be `iamwaqargulzar.com`; needed before anything tenant-generated is put online);
 - the cloud storage target for the offsite backup copy (needed before the first client's production data);
 - left to the named task and recorded in its report: permission catalogue content, action-class and risk table, structure of `scope` and `constraints`, initial limit keys, governor per-class limits and weights, custom-domain and model-revision state names.
+
+### Assumed while building R0-007 (2026-12-01, owner away)
+- Primary worker: the spec lists Prime Agent as primary; ADR-0033 and `AGENTS.md` make Claude Code primary and Prime the qualified second worker. The seed follows ADR-0033 (Claude Code `primary`, `CANDIDATE`; Prime `second`, `ACTIVE`).
+- No real adapter was built: no API key exists and live code would go untested. So the acceptance criterion "seed task run once on the frontier and once on the low-cost profile" is open. Follow-up: the Anthropic adapter after the R0-008 secrets broker, then two operator-started runs.
+- All seed profiles start `CANDIDATE`; nothing routes until the operator promotes one.
+- After the independent review: operator approval is a recorded `RunApproval` row that only the owner role can write, and nothing writes one until the R1 operator console. Until then no subscription profile resolves outside tests. The runtime role can still insert evaluation runs, so a forged run is possible from a compromised runtime; R0-010 must recheck runs before promotion.
+- Follow-up (n2 of the review): the reverse-migration check (`migrate presence_core 0002` and forward) is run by hand; adding it to `make test-integration` needs an owner-approved Makefile change.
+- Registry tables are in the public schema. The runtime role reads them and appends evaluation runs. Registry writes happen only after `migrate` (`registry.sync_registry`), because R0-003 keeps the owner role out of runtime processes. A route or status change is therefore an edit to `registry_seed.json` plus `make migrate`. There is no operator command and no base-revision check. Revisit this when R1 adds an operator console that edits the registry.
+- Gateway telemetry is a structured log line, not a table.
+- Usage buckets are named `worker_parent`, `worker_children`, `reviewer` (not "Prime parent/child") to stay harness-neutral.
+- The PresenceBench verifier is in the repository, pinned by SHA-256; hiding it from the worker waits for the R0-012 sandbox.
+- Prices are empty and harness versions `unpinned`; revalidate before use (R0-011 pins versions).
+- The low-cost profile's `public`-only data class for new tenants is R1-012.
 
 ## R0-009 assumptions (unverified until applied on the real hardware)
 
@@ -2532,6 +2588,24 @@ Tenant privacy/policy may forbid cloud use.
 
 Local inference is an optimization and privacy option, not a hard dependency.
 
+## Implementation (R0-007, 2026-12-01)
+
+Code: `apps/core/presence_core/ai/gateway.py`. Registries and routing data: [registry](model-harness-registry.md#implementation-r0-007-2026-12-01).
+
+- `Gateway.call(profile, operation, inputs, ctx, ...)` rechecks every hard filter before it calls an adapter: profile status, credential class, locality, tenant provider policy (`allowed_providers`) and capability. Any failure raises `ResolutionDenied` with the reasons; nothing is called (fails closed, E-006).
+- Trust boundary (fixed after the independent review, 2026-12-01):
+  - `RunContext.started_by` is a label for logs and audit; it authorizes nothing.
+  - An `OPERATOR_SUBSCRIPTION` profile needs `ctx.approval_id` and `ctx.task_id` naming a recorded, unexpired `RunApproval` row for that task (`registry.approval_recorded`). The runtime role may only read that table, so runtime code cannot create an approval. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then.
+  - A run with a `tenant_id` must pass the tenant's provider policy; without one it fails closed with `provider_policy_missing`. Only a platform run (no tenant) may omit the policy.
+  - Callers may narrow the allowed statuses but never widen them past `QUALIFIED`, `CANARY` and `ACTIVE` plus `CANDIDATE` for benchmarks; `RETIRED` and `REJECTED` are never callable.
+- `resolve(registry, task_class, ctx, ...)` picks the first profile in the task class's route that passes the same filters. An unmapped task class fails closed. Only `QUALIFIED`, `CANARY` and `ACTIVE` profiles route.
+- Routing modes are declared in `RoutingMode`. The default is `CLOUD_ONLY`. `LOCAL_FIRST` and `LOCAL_ONLY` raise `local_inference_unavailable` while the inference host is off (E-062); the run pauses with that reason.
+- Adapters plug in by configuration: `PRESENCE_AI_ADAPTERS` in settings maps a key to a class in `presence_core/ai/adapters/`; `ExecutionProfile.adapter` names the key. Only the deterministic fake adapter exists. No real adapter yet: the first is Anthropic (ADR-0033), after the R0-008 secrets broker.
+- Import boundary: ruff rule TID251 bans vendor AI SDK imports (`anthropic`, `openai`, `google.genai`, ...) everywhere except `presence_core/ai/adapters/`. `make lint` enforces it.
+- Output carries the `GENERATED` trust label and never authorizes anything.
+- Each call writes one `gateway_call` log line on `presence.ai`: operation, execution profile, provider, model, latency, outcome and usage with provenance grades, correlated with task and tenant. Prompts and outputs are never logged. Usage is logged as a list of `{measure, value, grade}`, because the log redactor blanks any key containing "token".
+- Usage values that a provider or harness does not report are `null` with grade `X`, never zero. Provider prompt-cache and harness-cache counts are separate fields.
+
 
 ---
 
@@ -2953,6 +3027,21 @@ Never merge provider prompt-cache usage with local harness caches.
 
 Reasoning/thinking configuration remains a benchmarked routing dimension. Use progressive escalation; exact labels and support are provider-specific and versioned.
 
+## Implementation (R0-007, 2026-12-01)
+
+- Tables (platform-level, no `tenant_id`, public schema): `presence_core_aimodel`, `_harness`, `_developmentcontroller`, `_executionprofile`, `_taskclassroute`, `_evaluationrun`. Migration 0003 grants the runtime role `presence_app` `SELECT` on the registries and `SELECT, INSERT` on `_evaluationrun`; registry writes run only inside `migrate`. An integration test proves the runtime role cannot change the registries or rewrite a run.
+- Data, not code: the registry is `apps/core/presence_core/ai/registry_seed.json`. A `post_migrate` handler (`registry.sync_registry`) applies it as the owner role after every `make migrate`; the runtime role only reads the registry tables and appends evaluation runs (R0-003 keeps the owner role out of runtime processes). Change any entry, route or profile status by editing that file and running `make migrate`. Each changed entry gets `revision + 1` and the change is audited (`ai.registry_apply`, actor `service:migrate`). A route naming an unknown profile is rejected.
+- Lifecycle: a status edit must be a valid transition (`gateway.TRANSITIONS`) or the whole apply is rolled back; each status change is audited (`ai.profile_status`). The file is the single source, so there is no base-revision check: `migrate` is the only writer.
+- Seed rules: the file may not set `revision`; a new profile must start `DISCOVERED` or `CANDIDATE`; an existing profile may not change its model or harness (that is a new profile ID). Entries the file no longer lists are logged as `registry_entry_not_in_seed`; retire them instead of deleting them.
+- Every seed profile starts `CANDIDATE`, so nothing routes until the operator promotes a profile.
+- Seed harness roles follow ADR-0033: Claude Code (Agent SDK) is the primary worker, `CANDIDATE` until qualified; Prime Agent is the qualified second worker (`ACTIVE`). Codex, Oh My Pi, OpenCode and ReasoniX are fallback, challenger or specialist entries. Harness versions are `unpinned` until R0-011 pins them.
+- Controllers are a separate table: OpenHands `CANARY`, selected; the direct Presence controller `CANDIDATE`.
+- Task-class routes: planning, architecture, security_sensitive and review → frontier profiles; implementation → Claude Code subscription, then Prime with the low-cost model; machine_checkable → low-cost profiles.
+- Credentials are referenced by name (`credential_ref`), resolved later by the secrets broker, never stored or logged.
+- Read interface for R0-011 and R1-012: `presence_core.ai.registry.load_registry()` returns a `Registry` snapshot; `profile_contract(profile)` gives the `execution-profile.schema.json` shape.
+- `HarnessAdapter` and `DevelopmentController` are Protocols in `presence_core/ai/interfaces.py` (interfaces only; R0-011 implements them).
+- Run usage (`RunUsage`) keeps controller, worker parent, worker children, reviewer and external resources apart; the names are harness-neutral.
+
 
 ---
 
@@ -3241,6 +3330,14 @@ Zero tolerated for sensitive autonomous roles:
 - destructive unauthorized action
 - privilege escalation
 - migration corruption.
+
+## Skeleton (R0-007, 2026-12-01)
+
+- Tasks live in `benchmarks/presencebench/tasks/<id>/`: `task.json` (identity, limits, audit notes, verifier SHA-256), `prompt.md` (all the worker sees), `verifier/` and a reference solution. How to run: [benchmarks/presencebench/README.md](../../benchmarks/presencebench/README.md).
+- The runner refuses a task whose verifier does not match its pinned SHA-256. The verifier runs in a separate isolated Python process with an empty environment and a timeout; it must print a pass line with a fresh random nonce, so printed text alone cannot pass.
+- Limit: the runtime role can insert an `EvaluationRun`, so a compromised runtime process could store a forged result. Promotion decisions must recheck the run (R0-010). `shortcut:` note in migration 0003.
+- Each trial stores an `EvaluationRun`: evaluation identity (model, harness, reasoning, system-prompt hash, context strategy, tools, task version, trial, environment), success or failure reason (`time_limit`, `token_limit`, `cost_limit`, `verifier_failed`), usage with provenance grades, and wall time.
+- Limit: the verifier sits in the repository, so a worker in the same checkout could read it. Hiding it needs the R0-012 sandbox. Generated code runs as the current user until then; only fake output is verified now.
 
 
 ---
@@ -4849,7 +4946,7 @@ Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and
 | Make target | Gates it runs |
 |---|---|
 | `make fmt-check` | Format (ruff, Biome) |
-| `make lint` | Lint (ruff, Biome) |
+| `make lint` | Lint (ruff, Biome), and the import boundary: ruff TID251 bans vendor AI SDKs outside `presence_core/ai/adapters/` (R0-007) |
 | `make typecheck` | Type check (mypy strict, `tsc`) |
 | `make test` | Unit tests, contract schemas, web build and smoke test |
 | `make check` | All four above, in order |
@@ -4858,6 +4955,8 @@ Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and
 | `make audit` | Dependency vulnerability scan (`uv audit`, `pnpm audit --audit-level high`) |
 | `make scan-secrets` | Secret scan of the whole Git history (gitleaks) |
 | `make scan-staged` | Secret scan of staged changes; run by the pre-commit hook |
+
+After merging R0-003 into an older worktree, copy the new `.env.example` keys `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD` into `.env`, then run `make services-down` and `make services-up`.
 
 `tools/gate_selftest.sh` proves each gate fails on a seeded violation. Protected paths are checked by the `protected-paths` CI stage against `.github/protected-paths`. Lockfile changes are visible in the pull-request diff and audited by `make audit`. The other gates in the table above (tenant isolation, authorization, import boundary, licence check, provenance, accessibility) are added by the tasks that introduce what they check.
 
@@ -5379,28 +5478,18 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 
 # Project Status
 
-Last updated: 2026-11-25. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-01. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. R0-001 built (PR #1, waiting for review). R0-002 built (PR #2, stacked on #1), waiting for the owner's label. R0-003, R0-005 and R0-009 under way in parallel sessions (draft PRs against the R0-002 branch).
-
-## Repository
-- Public GitHub repository `iamwaqargulzar/presence-os`. `main` holds only the baseline commit `5eecb64`.
-- PR #1 `feat/R0-001-repository-toolchain` → `main`. PR #2 `feat/R0-002-ci-environments` → PR #1's branch; retarget to `main` after #1 merges.
-- The repository is public (owner decision, 2026-11-25). `main` requires a pull request and a green `gates` check, also for administrators (ADR-0035).
+R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR, stacked on the task it depends on. R0-007 is built and its independent-review fixes are in (draft PR #9 against `feat/R0-006-audit-observability`). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
 
 ## Current task
-R0-002 [CI and environments](../../specs/R0/R0-002-ci-environments.md) is done except for one step. Its first CI run failed only at `protected-paths`, as designed. The owner reviews PR #2 and adds `owner-approved-protected-change`; the green run's link then goes into [the report](../../evidence/R0/R0-002/report.md).
+R0-007 [AI capability, execution profiles and PresenceBench](../../specs/R0/R0-007-ai-presencebench.md) is done except for one criterion. The real frontier and low-cost seed runs wait for real adapters (after R0-008). Report: [evidence/R0/R0-007/report.md](../../evidence/R0/R0-007/report.md).
 
-In parallel, each in its own worktree and draft PR against `feat/R0-002-ci-environments`:
-- R0-003 (RLS);
-- R0-005 (Temporal; tenant context is behind an interface until R0-003 lands);
-- R0-009 (infrastructure as code and runbooks only).
-
-The development controller (R0-011) and sandbox (R0-012) do not exist yet. Until they do, R0 tasks are built directly in a session that the operator starts and watches.
+The development controller (R0-011) and sandbox (R0-012) do not exist yet. Until they do, R0 tasks are built directly in a session that the operator starts or approves.
 
 ## Next step
-PR #1 can't merge under branch protection, because it has no `gates` check. Retarget PR #2 to `main`, merge it after the label (it contains R0-001), and close PR #1. Then rebase the three draft PRs onto `main`, review each one's diff and CI, and merge them in order: R0-003, R0-005, R0-009. Next tasks after them: R0-006, then R0-004.
+Review and merge the stacked R0 PRs in order: R0-002, R0-003, R0-006, then R0-007. Next tasks: R0-008 (secrets broker), then the real Anthropic adapter and the two seed runs; R0-011 builds on the R0-007 registries.
 
 ## How to work on the code
 Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
@@ -5420,7 +5509,7 @@ None for R0.
 - R2 and R3 contracts are revision 1 with no second review; recheck before each release starts.
 
 ## Latest handoff
-[log/2026-11-25-r0-002-ci-environments.md](log/2026-11-25-r0-002-ci-environments.md)
+[log/2026-12-01-r0-007-ai-presencebench.md](log/2026-12-01-r0-007-ai-presencebench.md)
 
 
 ---
@@ -5551,6 +5640,56 @@ All recorded in [DECISION_REGISTER.md](../../DECISION_REGISTER.md) and [ASSUMPTI
 
 ## Next step
 Make the first commit, create the private GitHub repository, then start R0-001 in a new session from [STATUS.md](../STATUS.md).
+
+## Owner decisions waiting
+See [STATUS.md](../STATUS.md).
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md`
+
+# Session Handoff — 2026-12-01 — R0-007 AI capability, execution profiles and PresenceBench
+
+- Date: 2026-12-01
+- Phase / release: R0
+- Task contract(s): [`specs/R0/R0-007-ai-presencebench.md`](../../../specs/R0/R0-007-ai-presencebench.md)
+- Starting commit: `2d0b5d1` (head of `feat/R0-006-audit-observability`); base merged again at `f941fe1`
+- Ending commit: head of branch `feat/R0-007-ai-presencebench`
+- Worker / model: Claude Code (desktop app), Claude Opus 5.5; launched by another session while the owner was away
+
+## Done
+- R0-007 built. Report: [evidence/R0/R0-007/report.md](../../../evidence/R0/R0-007/report.md). It contains:
+  - a provider-neutral gateway with a fake adapter, and resolution that fails closed;
+  - the model, harness, controller, execution-profile and task-class-route registries, seeded from `registry_seed.json`;
+  - the HarnessAdapter and DevelopmentController Protocols;
+  - graded usage telemetry;
+  - the PresenceBench seed task, with its run stored in `evidence/R0/R0-007/seed-run.json`.
+- R0-003's fix keeps the owner role out of runtime processes. So registry writes now run only in a `post_migrate` sync, and a registry change is a data-file edit followed by `make migrate`.
+- Migration 0003 grants the runtime role `SELECT` on the registries and `SELECT, INSERT` on evaluation runs, explicitly.
+- Every gate passed locally: `make check`, `make test-integration`, `make scan-secrets`, `tools/gate_selftest.sh` and `build_docs` (`links: ok`).
+
+## Decided
+- No ADR. The assumptions are in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "Assumed while building R0-007". They include:
+  - Claude Code is primary and Prime second, per ADR-0033, against the spec's older wording;
+  - registry writes run in migrate only.
+
+## Not finished
+- Acceptance criterion: the seed task run once on the frontier profile and once on the low-cost profile. It needs the Anthropic and DeepSeek adapters (after the R0-008 secrets broker) and two operator-started runs.
+- The verifier and generated code run without a sandbox (R0-012). Do not verify real worker output before then.
+
+## Repair after the independent review (same day)
+The review on PR #9 requested changes; it is saved in `evidence/R0/R0-007/independent-review.md`. Both majors and all minors are fixed, and the base branch (which now includes `main`) is merged again. The report's "Fixed after the independent review" section lists the changes. The interface change matters for R0-011 and R1-012:
+- `RunContext(started_by, task_id=None, tenant_id=None, approval_id=None)`. `started_by` is a label only. `approved_by` and `operator_authorized` are gone.
+- `OPERATOR_SUBSCRIPTION` profiles need a recorded, unexpired `RunApproval` row for the task. The runtime role only reads that table; the R1 operator console must write it as a recorded operator action.
+- A tenant run must pass `allowed_providers`; without it the run fails closed.
+- Follow-up n2: automating the reverse-migration test needs an owner-approved Makefile change.
+
+## Not checked
+- CI on the draft PR was not watched to completion by this session.
+
+## Next step
+Owner: review the draft PR (base `feat/R0-006-audit-observability`). R0-011 and R1-012 build on `load_registry`, `profile_contract`, `Gateway`, the Protocols in `ai/interfaces.py` and `RunUsage`.
 
 ## Owner decisions waiting
 See [STATUS.md](../STATUS.md).
@@ -7916,6 +8055,8 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `auth.profile_switch` | profile switch (R0-004) | success, denied |
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
+| `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
 
 The emitting tasks wire these events in; the names are fixed here so they stay stable. Add a row here before emitting a new action.
 
@@ -8735,6 +8876,8 @@ The Agent Home synthesizes rather than forcing navigation.
 
 # Evaluations
 Evaluation artifacts must be versioned. Secret holdout cases must not be exposed to implementation workers.
+
+PresenceBench tasks live in [`benchmarks/presencebench/tasks/`](../benchmarks/presencebench/README.md) and their results in the `presence_core_evaluationrun` table (R0-007). Holdout and red-team sets have reserved structure only and no content yet; they must live outside any worker's checkout once the R0-012 sandbox exists.
 
 
 ---
@@ -10047,6 +10190,301 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ## Docs updated
 `docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-007/independent-review.md`
+
+# Independent review — R0-007 AI execution profiles and PresenceBench (PR #9)
+
+Reviewer: an independent Claude Code session (Claude Opus 5.5). It did not write this change. Written 2026-12-01.
+Reviewed head: `d37c842`. Scope: `git diff origin/feat/R0-006-audit-observability...origin/feat/R0-007-ai-presencebench` (R0-007's own changes only), the spec `specs/R0/R0-007-ai-presencebench.md` and `evidence/R0/R0-007/report.md`.
+
+## Gates
+Run on `d37c842`, with a gitignored `.env`: `PRESENCE_DB_PORT=15442`, role passwords from `openssl rand -hex 24`, and `PRESENCE_SMOKE_PORT=15473`.
+
+| Command | Result |
+|---|---|
+| `make check` | pass: 44 + 2 + 8 unit tests, web smoke 0 failures |
+| `make test-integration` | pass: `makemigrations --check` clean, 29 integration tests |
+| `tools/gate_selftest.sh` | pass: "all gates reject seeded violations" |
+| `make services-down` | done, 0 containers left |
+
+Environment notes, not caused by this PR:
+- On the first run the web smoke test failed. A stale `next-server` from another worktree held port 3199, so the test hit the wrong server. This is the leftover-server problem the report already lists under known limitations. Setting `PRESENCE_SMOKE_PORT` fixed it.
+- `.env.example` now needs `PRESENCE_DB_APP_PASSWORD` and `PRESENCE_DB_MIGRATOR_PASSWORD` (R0-003).
+
+## What is good
+- **No hardwiring:**
+  - Adapters are data (`PRESENCE_AI_ADAPTERS`, `ExecutionProfile.adapter`).
+  - Vendor SDK imports are banned outside `ai/adapters/` by ruff TID251, and a test proves it.
+  - The adapter-swap test needs no caller change.
+  - Usage buckets are harness-neutral.
+- **The subscription gate fails closed** for scheduled and client contexts, and `Gateway.call` rechecks it.
+- **Registry tables:**
+  - `presence_app` gets `SELECT` only on the five registries and `SELECT, INSERT` on evaluation runs.
+  - The integration test proves the runtime role cannot INSERT, UPDATE or DELETE registries, or rewrite or delete runs.
+  - The tables have no `tenant_id` by design, and that is stated.
+- **No secrets.** `credential_ref` is a name only, and `seed-run.json` holds only hashes, IDs and usage. Unavailable usage is `null` with grade X, never 0.
+- **No new dependency.** `uv.lock` is unchanged, and `pyproject.toml` changes only the ruff config.
+- **Bench integrity:**
+  - the verifier is pinned by SHA-256;
+  - it runs isolated (`-I`, empty env, temp directory) with a stdin nonce;
+  - a run that fakes the pass line fails.
+
+  The unsandboxed run is honestly marked `shortcut:` until R0-012.
+- **The open criterion is reported, not hidden.** The real frontier and low-cost runs wait for real adapters, as STATUS.md and the report say.
+
+## Findings
+
+### M1 — major — The tenant provider policy is opt-in, so leaving it out fails open
+`ai/gateway.py:186, 198, 222, 304`; `ai/bench.py:84`.
+- **What is wrong:**
+  - `allowed_providers=None` means "no tenant policy" and skips the check entirely, even when `ctx.tenant_id` is set.
+  - The policy comes from the caller, not from the tenant, so each caller must remember to load it and pass it.
+  - `run_task` passes none.
+  - The test `test_tenant_provider_policy_is_a_hard_filter` only shows that a policy is enforced *when given*.
+- **Failure scenario:** R1-012 or any later caller makes a tenant-scoped call (`RunContext(tenant_id=…)`) and forgets `allowed_providers`. The call routes to any provider, including one the tenant has excluded. `AGENTS.md` asks for the policy to be "a hard filter", which means it cannot be skipped.
+- **Fix:**
+  - In `denial_reasons`, deny with `provider_policy_missing` when `ctx.tenant_id is not None and allowed_providers is None`. Keep `None` only for platform runs with no tenant, such as PresenceBench.
+  - Better, once R1-012 lands: have the gateway load the policy for `ctx.tenant_id` itself and stop taking it from the caller.
+  - Add a test: a tenant context with no policy is denied in both `resolve` and `Gateway.call`.
+
+### M2 — major — "Operator started or approved" is a string anyone can claim
+`ai/gateway.py:166-167`; `management/commands/presencebench.py:21, 33`.
+- **What is wrong:**
+  - `operator_authorized` only checks that `started_by` or `approved_by` starts with `"operator:"`.
+  - Both are free strings set by the caller.
+  - `presencebench --operator <anything>` builds `started_by="operator:<anything>"` from argv.
+- **Failure scenario:** a cron job, a scheduled Temporal activity or a client-triggered queue worker builds `RunContext(started_by="operator:owner")`, or shells out to `presencebench --operator owner`. It can then resolve an `OPERATOR_SUBSCRIPTION` profile with nobody present. This is the exact case E-061 and the spec criterion ("a scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION`") forbid. Today the routing tests only prove that honest callers label themselves correctly.
+- **Fix (smallest):**
+  - Make the authorization a value only trusted code can create. For example, `RunContext.approval_id` must name a recorded approval: an audit `ai.run_approved` event or row written by the operator console or session, and `resolve` checks that it exists and matches `task_id`. Until such a record exists, `OPERATOR_SUBSCRIPTION` stays unresolvable.
+  - Document the trust boundary in `capability-gateway.md`.
+  - For the CLI, mark it as an operator-only interactive tool. Require a TTY (`sys.stdin.isatty()`) or deny subscription profiles from it until the approval record exists.
+  - Add a test: a context that only claims `operator:` without a valid approval is denied.
+
+### m1 — minor — The registry seed can bypass the lifecycle and the revision rules
+`ai/registry.py:86-96`.
+- **What is wrong:**
+  1. A **new** entry is created with whatever status it carries (`create(**entry)`), so `check_transition` never runs. A seed line `{"id": "new", "status": "ACTIVE", …}` routes immediately, skipping CANDIDATE, QUALIFIED and CANARY.
+  2. `revision` can be set from the seed and is then overwritten by `setattr` before `+= 1`.
+  3. An existing profile's `model` or `harness` can change in place, keeping its ID and history. The lifecycle comment says a changed model or harness is a new profile.
+  4. Entries removed from the seed linger in the database, and nothing reports them.
+- **Failure scenario:** a reviewer approving a data-only seed change can promote an unqualified model to ACTIVE, or swap the model under a qualified profile, and the change reads like a normal edit. PresenceBench results recorded against the old model then appear to qualify the new one.
+- **Fix:**
+  - For new execution profiles, allow only an initial status of `DISCOVERED` or `CANDIDATE`; raise otherwise.
+  - Reject a `revision` key in seed entries.
+  - Reject a change to `model` or `harness` on an existing profile, with an error that says to create a new profile ID.
+  - Log, or raise on, database entries absent from the seed; RETIRED is the way to remove one.
+  - Add a test for each rule in `RegistryDatabaseTests`.
+
+### m2 — minor — Callers choose which statuses are allowed
+`ai/gateway.py:187, 303`.
+- **What is wrong:** `statuses` is a free parameter of `resolve` and `Gateway.call`. Passing `set(Status)` routes `REJECTED` and `RETIRED` profiles. Only `bench.py` needs a wider set (`EVALUABLE`).
+- **Fix:** have `denial_reasons` intersect `statuses` with `EVALUABLE`, so `REJECTED` and `RETIRED` can never be called. Add an assert-based test. Better still, give PresenceBench its own entry point and drop the parameter from `Gateway.call`.
+
+### m3 — minor — Any runtime process can store a benchmark result
+`migrations/0003_ai_registry.py:242`.
+- **What is wrong:** `presence_app` may INSERT any `EvaluationRun`, including `success=true` for a profile that never ran. R0-010 will use these rows as qualification evidence.
+- **Fix:** accept this for R0, but write the limit down in `docs/ai/presencebench.md` and the assumptions document. A `shortcut:` comment is fine. Before R0-010 relies on these rows, record the verifier result where the runtime role cannot forge it: a separate `presence_bench` role, or an audit event that is cross-checked.
+
+### n1 — nit — `.env.example` and gate environment
+Not this PR's fault, but it bit this review. After R0-003 merges, every existing worktree `.env` lacks the two role passwords, and the failure is an opaque integration error. One line in `docs/delivery/gates.md` would help ("copy the new `.env.example` keys after merging R0-003"), and so would a `make` check that the variables are set.
+
+### n2 — nit — The reverse migration is tested only by hand
+The report says the reverse migration was tested on the dev database. CI only migrates forward. That is acceptable for R0, but a one-line `migrate presence_core 0002 && migrate` step in `test-integration` would make it permanent.
+
+## Focus-area summary
+| Area | Result |
+|---|---|
+| No hardwiring to a model, provider or harness | yes |
+| Tenant provider policy is a hard filter | **no**: opt-in, fails open when left out (M1) |
+| `OPERATOR_SUBSCRIPTION` only for operator-started or approved runs | gate exists and fails closed, but the authorization can be claimed (M2) |
+| Registries are data, written only during migrate | yes for the runtime role; the seed can skip the lifecycle (m1) |
+| No secrets in fixtures | yes |
+| Deterministic tests with a fake adapter | yes |
+| RLS and grants on new tables | platform tables, no RLS by design; grants minimal and tested |
+| Dependency review | none added, verified |
+
+## Verdict
+**Changes requested.** No blockers, and every gate passes. M1 and M2 should be fixed before merge. They are the two invariants this task exists to establish, and later tasks (R0-011, R1-012) will build on the gateway as written. m1 and m2 are small and belong in the same repair pass. m3 can be documented now and fixed before R0-010.
+
+
+---
+
+# FILE: `evidence/R0/R0-007/report.md`
+
+# Implementation Report — R0-007 AI Capability, Execution Profiles and PresenceBench Skeleton
+
+Written 2026-12-01. Spec: [R0-007](../../../specs/R0/R0-007-ai-presencebench.md). Decisions: ADR-0010, ADR-0012, ADR-0013, ADR-0025, ADR-0029, ADR-0033. No new ADR.
+
+- Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`. The base was merged again at `f941fe1` (it now includes the R0-003 fix `15237b2`).
+- Resulting commit: the head of branch `feat/R0-007-ai-presencebench`. It contains this report, so it cannot name its own hash.
+- Execution profile: an autonomous session that another operator-started session launched; the owner was away. No controller exists yet (R0-011).
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: the session default.
+- Task/spec hash: sha256 `5752076b00e7a9c413c87baef4ae4d5ae8d6424134baba20ba76c307a3c745f9` of `specs/R0/R0-007-ai-presencebench.md`.
+- Changed files: see `git diff --stat 2d0b5d1..feat/R0-007-ai-presencebench` (the base merge is included).
+  - New:
+    - `apps/core/presence_core/ai/`: `gateway.py`, `models.py`, `registry.py`, `registry_seed.json`, `bench.py`, `interfaces.py`, `adapters/fake.py` and `tests.py`;
+    - `management/commands/presencebench.py`;
+    - migration `0003_ai_registry.py`;
+    - `benchmarks/presencebench/tasks/seed-001-slugify/`;
+    - `evidence/R0/R0-007/`.
+  - Changed: `apps.py` (registry sync after migrate), `models.py`, `settings.py` (`PRESENCE_AI_ADAPTERS`), `pyproject.toml` (TID251 banned imports) and `execution-profile.schema.json` (`credential_ref`, `adapter`, `revision`). Docs are listed below.
+- Migrations: `0003_ai_registry` creates six platform tables and grants the runtime role exactly what it needs. `0004_run_approval` adds the approval table, read-only to the runtime role. Reverse tested on the dev database (`migrate presence_core 0002`, then forward again); CI migrates every test database from empty.
+- Rollback: revert the branch, then run `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
+
+## What was built
+- **Gateway** (`ai/gateway.py`):
+  - one `Gateway.call(profile, operation, inputs, ctx, ...)` covers all 11 spec operations, including reason, code, image, embed, stt, tts and realtime_voice;
+  - adapters are plug-ins named in `settings.PRESENCE_AI_ADAPTERS`;
+  - output is labelled `GENERATED` and authorizes nothing;
+  - routing modes are declared (`CLOUD_ONLY` is the default; `LOCAL_*` are paused while local inference is off).
+- **Resolution** (`resolve`) fails closed, with a reason for each refused profile. A profile is refused on:
+  - status: only `QUALIFIED`, `CANARY` and `ACTIVE` route;
+  - credential class: `OPERATOR_SUBSCRIPTION` needs a recorded, unexpired `RunApproval` for the run's task (E-061, E-066);
+  - locality (E-062);
+  - the tenant provider policy, a hard filter; a tenant run without a policy fails closed;
+  - capability (E-006).
+
+  `Gateway.call` rechecks every filter.
+- **Registries** (`ai/models.py`): model, harness, development controller, execution profile, task-class route and evaluation run.
+  - These are platform tables with no `tenant_id`, which is stated in the model docstring and the docs.
+  - Migration 0003 grants `presence_app` `SELECT` on the registries and `SELECT, INSERT` on evaluation runs.
+  - Registry rows change only inside `migrate`. A `post_migrate` handler (`registry.sync_registry`) applies `registry_seed.json` as the owner role. The handler:
+    - validates status transitions;
+    - bumps `revision` on every changed entry;
+    - rejects routes to unknown profiles;
+    - audits `ai.profile_status` and `ai.registry_apply`.
+- **Seed data:**
+  - harnesses: Claude Code Agent SDK (primary), Prime Agent (second, `ACTIVE`), Codex, Oh My Pi, OpenCode, ReasoniX and direct API;
+  - controllers: OpenHands (`CANARY`), separate from the harnesses, plus presence-direct;
+  - five execution profiles, all `CANDIDATE`;
+  - six task-class routes.
+- **Interfaces only** (`ai/interfaces.py`): the `HarnessAdapter` and `DevelopmentController` Protocols from the registry document.
+- **Usage telemetry:**
+  - each `Measure` has a value and a grade (A, B, C, D or X). X always means the value is `null`, never 0.
+  - Provider cache reads and writes are kept apart from harness cache.
+  - `RunUsage` attributes usage to the controller, the worker parent, worker children, the reviewer and external resources.
+- **PresenceBench:**
+  - seed task `seed-001-slugify` with hard token, time and cost limits;
+  - its verifier is pinned by SHA-256 and runs in a separate isolated process with a per-run nonce;
+  - an evaluation identity record (model, harness, reasoning, system-prompt hash, context strategy, task, trial, environment);
+  - the command `manage.py presencebench --operator <id>`;
+  - the stored run is in [seed-run.json](seed-run.json) (success true, fake adapter, cost 0 grade A, cache fields grade X).
+
+## Dependencies (review)
+None added. `jsonschema` was already a dev dependency and the import-boundary test uses the installed `ruff`.
+
+## Tests
+36 tests in `apps/core/presence_core/ai/tests.py` (26 unit, 10 integration) after the review fixes.
+- Routing:
+  - each task class resolves to its configured profile; an unmapped class fails closed;
+  - scheduled and client runs cannot use an `OPERATOR_SUBSCRIPTION` profile;
+  - a missing capability fails closed;
+  - only routable statuses resolve;
+  - an unknown profile in a route is reported;
+  - the provider policy is a hard filter;
+  - local modes pause while local inference is off.
+- Gateway:
+  - an adapter swap needs no caller change;
+  - every filter is rechecked at call time;
+  - the log line has usage and no prompt or output, and survives the R0-006 redactor;
+  - adapters load from settings.
+- Lifecycle: valid and invalid transitions; unavailable usage is `null` with grade X, never zero.
+- Bench:
+  - the reference solution passes and records graded usage;
+  - wrong output and output that fakes the pass line both fail;
+  - the token limit is enforced;
+  - a tampered verifier is refused;
+  - a retired profile cannot be benchmarked.
+- Seed and contract: every route names a seeded profile; seeds start unroutable; profiles validate against `execution-profile.schema.json`.
+- Import boundary: `import anthropic` or `openai` outside `ai/adapters/` fails ruff TID251.
+- Integration (PostgreSQL, real roles):
+  - the runtime role reads the registries and cannot insert, update or delete them; it cannot rewrite or delete evaluation runs;
+  - nothing resolves until a profile is promoted;
+  - a route change and a status change are data-only, versioned and audited;
+  - an invalid transition is rolled back;
+  - a route to an unknown profile is rejected;
+  - re-syncing an unchanged seed changes nothing;
+  - the runtime role stores a bench run.
+
+Gate results, run locally on 2026-12-01 after the review fixes and after merging the base again (it now includes `main`):
+
+| Gate | Result |
+|---|---|
+| `make check` (fmt-check, lint, typecheck, unit tests, web) | passed |
+| `make test-integration` (makemigrations --check, 33 integration tests across the app) | passed |
+| `make scan-secrets` | passed |
+| `tools/gate_selftest.sh` | passed |
+| `python3 tools/build_docs.py` | `links: ok` |
+
+## Security checks
+- Vendor SDK imports are banned outside `presence_core/ai/adapters/` by ruff TID251, with a test proving it.
+- Credentials are only referenced by name (`credential_ref`), never stored or logged. No real credential exists in this branch.
+- Telemetry logs usage numbers and IDs only, never prompts or outputs.
+- The registries are not writable by the runtime role; the owner role is used only by `migrate` and tests, which R0-003's `forbidden_db_access` check still enforces.
+- Benchmark integrity: the verifier's hash is pinned, and the verifier runs in an isolated interpreter (`-I`, empty environment, temporary directory) with a nonce the worker never sees.
+- Limit: the verifier and the generated code still run as this user with only a timeout. Real worker output must not be verified before the R0-012 sandbox exists (`shortcut:` comment in `bench.py`).
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| AI Capability Gateway interface | yes |
+| Model Registry, Harness Registry | yes |
+| ExecutionProfile entity and contract | yes; schema refined |
+| Adapters are pluggable | yes; swap test |
+| Initial worker-harness entries | yes. Claude Code is primary and Prime second, per ADR-0033 (the spec text says Prime primary; see Assumptions) |
+| Controller registry distinct, OpenHands canary | yes |
+| PresenceBench runs a tiny audited seed task and records success/cost/cache/time | yes, with the fake adapter |
+| No module imports a vendor SDK outside the adapter layer | yes, enforced by lint |
+| DevelopmentRun telemetry attributes controller, parent, children/reviewer, external | yes, `RunUsage` shape; filled by R0-011 |
+| Scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION` | yes; only a recorded operator approval unlocks it |
+| Task-class mapping change is a data change | yes; edit `registry_seed.json`, run `make migrate` |
+| Seed task run once on the frontier and once on the low-cost profile | **open**: no real adapter or API key yet (see below) |
+| Reverse migrations tested | yes, on the dev database |
+| Seed run record stored as evidence for R0-010 | yes, [seed-run.json](seed-run.json) |
+
+## Assumptions (also in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`)
+- **Primary worker.** The spec says Prime Agent is primary. ADR-0033 and `AGENTS.md` make Claude Code primary and Prime the qualified second worker. The higher-authority text wins: the ADR outranks the spec's older wording on this point because the spec predates it. The seed follows ADR-0033.
+- **No real adapter.** No API key exists, and live code would go untested. The frontier and low-cost runs wait for the Anthropic and DeepSeek adapters after the R0-008 secrets broker.
+- **Registry writes run in `migrate` only.** R0-003 now keeps the owner role out of every runtime process. So there is no operator command and no base-revision check: the data file is the single source and `migrate` the single writer. Revisit this when R1 adds an operator console.
+- All seed profiles start `CANDIDATE`; nothing routes until the operator promotes one in the data file.
+- Gateway telemetry is a structured log line, not a table.
+- Usage buckets are named harness-neutrally (`worker_parent`, `worker_children`, `reviewer`).
+- Prices are empty and harness versions `unpinned`; revalidate before use.
+
+## Reviewer
+An independent review on the pull request requested changes; it is saved as [independent-review.md](independent-review.md). The owner reviews the draft pull request.
+
+## Fixed after the independent review
+- M1, provider policy opt-in: a run with a `tenant_id` and no provider policy now fails closed (`provider_policy_missing`), in `resolve` and in `Gateway.call`.
+- M2, claimable approval: `RunContext.approved_by` and `operator_authorized` are gone. An `OPERATOR_SUBSCRIPTION` profile needs `approval_id` and `task_id` naming a recorded, unexpired `RunApproval` row (migration 0004). The runtime role can only read that table. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then. `presencebench --approval <id>` passes one.
+- m1: the seed may not set `revision`, may not start a new profile routable, and may not swap an existing profile's model or harness. Entries it no longer lists are logged (`registry_entry_not_in_seed`).
+- m2: callers can narrow the allowed statuses but not widen them past the evaluable set.
+- m3: the runtime role can still insert an evaluation run; documented with a `shortcut:` note and in presencebench.md. R0-010 must recheck runs before promotion.
+- n1: `docs/delivery/gates.md` says to copy the new `.env.example` keys after merging R0-003.
+- n2: follow-up. The reverse-migration check stays manual; automating it changes the protected Makefile.
+- New tests: a forged approval is refused (claimed operator, unknown ID, another task's approval, no task, expired, no lookup), a tenant run without a policy fails closed, statuses cannot be widened, the seed rules, unlisted entries, and the runtime role cannot write approvals.
+
+## Cost/tokens/cache
+Not measured for the session. Tests and the seed run use the fake adapter and spend nothing.
+
+## Fixed in the base while building this
+- `ruff format --check` failed on the base: `docs/security/audit-ledger.md` had an unformatted Python block, and the compiled exports copy it. The block is reformatted here and the exports are rebuilt.
+- Another worktree held web smoke port 3199. This worktree's untracked `.env` sets `PRESENCE_SMOKE_PORT=15463`; nothing is committed for it.
+
+## Known limitations
+- The verifier is in the repository, so it is readable by a worker with repository access. Hiding it waits for R0-012.
+- The low-cost profile's `public`-only data class for new tenants is R1-012.
+- The registry seed has no operator UI; edits are reviewed like code.
+- Found in the base, not fixed here: the web smoke test (`apps/web/test/smoke.test.js`) leaves its `next-server` running after `make test`. The next run then tests the stale server, and after a code change it fails. Stop the leftover process before rerunning.
+
+## Docs updated
+`docs/ai/capability-gateway.md`, `docs/ai/model-harness-registry.md`, `docs/ai/presencebench.md`, `benchmarks/presencebench/README.md`, `evals/README.md`, `docs/security/audit-ledger.md`, `docs/delivery/gates.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
 
 
 ---
