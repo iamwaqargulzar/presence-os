@@ -3,7 +3,7 @@
 Last updated: 2026-12-01. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR, stacked on the task it depends on. R0-007 is built (draft PR against `feat/R0-006-audit-observability`, PR #6). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
+R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR, stacked on the task it depends on. R0-007 is built and its independent-review fixes are in (draft PR #9 against `feat/R0-006-audit-observability`). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
 
 ## Current task
 R0-007 [AI capability, execution profiles and PresenceBench](../../specs/R0/R0-007-ai-presencebench.md) is done except for one criterion. The real frontier and low-cost seed runs wait for real adapters (after R0-008). Report: [evidence/R0/R0-007/report.md](../../evidence/R0/R0-007/report.md).

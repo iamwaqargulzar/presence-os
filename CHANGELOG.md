@@ -6,6 +6,7 @@
 - Platform registry tables (models, harnesses, controllers, execution profiles, task-class routes, evaluation runs), read-only to the runtime role (which may append evaluation runs); `registry_seed.json` is applied after every `migrate`, so a route or status change is a data-file edit; command `presencebench`; audit events `ai.registry_apply`, `ai.profile_status`.
 - Import-boundary gate active (ruff TID251). `execution-profile.schema.json` gains `credential_ref`, `adapter`, `revision`.
 - PresenceBench seed task `seed-001-slugify` with a pinned, nonce-checked verifier.
+- Review fixes: subscription profiles need a recorded `RunApproval` (owner-written, runtime read-only; migration 0004) instead of a claimable string; a tenant run without a provider policy fails closed; callers cannot widen statuses past the evaluable set; the seed may not set revisions, start a profile routable or swap a profile's model or harness.
 
 ## 2026-11-25 — R0-006 audit and observability
 

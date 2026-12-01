@@ -8,7 +8,7 @@ Model output is untrusted (`GENERATED`) and never authorizes anything.
 
 import logging
 import time
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from decimal import Decimal
 from enum import StrEnum
@@ -157,14 +157,19 @@ class RunUsage:
 class RunContext:
     """Who started the run. Actors use the audit form: "operator:<id>", "schedule:<name>", "client:<id>"."""
 
-    started_by: str
-    approved_by: str | None = None  # the operator who approved a run someone or something else started
+    started_by: str  # a label for logs and audit only; it authorizes nothing
     task_id: str | None = None
     tenant_id: UUID | None = None
+    approval_id: UUID | None = None  # a recorded operator approval (models.RunApproval) for this task_id
 
-    @property
-    def operator_authorized(self) -> bool:
-        return any(a is not None and a.startswith("operator:") for a in (self.started_by, self.approved_by))
+
+# Answers "does ctx.approval_id name a recorded, unexpired approval for ctx.task_id?". Only a database lookup
+# (registry.approval_recorded) can say yes; the default says no, so a subscription profile never resolves.
+ApprovalCheck = Callable[[RunContext], bool]
+
+
+def no_recorded_approvals(ctx: RunContext) -> bool:
+    return False
 
 
 class ResolutionDenied(Exception):
@@ -185,17 +190,26 @@ def denial_reasons(
     local_available: bool = False,
     allowed_providers: Collection[str] | None = None,
     statuses: Collection[Status] = ROUTABLE,
+    approval_recorded: ApprovalCheck = no_recorded_approvals,
 ) -> list[str]:
-    """Every reason this profile may not serve the call; empty means allowed. All checks are hard filters."""
+    """Every reason this profile may not serve the call; empty means allowed. All checks are hard filters.
+
+    `allowed_providers` is the tenant's provider policy. It may be None only for a platform run (no tenant_id).
+    """
     model = profile.model
     reasons = []
-    if profile.status not in statuses:
+    if profile.status not in set(statuses) & EVALUABLE:  # RETIRED and REJECTED are never callable
         reasons.append(f"status:{profile.status}")
-    if profile.credential_class == CredentialClass.OPERATOR_SUBSCRIPTION and not ctx.operator_authorized:
-        reasons.append("credential_class")  # E-061
+    if profile.credential_class == CredentialClass.OPERATOR_SUBSCRIPTION and not (
+        ctx.approval_id is not None and ctx.task_id is not None and approval_recorded(ctx)
+    ):
+        reasons.append("credential_class")  # E-061: only a recorded operator approval, never a claimed actor
     if model.locality == "local" and (mode is RoutingMode.CLOUD_ONLY or not local_available):
         reasons.append("locality")
-    if allowed_providers is not None and model.provider not in allowed_providers:
+    if allowed_providers is None:
+        if ctx.tenant_id is not None:
+            reasons.append("provider_policy_missing")  # a tenant run without its policy fails closed
+    elif model.provider not in allowed_providers:
         reasons.append("provider_policy")
     if operation not in model.capabilities or not set(features) <= set(model.features):
         reasons.append("capability")  # E-006
@@ -208,6 +222,7 @@ class Registry:
 
     profiles: Mapping[str, ExecutionProfile]
     routes: Mapping[str, list[str]]  # task class -> profile IDs in preference order
+    approval_recorded: ApprovalCheck = no_recorded_approvals
 
 
 def resolve(
@@ -241,6 +256,7 @@ def resolve(
             mode=mode,
             local_available=local_available,
             allowed_providers=allowed_providers,
+            approval_recorded=registry.approval_recorded,
         )
         if not found:
             return profile
@@ -285,10 +301,14 @@ class GatewayResult:
 @dataclass
 class Gateway:
     adapters: Mapping[str, Adapter] = field(default_factory=dict)
+    approval_recorded: ApprovalCheck = no_recorded_approvals
 
     @classmethod
     def from_settings(cls) -> Gateway:
-        return cls({key: import_string(path)() for key, path in settings.PRESENCE_AI_ADAPTERS.items()})
+        from presence_core.ai.registry import approval_recorded
+
+        adapters = {key: import_string(path)() for key, path in settings.PRESENCE_AI_ADAPTERS.items()}
+        return cls(adapters, approval_recorded)
 
     def call(
         self,
@@ -301,7 +321,7 @@ class Gateway:
         timeout_seconds: float,
         features: Iterable[str] = (),
         statuses: Collection[Status] = ROUTABLE,
-        allowed_providers: Collection[str] | None = None,  # the tenant's provider policy; None: no tenant policy
+        allowed_providers: Collection[str] | None = None,  # the tenant's provider policy; None only without a tenant
     ) -> GatewayResult:
         model = profile.model
         fields_ = {"operation": operation.value, "execution_profile_id": profile.id, "provider": model.provider}
@@ -314,6 +334,7 @@ class Gateway:
                 features=tuple(features),
                 statuses=statuses,
                 allowed_providers=allowed_providers,
+                approval_recorded=self.approval_recorded,
             )
             adapter = self.adapters.get(profile.adapter or "")
             if adapter is None:

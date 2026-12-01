@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -31,19 +33,24 @@ from presence_core.ai.gateway import (
     Status,
     Usage,
     check_transition,
+    denial_reasons,
     resolve,
 )
-from presence_core.ai.models import AiModel, EvaluationRun, ExecutionProfile, Harness, TaskClassRoute
+from presence_core.ai.models import AiModel, EvaluationRun, ExecutionProfile, Harness, RunApproval, TaskClassRoute
 from presence_core.ai.registry import (
     apply_registry_data,
+    approval_recorded,
     load_registry,
     profile_contract,
     read_seed,
+    unlisted_entries,
 )
 from presence_core.observability import JsonFormatter
 
 REPO = Path(__file__).resolve().parents[4]
-OPERATOR = RunContext(started_by="operator:owner")
+OPERATOR = RunContext(started_by="operator:owner")  # claims to be the operator; holds no recorded approval
+APPROVAL = uuid.uuid4()
+APPROVED = RunContext(started_by="operator:owner", task_id="t-1", approval_id=APPROVAL)
 SCHEDULE = RunContext(started_by="schedule:nightly")
 CLIENT = RunContext(started_by="client:acme-user")
 CODE = Operation.CODE
@@ -63,8 +70,13 @@ def make_profile(pid: str, **overrides: Any) -> ExecutionProfile:
     return ExecutionProfile(id=pid, model=model, harness=harness, **{**fields, **overrides})
 
 
+def recorded(ctx: RunContext) -> bool:
+    """Stands in for the database lookup: one recorded approval, for task t-1."""
+    return (ctx.approval_id, ctx.task_id) == (APPROVAL, "t-1")
+
+
 def registry(*profiles: ExecutionProfile, **routes: list[str]) -> Registry:
-    return Registry(profiles={p.id: p for p in profiles}, routes=routes)
+    return Registry(profiles={p.id: p for p in profiles}, routes=routes, approval_recorded=recorded)
 
 
 class RoutingTests(SimpleTestCase):
@@ -75,19 +87,28 @@ class RoutingTests(SimpleTestCase):
 
     def test_task_class_routes_to_its_configured_profile(self) -> None:
         self.assertEqual(resolve(self.reg, "planning", SCHEDULE, operation=CODE).id, "api")
-        self.assertEqual(resolve(self.reg, "implementation", OPERATOR, operation=CODE).id, "sub")
+        self.assertEqual(resolve(self.reg, "implementation", APPROVED, operation=CODE).id, "sub")
 
     def test_unmapped_task_class_fails_closed(self) -> None:
         with self.assertRaises(ResolutionDenied) as denied:
             resolve(self.reg, "mystery", OPERATOR, operation=CODE)
         self.assertEqual(denied.exception.reasons, ("unmapped_task_class",))
 
-    def test_subscription_profile_needs_an_operator_started_or_approved_run(self) -> None:
-        for ctx in (SCHEDULE, CLIENT, RunContext(started_by="schedule:x", approved_by="client:y")):
-            with self.subTest(ctx=ctx):
+    def test_subscription_profile_needs_a_recorded_operator_approval(self) -> None:
+        self.assertEqual(resolve(self.reg, "implementation", APPROVED, operation=CODE).id, "sub")
+        forged = {
+            "claimed operator actor": OPERATOR,
+            "schedule": SCHEDULE,
+            "client": CLIENT,
+            "unknown approval id": RunContext(started_by="operator:owner", task_id="t-1", approval_id=uuid.uuid4()),
+            "approval for another task": RunContext(started_by="operator:owner", task_id="t-2", approval_id=APPROVAL),
+            "approval without a task": RunContext(started_by="operator:owner", approval_id=APPROVAL),
+        }
+        for name, ctx in forged.items():
+            with self.subTest(name):
                 self.assertEqual(resolve(self.reg, "implementation", ctx, operation=CODE).id, "api")
-        approved = RunContext(started_by="schedule:nightly", approved_by="operator:owner")
-        self.assertEqual(resolve(self.reg, "implementation", approved, operation=CODE).id, "sub")
+        unchecked = Registry(profiles=self.reg.profiles, routes=self.reg.routes)  # no lookup: nothing is recorded
+        self.assertEqual(resolve(unchecked, "implementation", APPROVED, operation=CODE).id, "api")
 
     def test_subscription_only_route_denies_unattended_runs(self) -> None:
         reg = registry(self.subscription, review=["sub"])
@@ -112,6 +133,14 @@ class RoutingTests(SimpleTestCase):
                     with self.assertRaises(ResolutionDenied):
                         resolve(reg, "planning", OPERATOR, operation=CODE)
 
+    def test_callers_cannot_widen_statuses_past_evaluable(self) -> None:
+        for status in (Status.RETIRED, Status.REJECTED):
+            with self.subTest(status=status):
+                reasons = denial_reasons(
+                    make_profile("p", status=status), OPERATOR, operation=CODE, statuses=set(Status)
+                )
+                self.assertIn(f"status:{status}", reasons)
+
     def test_unknown_profile_in_route_is_skipped_and_reported(self) -> None:
         reg = registry(self.api, planning=["gone", "api"])
         self.assertEqual(resolve(reg, "planning", OPERATOR, operation=CODE).id, "api")
@@ -125,6 +154,14 @@ class RoutingTests(SimpleTestCase):
         self.assertEqual(resolve(reg, "planning", OPERATOR, operation=CODE, allowed_providers={"acme"}).id, "api")
         with self.assertRaises(ResolutionDenied):
             resolve(reg, "planning", OPERATOR, operation=CODE, allowed_providers=set())
+
+    def test_tenant_run_without_a_provider_policy_fails_closed(self) -> None:
+        tenant = RunContext(started_by="operator:owner", tenant_id=uuid.uuid4())
+        with self.assertRaises(ResolutionDenied) as denied:
+            resolve(self.reg, "planning", tenant, operation=CODE)
+        self.assertEqual(denied.exception.reasons, ("api:provider_policy_missing",))
+        self.assertEqual(resolve(self.reg, "planning", tenant, operation=CODE, allowed_providers={"acme"}).id, "api")
+        self.assertEqual(resolve(self.reg, "planning", OPERATOR, operation=CODE).id, "api")  # platform run
 
     def test_local_inference_off_pauses_local_modes_and_cloud_only_skips_local_models(self) -> None:
         local = make_profile("local", locality="local")
@@ -164,6 +201,7 @@ class GatewayTests(SimpleTestCase):
             "status:CANDIDATE": (make_profile("p", status=Status.CANDIDATE), OPERATOR, {}),
             "provider_policy": (make_profile("p"), OPERATOR, {"allowed_providers": {"globex"}}),
             "adapter_unavailable": (make_profile("p", adapter=""), OPERATOR, {}),
+            "provider_policy_missing": (make_profile("p"), RunContext(started_by="x", tenant_id=uuid.uuid4()), {}),
         }
         for reason, (profile, ctx, kw) in cases.items():
             with self.subTest(reason=reason), self.assertRaises(ResolutionDenied) as denied:
@@ -359,3 +397,61 @@ class RegistryDatabaseTests(SimpleTestCase):
             self.assertEqual(stored.usage["worker_parent"]["cost_usd"]["value"], str(Decimal(0)))
         finally:
             EvaluationRun.objects.using(OWNER).filter(id=run.id).delete()
+
+    def test_seed_cannot_set_revisions_start_profiles_routable_or_swap_their_model(self) -> None:
+        new = {k: v for k, v in read_seed()["profiles"][0].items()} | {"id": "new-profile", "status": "ACTIVE"}
+        bad = {
+            "revisions are assigned": {"routes": [{"task_class": "planning", "profiles": [], "revision": 9}]},
+            "must start as": {"profiles": [new]},
+            "changes model or harness": {"profiles": [{"id": "fake-deterministic", "harness_id": "codex"}]},
+        }
+        for message, data in bad.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                apply_registry_data(data, OWNER)
+        self.assertFalse(ExecutionProfile.objects.using(OWNER).filter(id="new-profile").exists())
+
+    def test_entries_missing_from_the_seed_are_reported(self) -> None:
+        self.assertEqual(unlisted_entries(read_seed(), OWNER), [])
+        seed = read_seed() | {"routes": []}
+        self.assertIn("routes:planning", unlisted_entries(seed, OWNER))
+
+    def test_only_a_recorded_unexpired_approval_for_the_same_task_counts(self) -> None:
+        now = datetime.now(UTC)
+        live = RunApproval.objects.using(OWNER).create(
+            task_id="t-1", approved_by="operator:owner", approved_at=now, expires_at=now + timedelta(hours=1)
+        )
+        old = RunApproval.objects.using(OWNER).create(
+            task_id="t-1", approved_by="operator:owner", approved_at=now, expires_at=now - timedelta(seconds=1)
+        )
+        try:
+            ctx = RunContext(started_by="operator:owner", task_id="t-1", approval_id=live.id)
+            self.assertTrue(approval_recorded(ctx))
+            for name, forged in {
+                "other task": RunContext(started_by="operator:owner", task_id="t-2", approval_id=live.id),
+                "expired": RunContext(started_by="operator:owner", task_id="t-1", approval_id=old.id),
+                "made up": RunContext(started_by="operator:owner", task_id="t-1", approval_id=uuid.uuid4()),
+            }.items():
+                with self.subTest(name):
+                    self.assertFalse(approval_recorded(forged))
+            sub = registry(make_profile("sub", credential_class="OPERATOR_SUBSCRIPTION"), implementation=["sub"])
+            db_reg = Registry(profiles=sub.profiles, routes=sub.routes, approval_recorded=approval_recorded)
+            self.assertEqual(resolve(db_reg, "implementation", ctx, operation=CODE).id, "sub")
+            with self.assertRaises(ResolutionDenied):
+                resolve(
+                    db_reg,
+                    "implementation",
+                    RunContext(started_by="operator:owner", task_id="t-1", approval_id=uuid.uuid4()),
+                    operation=CODE,
+                )
+        finally:
+            RunApproval.objects.using(OWNER).filter(id__in=[live.id, old.id]).delete()
+
+    def test_runtime_role_cannot_record_or_change_approvals(self) -> None:
+        for sql in (
+            "INSERT INTO presence_core_runapproval (id, task_id, approved_by, approved_at, expires_at) "
+            "VALUES (gen_random_uuid(), 't', 'operator:owner', now(), now() + interval '1 hour')",
+            "UPDATE presence_core_runapproval SET expires_at = now() + interval '1 day'",
+            "DELETE FROM presence_core_runapproval",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(DatabaseError), transaction.atomic():
+                connections["default"].cursor().execute(sql)

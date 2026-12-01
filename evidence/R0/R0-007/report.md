@@ -17,7 +17,7 @@ Written 2026-12-01. Spec: [R0-007](../../../specs/R0/R0-007-ai-presencebench.md)
     - `benchmarks/presencebench/tasks/seed-001-slugify/`;
     - `evidence/R0/R0-007/`.
   - Changed: `apps.py` (registry sync after migrate), `models.py`, `settings.py` (`PRESENCE_AI_ADAPTERS`), `pyproject.toml` (TID251 banned imports) and `execution-profile.schema.json` (`credential_ref`, `adapter`, `revision`). Docs are listed below.
-- Migrations: `0003_ai_registry` creates six platform tables and grants the runtime role exactly what it needs. Reverse tested on the dev database (`migrate presence_core 0002`, then forward again); CI migrates every test database from empty.
+- Migrations: `0003_ai_registry` creates six platform tables and grants the runtime role exactly what it needs. `0004_run_approval` adds the approval table, read-only to the runtime role. Reverse tested on the dev database (`migrate presence_core 0002`, then forward again); CI migrates every test database from empty.
 - Rollback: revert the branch, then run `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
 
 ## What was built
@@ -28,9 +28,9 @@ Written 2026-12-01. Spec: [R0-007](../../../specs/R0/R0-007-ai-presencebench.md)
   - routing modes are declared (`CLOUD_ONLY` is the default; `LOCAL_*` are paused while local inference is off).
 - **Resolution** (`resolve`) fails closed, with a reason for each refused profile. A profile is refused on:
   - status: only `QUALIFIED`, `CANARY` and `ACTIVE` route;
-  - credential class: `OPERATOR_SUBSCRIPTION` needs a run the operator started or approved (E-061, E-066);
+  - credential class: `OPERATOR_SUBSCRIPTION` needs a recorded, unexpired `RunApproval` for the run's task (E-061, E-066);
   - locality (E-062);
-  - the tenant provider policy, a hard filter;
+  - the tenant provider policy, a hard filter; a tenant run without a policy fails closed;
   - capability (E-006).
 
   `Gateway.call` rechecks every filter.
@@ -63,7 +63,7 @@ Written 2026-12-01. Spec: [R0-007](../../../specs/R0/R0-007-ai-presencebench.md)
 None added. `jsonschema` was already a dev dependency and the import-boundary test uses the installed `ruff`.
 
 ## Tests
-30 tests in `apps/core/presence_core/ai/tests.py`: 24 unit and 6 integration.
+36 tests in `apps/core/presence_core/ai/tests.py` (26 unit, 10 integration) after the review fixes.
 - Routing:
   - each task class resolves to its configured profile; an unmapped class fails closed;
   - scheduled and client runs cannot use an `OPERATOR_SUBSCRIPTION` profile;
@@ -95,12 +95,12 @@ None added. `jsonschema` was already a dev dependency and the import-boundary te
   - re-syncing an unchanged seed changes nothing;
   - the runtime role stores a bench run.
 
-Gate results, run locally on 2026-12-01 after merging the base again (`d80f78e`):
+Gate results, run locally on 2026-12-01 after the review fixes and after merging the base again (it now includes `main`):
 
 | Gate | Result |
 |---|---|
 | `make check` (fmt-check, lint, typecheck, unit tests, web) | passed |
-| `make test-integration` (makemigrations --check, 29 integration tests across the app) | passed |
+| `make test-integration` (makemigrations --check, 33 integration tests across the app) | passed |
 | `make scan-secrets` | passed |
 | `tools/gate_selftest.sh` | passed |
 | `python3 tools/build_docs.py` | `links: ok` |
@@ -125,7 +125,7 @@ Gate results, run locally on 2026-12-01 after merging the base again (`d80f78e`)
 | PresenceBench runs a tiny audited seed task and records success/cost/cache/time | yes, with the fake adapter |
 | No module imports a vendor SDK outside the adapter layer | yes, enforced by lint |
 | DevelopmentRun telemetry attributes controller, parent, children/reviewer, external | yes, `RunUsage` shape; filled by R0-011 |
-| Scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION` | yes |
+| Scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION` | yes; only a recorded operator approval unlocks it |
 | Task-class mapping change is a data change | yes; edit `registry_seed.json`, run `make migrate` |
 | Seed task run once on the frontier and once on the low-cost profile | **open**: no real adapter or API key yet (see below) |
 | Reverse migrations tested | yes, on the dev database |
@@ -141,7 +141,17 @@ Gate results, run locally on 2026-12-01 after merging the base again (`d80f78e`)
 - Prices are empty and harness versions `unpinned`; revalidate before use.
 
 ## Reviewer
-No independent review. The owner reviews the draft pull request.
+An independent review on the pull request requested changes; it is saved as [independent-review.md](independent-review.md). The owner reviews the draft pull request.
+
+## Fixed after the independent review
+- M1, provider policy opt-in: a run with a `tenant_id` and no provider policy now fails closed (`provider_policy_missing`), in `resolve` and in `Gateway.call`.
+- M2, claimable approval: `RunContext.approved_by` and `operator_authorized` are gone. An `OPERATOR_SUBSCRIPTION` profile needs `approval_id` and `task_id` naming a recorded, unexpired `RunApproval` row (migration 0004). The runtime role can only read that table. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then. `presencebench --approval <id>` passes one.
+- m1: the seed may not set `revision`, may not start a new profile routable, and may not swap an existing profile's model or harness. Entries it no longer lists are logged (`registry_entry_not_in_seed`).
+- m2: callers can narrow the allowed statuses but not widen them past the evaluable set.
+- m3: the runtime role can still insert an evaluation run; documented with a `shortcut:` note and in presencebench.md. R0-010 must recheck runs before promotion.
+- n1: `docs/delivery/gates.md` says to copy the new `.env.example` keys after merging R0-003.
+- n2: follow-up. The reverse-migration check stays manual; automating it changes the protected Makefile.
+- New tests: a forged approval is refused (claimed operator, unknown ID, another task's approval, no task, expired, no lookup), a tenant run without a policy fails closed, statuses cannot be widened, the seed rules, unlisted entries, and the runtime role cannot write approvals.
 
 ## Cost/tokens/cache
 Not measured for the session. Tests and the seed run use the fake adapter and spend nothing.

@@ -134,3 +134,20 @@ class EvaluationRun(models.Model):
 
     def __str__(self) -> str:
         return f"{self.task_id}@{self.profile_id}#{self.trial}"
+
+
+class RunApproval(models.Model):
+    """An operator's recorded approval for one task's run on an OPERATOR_SUBSCRIPTION profile (E-061).
+
+    The runtime role can only read this table (migration 0004), so runtime code cannot forge an approval. Nothing
+    writes it yet: until the R1 operator console records approvals, subscription profiles stay unresolvable.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    task_id = models.CharField(max_length=200)
+    approved_by = models.CharField(max_length=200)  # "operator:<id>", from the operator's authenticated session
+    approved_at = models.DateTimeField()
+    expires_at = models.DateTimeField()
+
+    def __str__(self) -> str:
+        return f"{self.task_id} by {self.approved_by}"

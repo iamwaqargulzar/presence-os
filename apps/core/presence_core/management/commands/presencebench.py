@@ -3,6 +3,7 @@
 import json
 from argparse import ArgumentParser
 from typing import Any
+from uuid import UUID
 
 from django.core.management.base import BaseCommand, CommandError
 
@@ -18,7 +19,8 @@ class Command(BaseCommand):
     def add_arguments(self, parser: ArgumentParser) -> None:
         parser.add_argument("--task", default="seed-001-slugify")
         parser.add_argument("--profile", default="fake-deterministic")
-        parser.add_argument("--operator", required=True, help="operator ID; benchmark runs are operator-started")
+        parser.add_argument("--operator", required=True, help="operator label for logs and the run record")
+        parser.add_argument("--approval", type=UUID, help="recorded approval ID (subscription profiles)")
         parser.add_argument("--trial", type=int, default=1)
         parser.add_argument("--no-save", action="store_true")
 
@@ -29,8 +31,13 @@ class Command(BaseCommand):
         if profile.adapter == "fake":
             # The fake worker answers with the task's reference solution: an end-to-end check of the pipeline.
             reference = (task.path / "reference_solution.py").read_text()
-            gateway = Gateway({**gateway.adapters, "fake": FakeAdapter({Operation(task.meta["operation"]): reference})})
-        ctx = RunContext(started_by=f"operator:{options['operator']}", task_id=f"presencebench:{task.meta['id']}")
+            adapters = {**gateway.adapters, "fake": FakeAdapter({Operation(task.meta["operation"]): reference})}
+            gateway = Gateway(adapters, gateway.approval_recorded)
+        ctx = RunContext(
+            started_by=f"operator:{options['operator']}",
+            task_id=f"presencebench:{task.meta['id']}",
+            approval_id=options["approval"],
+        )
         try:
             run = run_task(task, profile, gateway, ctx, trial=options["trial"])
         except ResolutionDenied as denied:

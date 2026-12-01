@@ -239,6 +239,8 @@ class Migration(migrations.Migration):
         migrations.RunSQL(
             [
                 f"GRANT SELECT ON {_REGISTRIES} TO presence_app",
+                # shortcut: any runtime process can insert a run, even a forged success; before R0-010 treats runs
+                # as qualification evidence, record the verifier result through a separate role.
                 "GRANT SELECT, INSERT ON presence_core_evaluationrun TO presence_app",
             ],
             [f"REVOKE ALL ON {_REGISTRIES}, presence_core_evaluationrun FROM presence_app"],

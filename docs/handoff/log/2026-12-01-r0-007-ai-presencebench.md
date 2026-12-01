@@ -27,8 +27,15 @@
 - Acceptance criterion: the seed task run once on the frontier profile and once on the low-cost profile. It needs the Anthropic and DeepSeek adapters (after the R0-008 secrets broker) and two operator-started runs.
 - The verifier and generated code run without a sandbox (R0-012). Do not verify real worker output before then.
 
+## Repair after the independent review (same day)
+The review on PR #9 requested changes; it is saved in `evidence/R0/R0-007/independent-review.md`. Both majors and all minors are fixed, and the base branch (which now includes `main`) is merged again. The report's "Fixed after the independent review" section lists the changes. The interface change matters for R0-011 and R1-012:
+- `RunContext(started_by, task_id=None, tenant_id=None, approval_id=None)`. `started_by` is a label only. `approved_by` and `operator_authorized` are gone.
+- `OPERATOR_SUBSCRIPTION` profiles need a recorded, unexpired `RunApproval` row for the task. The runtime role only reads that table; the R1 operator console must write it as a recorded operator action.
+- A tenant run must pass `allowed_providers`; without it the run fails closed.
+- Follow-up n2: automating the reverse-migration test needs an owner-approved Makefile change.
+
 ## Not checked
-- No independent review. CI on the draft PR was not watched to completion by this session.
+- CI on the draft PR was not watched to completion by this session.
 
 ## Next step
 Owner: review the draft PR (base `feat/R0-006-audit-observability`). R0-011 and R1-012 build on `load_registry`, `profile_contract`, `Gateway`, the Protocols in `ai/interfaces.py` and `RunUsage`.
