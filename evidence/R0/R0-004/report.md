@@ -2,7 +2,7 @@
 
 Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md). Decisions: [ADR-0039](../../../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md). Design: [person, profile and tenant model](../../../docs/product/person-profile-tenant-model.md), [tenant lifecycle](../../../docs/operations/tenant-lifecycle.md), [identity recovery](../../../docs/operations/identity-recovery.md).
 
-- Starting commit: `219e776` on `feat/R0-003-postgres-rls`; R0-003's review fixes (`15237b2`) merged in afterwards.
+- Starting commit: `219e776` on `feat/R0-003-postgres-rls`; R0-003's review fixes (`15237b2`) merged in afterwards, then `origin/main` at `9f26d7e` (R0-005).
 - Resulting commit: the head of branch `feat/R0-004-identity-kernel`. It contains this report, so it cannot name its own hash.
 - Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
 - Harness: Claude Code, desktop app.
@@ -35,9 +35,9 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 | new tenant tables pass the R0-003 isolation suite | yes: CRUD isolation for tenant, profile, membership, invitation; composite key; unprotected-table check passes |
 | each audit event recorded once with actor and context | yes for login, failed login, logout, switch, tenant created, membership changed (log line until R0-006) |
 
-## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`)
-- `make check`: format, lint, mypy strict (34 files, no issues), unit tests pass.
-- `make test-integration`: no missing migrations; 37 tests pass.
+## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`, after the review fixes and merging `origin/main` with R0-005)
+- `make check`: format, lint, mypy strict (44 files, no issues), unit tests pass.
+- `make test-integration`: no missing migrations; 42 core tests and 9 worker tests pass.
 - `make scan-secrets`: no leaks.
 - `tools/gate_selftest.sh`: all gates reject seeded violations.
 - `make audit`: no known vulnerabilities.
