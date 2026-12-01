@@ -9270,7 +9270,7 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 # Implementation Report — R0-008 Security Brokers
 
-Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md). Decisions: [ADR-0033](../../../docs/adrs/ADR-0033-technical-defaults.md) (limits, OpenBao, ClamAV, Garage). No new ADR.
+Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md). Decisions: [ADR-0033](../../../docs/adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) (limits, OpenBao, ClamAV, Garage). No new ADR.
 
 - Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
 - Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
