@@ -29,15 +29,18 @@ DATABASES: dict[str, Any] = {
         # Reused connections are safe because the tenant setting is transaction-scoped.
         "CONN_MAX_AGE": 60,
         "CONN_HEALTH_CHECKS": True,
-        # Tests reuse the migration role's test database but still connect as presence_app.
-        "TEST": {"MIRROR": "migrator"},
-    },
-    "migrator": {
-        **_DB,
-        "USER": "presence_migrator",
-        "PASSWORD": os.environ.get("PRESENCE_DB_MIGRATOR_PASSWORD", ""),
     },
 }
+# The owner role exists only for migrate and test jobs: running processes never get its password, and
+# presence_core.apps refuses to start a runtime process that has this alias (R0-003 review F1).
+if os.environ.get("PRESENCE_DB_MIGRATOR_PASSWORD"):
+    DATABASES["migrator"] = {
+        **_DB,
+        "USER": "presence_migrator",
+        "PASSWORD": os.environ["PRESENCE_DB_MIGRATOR_PASSWORD"],
+    }
+    # Tests reuse the migration role's test database but still connect as presence_app.
+    DATABASES["default"]["TEST"] = {"MIRROR": "migrator"}
 DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 
 USE_TZ = True

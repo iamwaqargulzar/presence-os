@@ -4,7 +4,9 @@ Queries run as the runtime role (`default`, presence_app). Seeding and cleanup u
 owns the tables; FORCE RLS means seeding still needs a tenant context.
 """
 
+import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +17,23 @@ from presence_core.tenancy import tenant_context
 
 TENANT_A = UUID("00000000-0000-4000-8000-00000000000a")
 TENANT_B = UUID("00000000-0000-4000-8000-00000000000b")
+
+# Owner-role use belongs only in migrations and test helpers; setting the tenant only in tenancy.py (review F1, F2).
+_MIGRATOR_USE = re.compile(r"""using\s*[(=]\s*["']migrator["']|connections\s*\[\s*["']migrator["']\s*\]""")
+_TENANT_SET = re.compile(r"\bSET\s+(?:SESSION\s+|LOCAL\s+)?presence\.|set_config\s*\(", re.IGNORECASE)
+_TEST_FILES = {"tests.py", "rls_testing.py"}
+
+
+def forbidden_db_access(root: Path) -> list[str]:
+    """Python files under `root` that use the migrator alias or set the tenant setting outside the allowed places."""
+    hits = []
+    for path in sorted(root.rglob("*.py")):
+        if path.name in _TEST_FILES or path.name.startswith("test_") or "migrations" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if _MIGRATOR_USE.search(text) or (path.name != "tenancy.py" and _TENANT_SET.search(text)):
+            hits.append(str(path.relative_to(root)))
+    return hits
 
 
 class TenantIsolationTestCase(SimpleTestCase):

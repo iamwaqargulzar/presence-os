@@ -14,13 +14,12 @@ class Migration(migrations.Migration):
     dependencies = []
 
     operations = [
-        # Tables the migration role creates from here on are usable, never owned, by the runtime role.
+        # The runtime role cannot create temporary tables or pg_temp functions (review F8). Database-wide, so it
+        # also covers test databases, which Django creates without infra/postgres/roles.sh.
         migrations.RunSQL(
-            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO presence_app;"
-            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO presence_app",
-            reverse_sql="ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES "
-            "FROM presence_app;"
-            "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE USAGE, SELECT ON SEQUENCES FROM presence_app",
+            "DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$",
+            reverse_sql="DO $$ BEGIN EXECUTE format('GRANT TEMPORARY ON DATABASE %I TO PUBLIC', current_database()); "
+            "END $$",
         ),
         migrations.CreateModel(
             name="RlsFixtureParent",
@@ -51,6 +50,12 @@ class Migration(migrations.Migration):
         ),
         protect_tenant_table("presence_core_rlsfixtureparent"),
         protect_tenant_table("presence_core_rlsfixturechild"),
+        # Grants are per table, never default privileges, so an append-only table grants only what it needs.
+        migrations.RunSQL(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON presence_core_rlsfixtureparent, presence_core_rlsfixturechild "
+            "TO presence_app",
+            reverse_sql="REVOKE ALL ON presence_core_rlsfixtureparent, presence_core_rlsfixturechild FROM presence_app",
+        ),
         # Foreign-key checks bypass RLS, so the key includes tenant_id: a child can only reference a parent of
         # its own tenant, and the check cannot be used to probe another tenant's IDs.
         migrations.RunSQL(
