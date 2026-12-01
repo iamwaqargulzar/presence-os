@@ -336,6 +336,7 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.
 - Redaction of secrets and personal data in every log line and audit row, with a `redactions` count; correlation IDs via `observability.correlate()`; W3C `traceparent` continued from the web proxy to the core.
 - Event catalogue and emit guide in `docs/security/audit-ledger.md`; `PRESENCE_SMOKE_PORT` overrides the web smoke-test port.
+- Review fixes: triggers make audit rows append-only for every role, the owner included; the database sets `occurred_at`; per-column grants after `REVOKE ALL`; NOLOGIN role `presence_audit_reader` for platform events; wider redaction and an `audit_redacted` warning; reserved log keys protected; the public web edge starts its own trace (`linked_trace_id`).
 
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
@@ -2356,22 +2357,22 @@ Two extra statements per transaction. `make services-up` reapplies roles and pas
 # FILE: `docs/adrs/ADR-0038-audit-and-trace-correlation.md`
 
 # ADR-0038 — Audit Schema, Redaction and Trace Correlation
-Status: Accepted (2026-11-25). Made during R0-006 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the audit grants is pending.
+Status: Accepted (2026-11-25). Made during R0-006 under the owner's delegation in ADR-0032 and ADR-0033. Revised 2026-12-01 after the independent review (`evidence/R0/R0-006/independent-review.md`).
 
 ## Context
 R0-006 needs an append-only, tenant-scoped audit log, redaction of secrets and personal data in logs and audit payloads, and correlation IDs across the web and core apps. ADR-0033 picks the OpenTelemetry Collector, Prometheus, Loki, Tempo and Grafana, but none is deployed yet, and the worker has no code. ADR-0033 also says audit is readable only by the operator role, while the R0-006 spec lets the runtime role insert and select. By the authority order in `AGENTS.md`, the task contract wins; this ADR records how the two are reconciled.
 
 ## Decision
-1. **Schema `audit`, two tables.** `audit.tenant_event` holds events about one tenant, with FORCE RLS like every tenant table (ADR-0036); `presence_app` may INSERT and SELECT under RLS. `audit.platform_event` holds events with no tenant; `presence_app` may INSERT only. Neither grants UPDATE, DELETE or TRUNCATE. Tests prove each is rejected.
-2. **Readers.** A tenant's own events are readable in its tenant context (spec). Platform events are readable only by the owner role until an operator audit-reader role exists (ADR-0033).
+1. **Schema `audit`, two tables.** `audit.tenant_event` holds events about one tenant, with FORCE RLS like every tenant table (ADR-0036); `presence_app` may INSERT the caller columns and SELECT under RLS. `audit.platform_event` holds events with no tenant; `presence_app` may INSERT only. Grants are explicit per column after `REVOKE ALL`; neither table grants UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. The database sets `occurred_at` (`statement_timestamp()`), which no role may supply; it also sets a tenant event's `id`. A platform event's `id` is a random UUID from `append_audit`, because `INSERT … RETURNING` needs SELECT, which the runtime role must not have there. Triggers (`audit.refuse_change()`, SQLSTATE 42501) refuse UPDATE, DELETE and TRUNCATE by every role, the owner included. A privilege-matrix test checks every role, table and privilege.
+2. **Readers.** A tenant's own events are readable in its tenant context (spec). Platform events are readable only by the NOLOGIN role `presence_audit_reader` (SELECT on `audit.platform_event`), which an operator login role will be granted (ADR-0033).
 3. **One append path.** `presence_core.audit.append_audit(AuditEvent)` writes in the caller's transaction and refuses to run outside one. A failed write logs `audit_write_failed` and raises, so the operation rolls back rather than proceeding unaudited. The tenant is always named explicitly, never taken from context.
-4. **Redaction in one place.** `observability.redact()` runs on every JSON log line and every audit row: sensitive keys and credential or email patterns become `[REDACTED]`; log lines count hits in `redactions`.
-5. **In-house W3C Trace Context.** Both apps read a valid `traceparent`, otherwise start a trace, and return one; the web proxy forwards it to the core. No OpenTelemetry SDK or Collector until a backend runs, so no new dependency.
+4. **Redaction in one place.** `observability.redact()` runs on every JSON log line and every audit row: sensitive keys and credential, OAuth, URL-userinfo or email patterns become `[REDACTED]`; values that are not text are redacted through their text form. Log lines count hits in `redactions`, and an audit append that redacted something logs `audit_redacted` with the count. Reserved log keys (`ts`, `level`, correlation IDs) cannot be overwritten by caller fields.
+5. **In-house W3C Trace Context.** The public web edge always starts a new trace and logs a valid incoming one only as `linked_trace_id`, so outsiders cannot choose trace IDs; it forwards its own `traceparent` to the core. The core continues a valid `traceparent` (it is reached only through the proxy) and otherwise starts one. Parsing uses a full match. No OpenTelemetry SDK or Collector until a backend runs, so no new dependency.
 6. **Correlation context.** `observability.correlate()` holds request, trace, tenant, profile, workflow, task and action IDs for the current request or job; `tenant_context()` adds the tenant.
 
 ## Alternatives considered
 - One audit table with nullable `tenant_id`: an RLS policy would need a special case for platform rows, and the runtime role could read them. Rejected.
-- Database triggers to block UPDATE/DELETE: grants already do it, and the owner can bypass triggers anyway. Rejected.
+- Grants alone, without triggers: the owner could still change rows. Rejected in review; triggers now refuse it, and only a deliberate DDL change (dropping a trigger) could bypass them.
 - OpenTelemetry SDK now: two dependencies and exporter configuration with nowhere to export to. Deferred.
 - Django ORM model for audit: the ORM invites `update()` and `delete()` calls that would only fail at run time. Raw insert instead.
 
@@ -2381,7 +2382,7 @@ R0-006 needs an append-only, tenant-scoped audit log, redaction of secrets and p
 - Spans are not exported; a trace ID joins logs only.
 
 ## Security impact
-Audit rows cannot be changed or removed by the runtime role. Tenant audit isolation is enforced by the database, not by application filters. Platform events, which may concern unknown users, are not readable by the runtime role. Redaction is a safety net; callers must still not log secrets.
+Audit rows cannot be changed or removed by any role without a DDL change. Tenant audit isolation is enforced by the database, not by application filters. Platform events, which may concern unknown users, are not readable by the runtime role. Redaction is a safety net; callers must still not log secrets.
 
 ## Cost
 None. No new service or dependency.
@@ -5722,7 +5723,7 @@ Adding the OpenTelemetry SDK and Collector is a follow-up once the first backend
 | ID | Set by |
 |---|---|
 | `request_id` | `X-Request-ID` header if it is a short plain token, otherwise new (web proxy and core middleware) |
-| `trace_id` | incoming valid `traceparent`, otherwise new; the web proxy forwards it to the core |
+| `trace_id` | the public web proxy always starts a new trace (a valid incoming one is logged as `linked_trace_id`) and forwards it; the core continues a valid `traceparent`, otherwise starts one |
 | `tenant_id` | `tenant_context()` |
 | `profile_id`, `workflow_id`, `task_id`, `action_id` | `presence_core.observability.correlate(...)` in the code that knows them |
 
@@ -5732,13 +5733,17 @@ Also to correlate later: skill/version, connector/provider, model/harness/reason
 
 ## Redaction
 `presence_core.observability.redact()` runs on every log line (message, fields and exception text) and every audit payload. It replaces with `[REDACTED]`:
-- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session or OTP;
-- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, private-key blocks, `key=value` credentials, cookie headers and email addresses, anywhere in text.
+- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session, signature, refresh or OTP;
+- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, Google OAuth tokens and codes, private-key blocks, `key=value` and `key: value` credentials (quoted or not), `code=` query parameters, URL user-info (`user:pass@`), cookie headers and email addresses, anywhere in text;
+- values that are not text (other than numbers and `None`), through their text form.
+
+Caller fields cannot overwrite reserved log keys (`ts`, `level`, `logger`, `msg`, correlation IDs, `redactions`).
 
 Known over-redaction: any key containing `token` (for example `tokens_used`) is redacted; rename such fields (`token_count`) rather than weakening the rule.
 
 ## Health signals
 - `redactions`: count added to a log line when something sensitive was removed. A rising count means code is logging what it should not.
+- `audit_redacted` (WARNING): an audit payload had something redacted, with the count. It means a caller put a secret in an event.
 - `audit_write_failed` (ERROR): an audit append failed and its operation rolled back.
 - `rls_denied` (WARNING): the database refused a cross-tenant access.
 - Telemetry export failures: none yet, since nothing is exported.
@@ -7669,15 +7674,15 @@ Built in R0-006 ([ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). C
 
 ## Storage
 - Schema `audit`, owned by `presence_migrator`.
-- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT and SELECT, only inside the matching `tenant_context()`.
-- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back.
-- Neither table grants UPDATE, DELETE or TRUNCATE to `presence_app`. A test proves each is rejected.
+- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT the caller columns and SELECT, only inside the matching `tenant_context()`.
+- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back. Only `presence_audit_reader` (NOLOGIN, for a future operator login role) may SELECT them.
+- Grants are per column after `REVOKE ALL`. No role is granted UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN, and triggers refuse UPDATE, DELETE and TRUNCATE by every role, the owner included (SQLSTATE 42501). A privilege-matrix test checks each role, table and privilege.
 - Retention is not decided; nothing deletes audit rows in R0.
 - Expected row size: about 0.5–1 KB (mostly short text and a small `detail` object).
-- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator audit-reader role.
+- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator login role that is a member of `presence_audit_reader`.
 
 ## Fields
-Every row has `id`, `occurred_at` (UTC, set by the application) and the fields below. Only `action`, `result` and `actor` are required.
+Every row has `id` and `occurred_at` (UTC, set by the database; no role may supply it) and the fields below. A tenant event's `id` comes from the database; a platform event's is a random UUID from `append_audit`. `append_audit` returns the `id`. Only `action`, `result` and `actor` are required.
 
 | Field | Meaning |
 |---|---|
@@ -9396,19 +9401,146 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ---
 
+# FILE: `evidence/R0/R0-006/independent-review.md`
+
+## Independent review — R0-006 audit and observability (head `2d0b5d1`)
+
+**Verdict: changes requested.** The runtime-role grants are correct and hold up when tested live. Merge only after R0-003's migrator-credential fix lands, and after findings M1–M4 below are fixed. I found no blockers in the runtime path itself.
+
+### How it was tested
+- Ran `make services-up` with PostgreSQL 18.7 on port 15481, then `make test-integration`: **18/18 pass**.
+- Migrated the dev database as `presence_migrator`, then probed it with psql as `presence_app` (NOINHERIT, NOBYPASSRLS, member of no other role).
+- Ran redaction and `traceparent` probes against `observability.py`.
+- Ran 8 mutations of the code. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Live proof: append-only for the runtime role ✅
+I ran these as `presence_app`:
+- `UPDATE`, `DELETE` and `TRUNCATE` on both tables: `permission denied`.
+- `SELECT` on `audit.platform_event`: denied.
+- `CREATE TRIGGER` on `audit.tenant_event`: denied.
+- `ALTER TABLE … DISABLE ROW LEVEL SECURITY`: `must be owner`.
+- `CREATE TABLE` in `audit` or `public`: denied.
+- `SET ROLE presence_migrator`: denied.
+- `has_table_privilege` for REFERENCES, TRIGGER and MAINTAIN: all false.
+
+Table ACLs are `presence_app=ar` on the tenant table and `presence_app=a` on the platform table. Both tables are owned by `presence_migrator`. The only default ACLs are `IN SCHEMA public`, so they do not reach `audit`.
+
+Tenant isolation also holds. With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. SELECT, INSERT, UPDATE and DELETE are all covered by the single `FOR ALL` policy, and the table uses FORCE RLS.
+
+---
+
+### Medium
+
+**M1. The owner role can still erase the audit log, so append-only depends on R0-003's open fix.**
+Tested live as `presence_migrator`: `TRUNCATE audit.tenant_event` and `ALTER TABLE audit.tenant_event DISABLE ROW LEVEL SECURITY` both succeed. FORCE RLS does not stop TRUNCATE. The earlier R0-003 finding still applies: the migrator credentials are reachable from runtime. Until that is fixed, any runtime compromise can wipe the audit tables.
+
+ADR-0038 rejects triggers because "the owner can bypass triggers anyway". That is only half true. A trigger does block the owner's UPDATE, DELETE and TRUNCATE. To get past it, the owner has to run deliberate DDL (`DROP TRIGGER`), and that is exactly what a data migration or ORM mistake would not do.
+
+*Fix:*
+- (a) Do not merge before R0-003's credential separation lands.
+- (b) Add `BEFORE UPDATE OR DELETE` (row-level) and `BEFORE TRUNCATE` (statement-level) triggers that `RAISE EXCEPTION`, on both tables.
+- (c) Preferred over (b): make the `audit` schema and tables owned by a dedicated `NOLOGIN` role (for example `presence_audit_owner`) that `presence_migrator` is not a member of. Create them from `roles.sh` or a superuser bootstrap step.
+- Update ADR-0038 to match.
+
+**M2. Redaction misses common secret shapes, including Google OAuth ones (sign-in is Google-only).**
+Probe results. Each of these came back unchanged (`hits=0`):
+
+| Input | Result |
+|---|---|
+| `{"password": "hunter2xyz"}` (JSON-quoted key) | leaked |
+| `{"access_token":"abcdefgh…"}` (value shortened in this copy so the secret scanner passes) | leaked |
+| `Authorization: Token abcdef…`, `authorization=abcdef…` (any scheme other than Bearer/Basic) | leaked |
+| `code=4/0Aean…` (OAuth authorization code), `1//0gAbC…` (Google refresh token), `{"refresh": …}` | leaked |
+| `postgres://presence:s3cretpw@localhost:5432/db` (DSN with a dotless host; dotted hosts are caught only by the email rule) | leaked |
+| `X-Amz-Signature=…` (presigned URL, relevant to R0-008's S3 API) | leaked |
+| `bytes` or `set` values inside a dict | passed through unredacted, then `json.dumps(default=str)` printed them verbatim |
+
+*Fix:*
+- Allow optional quotes around the key=value separator: `["']?\s*[=:]\s*["']?`.
+- Add `authorization` to the key=value list.
+- Add the Google shapes: `\b1//[0-9A-Za-z_-]{20,}`, `\bya29\.[0-9A-Za-z_-]+`, and `(?:^|[?&])code=[^&\s]+`.
+- Add URL userinfo: `://[^/\s:@]+:[^/\s@]+@`.
+- Add `signature|sig` and `refresh` to `_SENSITIVE_KEY`.
+- In `redact()`, run anything that is not a str/Mapping/list/tuple/number/bool/None through `str()` first, then redact it.
+- Add each shape to `SEEDED_SECRETS`.
+
+**M3. The app chooses `id` and `occurred_at`, so audit time can be forged.**
+Tested live: as `presence_app` I inserted a `tenant_event` with `occurred_at = '1999-01-01'` and `actor = 'user:victim'`, and it was accepted. The ledger is ordered by `occurred_at`, including in the baseline query in `observability.md`. A caller-chosen `id` also lets a caller probe whether another tenant's event ID exists, because the primary key is global and a duplicate raises `unique_violation`.
+
+*Fix:*
+- Set `id uuid DEFAULT gen_random_uuid()` and `occurred_at timestamptz DEFAULT statement_timestamp()`.
+- Grant INSERT on the other columns only, e.g. `GRANT INSERT (tenant_id, action, …) ON audit.tenant_event`, so the runtime role cannot set those two columns.
+- Get the ID back with `RETURNING id` in `append_audit`.
+
+**M4. Two code mutations survive the tests.**
+- *Granting `TRUNCATE` on `audit.platform_event` to `presence_app`:* all tests still pass. TRUNCATE is only tested on the tenant table, although the report says "both tables, plus TRUNCATE".
+- *Swallowing the exception in `append_audit`* (`except: log; return event_id`): all tests still pass. `test_failed_audit_write_rolls_back_the_operation` passes only by accident. PostgreSQL marks the transaction as aborted, so `tenant_context`'s closing `set_config` raises `InternalError`. The test never checks that `append_audit` itself raises.
+
+*Fix:*
+- Add a privilege-matrix test. For each audit table and each of `UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN`, assert `has_table_privilege('presence_app', t, p)` is false, and assert SELECT is false on the platform table. This also catches a future default-privilege regression (see L1).
+- Assert that `append_audit(...)` raises directly, e.g. `with self.assertRaises(DatabaseError): append_audit(...)` placed inside the `tenant_context`.
+- Narrow `assertRaises(DatabaseError)` in the grant tests to SQLSTATE `42501`. As written, a typo in the SQL would also make them pass.
+
+### Low
+
+**L1. Default privileges are about to move.**
+R0-003 is moving `ALTER DEFAULT PRIVILEGES` out of migration 0001. If the new form drops `IN SCHEMA public`, for example `ALTER DEFAULT PRIVILEGES FOR ROLE presence_migrator GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO presence_app`, then every new table in `audit` gets UPDATE and DELETE for the runtime role.
+*Fix:* in 0002, run `REVOKE ALL ON audit.tenant_event, audit.platform_event FROM PUBLIC, presence_app` before the GRANTs. Also add `ALTER DEFAULT PRIVILEGES IN SCHEMA audit REVOKE ALL ON TABLES FROM presence_app`. The M4 privilege-matrix test then guards this.
+
+**L2. The public edge continues an untrusted `traceparent`.**
+`apps/web/proxy.ts` is the internet edge, and it adopts any well-formed incoming trace ID. An outside caller can therefore pin its requests to a chosen trace ID, including one seen in another tenant's response header. Once Tempo/Loki exist, that mixes its spans and logs into another tenant's trace view. This is the spec's own threat about the telemetry backend exposing cross-tenant data.
+*Fix:* at the public edge, always start a new trace and keep the incoming ID only as an attribute or span link (the OTel recommendation for untrusted boundaries). Keep continuation for internal hops (web → core).
+
+**L3. Log fields can overwrite reserved keys.**
+`JsonFormatter` spreads `fields` after `msg`, `level` and `ts`. I tested it: `fields={"msg": "forged", "level": "CRITICAL", "redactions": 0}` produced a line with a forged level and message.
+*Fix:* build `entry` as `{**fields, **reserved}`, or reject colliding keys.
+
+**L4. The evidence overstates what the tests cover.**
+- The report says "web → core: smoke test and `CorrelationTests`". But `apps/web` never calls the core, the smoke test checks only the web's own response header, and `CorrelationTests` calls the core directly. No test crosses the hop.
+- The report also says "plus TRUNCATE" for both tables (see M4), and ADR-0038 §1 says "Tests prove each is rejected".
+
+*Fix:* correct `evidence/R0/R0-006/report.md` and ADR-0038. Mark the web → core hop as not yet exercised until the web calls the core.
+
+**L5. Redaction hits from audit rows are thrown away.**
+`append_audit` discards the hit count (`row, _ = redact(row)`). The spec asks for redaction hits to be measured.
+*Fix:* when `hits > 0`, log `audit_redacted` with the action and count.
+
+**L6. ADR-0038 has the platform-event reader wrong.**
+ADR-0038 §2 makes the *owner* role (the migrator) the reader of platform events. That conflicts with ADR-0033 ("readable only by the operator role"), and it gives the migrator a runtime job that R0-003 is trying to remove.
+*Fix:* record it as a temporary deviation with an owner and date, or add the `presence_audit_reader` role now. It is one `CREATE ROLE` and one `GRANT SELECT`.
+
+### Nits
+- `_TRACEPARENT` ends in `$`, which also matches a trailing `\n`. It is harmless, because only the captured group is used, but `fullmatch` or `\Z` says what is meant.
+- The incoming sampled flag is ignored; responses always send `-01`.
+- Versions above `00` are rejected rather than parsed leniently as W3C asks for future versions. This is acceptable for now.
+- A mutation that takes the tenant from correlation context survived, but it is equivalent: the platform path deletes `tenant_id`. Nothing to fix.
+
+### What is good
+- One append path, which refuses to run outside a transaction.
+- The tenant is always named explicitly.
+- No ORM model, so there are no `update()` or `delete()` paths.
+- RLS uses FORCE.
+- `unprotected_tenant_tables` now covers every schema.
+- Incoming request IDs and trace IDs are validated against tight patterns.
+- No new dependencies.
+- The mutations that drop key redaction, the email pattern, audit redaction or the all-zero trace check are all caught.
+
+
+---
+
 # FILE: `evidence/R0/R0-006/report.md`
 
 # Implementation Report — R0-006 Audit and Observability
 
-Written 2026-11-25. Spec: [R0-006](../../../specs/R0/R0-006-audit-observability.md). Decisions: [ADR-0038](../../../docs/adrs/ADR-0038-audit-and-trace-correlation.md).
+Written 2026-11-25; revised 2026-12-01 after the independent review. Spec: [R0-006](../../../specs/R0/R0-006-audit-observability.md). Decisions: [ADR-0038](../../../docs/adrs/ADR-0038-audit-and-trace-correlation.md).
 
-- Starting commit: `219e776` (R0-003 branch head), which was still the tip of `origin/feat/R0-003-postgres-rls` at commit time.
+- Starting commit: `219e776` (R0-003 branch head). Repair: merged `origin/feat/R0-003-postgres-rls` at `15237b2` (per-table grants, no runtime migrator alias), then fixed the review findings.
 - Resulting commit: the head of branch `feat/R0-006-audit-observability`. It contains this report, so it cannot name its own hash.
 - Execution profile: side session started by the operator's interactive session; owner away; no controller yet (R0-011).
 - Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
 - Task/spec hash: sha256 `d4107100c8b57bf6d389f8ed659ae04784e873e6957c4d0374c8a12664d0bd17` of `specs/R0/R0-006-audit-observability.md`.
-- Changed files: `apps/core/presence_core/{audit.py (new), observability.py, tenancy.py, tests.py, migrations/0002_audit.py (new)}`, `apps/web/{proxy.ts, test/smoke.test.js}`, `docs/security/audit-ledger.md`, `docs/infrastructure/observability.md`, ADR-0038, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
-- Migrations: `presence_core/0002_audit` creates schema `audit`, tables `tenant_event` (FORCE RLS) and `platform_event`, indexes and grants. Reverse drops the schema; tested by the existing `migrate presence_core zero` integration test and by hand (0002 → 0001 → 0002) on the dev database.
+- Changed files: `apps/core/presence_core/{audit.py (new), observability.py, tenancy.py, tests.py, migrations/0002_audit.py (new)}`, `apps/web/{proxy.ts, test/smoke.test.js}`, `infra/postgres/roles.sh` (new NOLOGIN role `presence_audit_reader`), `docs/security/audit-ledger.md`, `docs/infrastructure/observability.md`, ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+- Migrations: `presence_core/0002_audit` creates schema `audit`, tables `tenant_event` (FORCE RLS) and `platform_event`, indexes, append-only triggers and per-column grants. Reverse drops the schema; tested by the existing `migrate presence_core zero` integration test and by hand (0002 → 0001 → 0002) on the dev database.
 - Rollback: revert the branch and run the reverse migration while audit tables are empty. Once events exist, changes are forward-only (spec).
 
 ## Dependencies (review)
@@ -9416,24 +9548,24 @@ None added. Tracing is in-house W3C Trace Context; the OpenTelemetry SDK and Col
 
 ## Tests
 - `make check` passes: format, lint, mypy strict, `tsc`, Django unit tests (redaction and correlation included), contract schemas, web build and 3 web smoke tests. The smoke tests were run with `PRESENCE_SMOKE_PORT=3197`, because another session's `next start` held port 3199 (see Known limitations).
-- `make test-integration` passes: 18 tests as the runtime role against PostgreSQL 18.7, including 6 audit tests.
-- `tools/gate_selftest.sh` passes: every gate rejects its seeded violation.
-- Mutation check: granting UPDATE and DELETE on the audit tables to `presence_app` made the append-only tests fail, so they catch the regression. The grant was then removed.
+- `make test-integration` passes: 23 tests against PostgreSQL 18.7 on port 15443, including 9 audit tests.
+- `make scan-secrets` and `tools/gate_selftest.sh` pass.
+- Mutation checks (each made a test fail, then was reverted): granting UPDATE and DELETE to `presence_app`; granting TRUNCATE on `audit.platform_event` to `presence_app` (`test_privilege_matrix`); swallowing the exception in `append_audit` (`test_failed_audit_write_raises_and_rolls_back_the_operation`).
 - Output: [test-output.txt](test-output.txt).
 
 | Spec test | Where |
 |---|---|
 | Seeded bearer token, password, cookie and API-key patterns never stored | `RedactionTests`, `AuditTests` (checks the stored row and log output) |
-| UPDATE and DELETE by the runtime role rejected | `AuditTests` (both tables, plus TRUNCATE) |
+| UPDATE and DELETE by the runtime role rejected | `test_runtime_role_cannot_change_or_delete_audit_rows` (both tables, UPDATE, DELETE and TRUNCATE, SQLSTATE 42501), `test_owner_role_cannot_change_or_delete_audit_rows_either`, `test_privilege_matrix` |
 | Cross-tenant audit read denied | `AuditTests` |
-| Trace propagation web → core → worker | web → core: smoke test and `CorrelationTests`. Worker hop not built: `apps/worker` has no code. |
+| Trace propagation web → core → worker | Partly. The web smoke test checks that the edge starts its own trace; `CorrelationTests` checks that the core continues or replaces a `traceparent`. No test sends a request through the web proxy to the core, and the worker hop is not built (`apps/worker` has no code). |
 | Audit-write failure rolls back the operation | `AuditTests` |
 
 ## Security checks
 - `make scan-secrets`: gitleaks found no leaks. Seeded secrets in tests are built at run time from fragments, and the evidence files contain none of them ([redaction-sample.txt](redaction-sample.txt)).
-- Runtime role: INSERT and SELECT (tenant table, under RLS), INSERT only (platform table); no UPDATE, DELETE or TRUNCATE.
+- Runtime role: column INSERT and SELECT (tenant table, under RLS), column INSERT only (platform table); no UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. Triggers refuse UPDATE, DELETE and TRUNCATE by the owner too.
 - Tenant is never taken from correlation context into an audit row; RLS rejects a mismatched tenant.
-- Incoming `traceparent` and `X-Request-ID` are validated; invalid ones are replaced, so they cannot forge log lines.
+- Incoming `X-Request-ID` and the core's `traceparent` are validated (full match); invalid ones are replaced, so they cannot forge log lines. The public web edge never continues an incoming trace.
 - `append_audit` refuses to run outside a transaction; on failure it logs `audit_write_failed` without the event and re-raises.
 
 ## Acceptance criteria
@@ -9449,7 +9581,23 @@ None added. Tracing is in-house W3C Trace Context; the OpenTelemetry SDK and Col
 | an operation whose audit append fails does not commit | yes, tested |
 
 ## Reviewer
-No independent review yet. The audit grants are security-critical; the owner or a second worker should review migration `0002_audit` and `audit.py` before merge.
+Independent review on PR #6: [independent-review.md](independent-review.md), verdict "changes requested" at `2d0b5d1`. Every finding is fixed:
+
+| Finding | Fix | Test |
+|---|---|---|
+| M1 owner can erase the log | `audit.refuse_change()` triggers refuse UPDATE, DELETE and TRUNCATE by every role (42501); R0-003 removed the runtime migrator alias | `test_owner_role_cannot_change_or_delete_audit_rows_either` |
+| M2 redaction misses secret shapes | quoted and `key: value` credentials, full `Authorization` values, Google OAuth tokens and codes, `code=` parameters, URL user-info, `signature`/`refresh` keys; non-text values redacted via their text | `test_common_secret_shapes_are_redacted`, `test_non_text_values_are_redacted_through_their_text_form` |
+| M3 caller sets `id` and `occurred_at` | database defaults and per-column INSERT grants; no role may set `occurred_at`. A tenant event's `id` comes back with `RETURNING`. A platform event's `id` is a random UUID from `append_audit`, because `RETURNING` needs SELECT, which the runtime role must not have there; a caller cannot probe tenant IDs with it, since tenant events have their own table and key | `test_database_sets_id_and_time`, `test_privilege_matrix` |
+| M4 surviving mutations | privilege matrix over every role, table and privilege; direct `append_audit` raise check; 42501 narrowing | `test_privilege_matrix`, `test_failed_audit_write_raises_and_rolls_back_the_operation`, `assert_refused` |
+| L1 default privileges | `REVOKE ALL` before the grants. The suggested `ALTER DEFAULT PRIVILEGES` is not needed: R0-003 removed default privileges | `test_privilege_matrix` |
+| L2 edge continues untrusted trace | web proxy always starts a new trace; logs a valid incoming one as `linked_trace_id` | web smoke test |
+| L3 fields overwrite reserved keys | reserved keys win | `test_fields_cannot_overwrite_reserved_keys` |
+| L4 evidence overstates | report and ADR-0038 corrected (trace row above, TRUNCATE now tested on both tables) | n/a (documentation) |
+| L5 audit redaction hits discarded | `audit_redacted` warning with the count | `test_tenant_event_is_stored_redacted_and_correlated` |
+| L6 platform reader wrong in ADR | NOLOGIN role `presence_audit_reader` with SELECT on `audit.platform_event`; ADR-0038 corrected | `test_privilege_matrix` |
+| Nit traceparent `match` | `fullmatch` | `test_replaces_missing_or_invalid_trace` |
+
+The fixes have not had a second review.
 
 ## Cost/tokens/cache
 Not measured; the desktop session does not expose usage to the worker. No paid service used.
@@ -9458,12 +9606,13 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 - Wire login, logout, profile-switch and workflow events into R0-004 and R0-005.
 - Worker trace hop when `apps/worker` gains code.
 - OpenTelemetry SDK, Collector and telemetry-export-failure metric once a backend runs; Grafana dashboards.
-- Operator audit-reader role so platform events are readable without the owner role.
+- An operator login role that is a member of `presence_audit_reader` (with R0-004 sign-in).
+- A test that sends a request through the web proxy to the core and checks the trace hop end to end.
 - Any key containing `token` is redacted (over-redaction); rename such fields.
 - The web smoke test defaults to port 3199. While another `next start` holds that port, plain `make check` fails; set `PRESENCE_SMOKE_PORT` to a free port.
 
 ## Docs updated
-`docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+`docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
 
 
 ---

@@ -1796,15 +1796,15 @@ Built in R0-006 ([ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). C
 
 ## Storage
 - Schema `audit`, owned by `presence_migrator`.
-- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT and SELECT, only inside the matching `tenant_context()`.
-- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back.
-- Neither table grants UPDATE, DELETE or TRUNCATE to `presence_app`. A test proves each is rejected.
+- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT the caller columns and SELECT, only inside the matching `tenant_context()`.
+- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back. Only `presence_audit_reader` (NOLOGIN, for a future operator login role) may SELECT them.
+- Grants are per column after `REVOKE ALL`. No role is granted UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN, and triggers refuse UPDATE, DELETE and TRUNCATE by every role, the owner included (SQLSTATE 42501). A privilege-matrix test checks each role, table and privilege.
 - Retention is not decided; nothing deletes audit rows in R0.
 - Expected row size: about 0.5–1 KB (mostly short text and a small `detail` object).
-- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator audit-reader role.
+- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator login role that is a member of `presence_audit_reader`.
 
 ## Fields
-Every row has `id`, `occurred_at` (UTC, set by the application) and the fields below. Only `action`, `result` and `actor` are required.
+Every row has `id` and `occurred_at` (UTC, set by the database; no role may supply it) and the fields below. A tenant event's `id` comes from the database; a platform event's is a random UUID from `append_audit`. `append_audit` returns the `id`. Only `action`, `result` and `actor` are required.
 
 | Field | Meaning |
 |---|---|
@@ -2112,7 +2112,7 @@ Adding the OpenTelemetry SDK and Collector is a follow-up once the first backend
 | ID | Set by |
 |---|---|
 | `request_id` | `X-Request-ID` header if it is a short plain token, otherwise new (web proxy and core middleware) |
-| `trace_id` | incoming valid `traceparent`, otherwise new; the web proxy forwards it to the core |
+| `trace_id` | the public web proxy always starts a new trace (a valid incoming one is logged as `linked_trace_id`) and forwards it; the core continues a valid `traceparent`, otherwise starts one |
 | `tenant_id` | `tenant_context()` |
 | `profile_id`, `workflow_id`, `task_id`, `action_id` | `presence_core.observability.correlate(...)` in the code that knows them |
 
@@ -2122,13 +2122,17 @@ Also to correlate later: skill/version, connector/provider, model/harness/reason
 
 ## Redaction
 `presence_core.observability.redact()` runs on every log line (message, fields and exception text) and every audit payload. It replaces with `[REDACTED]`:
-- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session or OTP;
-- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, private-key blocks, `key=value` credentials, cookie headers and email addresses, anywhere in text.
+- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session, signature, refresh or OTP;
+- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, Google OAuth tokens and codes, private-key blocks, `key=value` and `key: value` credentials (quoted or not), `code=` query parameters, URL user-info (`user:pass@`), cookie headers and email addresses, anywhere in text;
+- values that are not text (other than numbers and `None`), through their text form.
+
+Caller fields cannot overwrite reserved log keys (`ts`, `level`, `logger`, `msg`, correlation IDs, `redactions`).
 
 Known over-redaction: any key containing `token` (for example `tokens_used`) is redacted; rename such fields (`token_count`) rather than weakening the rule.
 
 ## Health signals
 - `redactions`: count added to a log line when something sensitive was removed. A rising count means code is logging what it should not.
+- `audit_redacted` (WARNING): an audit payload had something redacted, with the count. It means a caller put a secret in an event.
 - `audit_write_failed` (ERROR): an audit append failed and its operation rolled back.
 - `rls_denied` (WARNING): the database refused a cross-tenant access.
 - Telemetry export failures: none yet, since nothing is exported.
