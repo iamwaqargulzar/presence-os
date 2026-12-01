@@ -59,6 +59,8 @@
 - Operator console on its own control-plane hostname through the tunnel.
 - Proxmox and SSH: local network or the operator's WireGuard VPN on the router; never published. The VPN is managed outside this project.
 - No HA cluster; invest in UPS, backups and restore drills.
+- R0-009 network: VMs on host-only bridges with NAT (services `vmbr1`, worker `vmbr2`), Proxmox firewall default-drop in and out per VM with an explicit allow list; the Worker reaches nothing private. Internal names under `presence.internal` from a hosts file. Layout in `docs/infrastructure/topology.md`, files in `infra/`.
+- Edge: cloudflared and Caddy on the Edge VM with host networking, no published ports, Caddy bound to 127.0.0.1; the tunnel sends every hostname to Caddy, which routes by host. Images pinned by digest (cloudflared 2026.11.2, Caddy 2.11.9).
 
 ## Domains
 - control plane and client-generated content use different registrable domains.
@@ -113,6 +115,7 @@
 - Interim second copy: an encrypted USB drive attached to the server. It is not an offsite copy.
 - A cloud storage target replaces it before the first client's data is held in production.
 - The drive is encrypted, and a restore from it is tested like any other backup.
+- R0-009: nightly `pg_dump` at 01:30 plus PBS VM snapshots at 02:30 (keep 7 daily, 4 weekly, 6 monthly, pruned and verified by jobs on the backup server; host A may only add backups), PBS client-side encryption with the key kept offline. Internal objectives RPO 24 h / RTO 4 h for the Data VM. Restore drill before R0 closes, then quarterly.
 
 ## Personal profile
 - The operator's personal presence is its own tenant, separate from every company.
@@ -159,6 +162,7 @@
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
