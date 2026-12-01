@@ -13,6 +13,7 @@ INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.sessions",
     "django.contrib.postgres",
+    "django.contrib.humanize",  # allauth's session list template loads it
     "presence_core",
     "presence_core.identity",
     "allauth",

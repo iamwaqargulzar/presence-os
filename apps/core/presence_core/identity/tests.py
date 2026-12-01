@@ -279,6 +279,15 @@ class GoogleSignInTests(IdentityTestCase):
         self.assertEqual(Client().get("/accounts/3rdparty/").status_code, 404)  # no connections page at all
         self.assertEqual(Client().get("/accounts/3rdparty/signup/").status_code, 404)
 
+    def test_person_lists_and_ends_other_sessions(self) -> None:
+        create_tenant(name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t")
+        laptop = self.signed_in("sub-owner", "owner@example.com")
+        phone = self.signed_in("sub-owner", "owner@example.com")
+        self.assertEqual(laptop.get("/accounts/sessions/").status_code, 200)
+        self.assertEqual(laptop.post("/accounts/sessions/").status_code, 302)  # end every other session
+        self.assertEqual(phone.get("/api/me").status_code, 401)
+        self.assertEqual(laptop.get("/api/me").status_code, 200)
+
     def test_expired_invitation_is_refused(self) -> None:
         _, _, invitation = create_tenant(
             name="Acme", kind=ProfileKind.COMPANY, owner_email="owner@example.com", actor="t"

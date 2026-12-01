@@ -37,7 +37,7 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 
 ## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`, after the review fixes and merging `origin/main` with R0-005)
 - `make check`: format, lint, mypy strict (44 files, no issues), unit tests pass.
-- `make test-integration`: no missing migrations; 42 core tests and 9 worker tests pass.
+- `make test-integration`: no missing migrations; 43 core tests and 9 worker tests pass.
 - `make scan-secrets`: no leaks.
 - `tools/gate_selftest.sh`: all gates reject seeded violations.
 - `make audit`: no known vulnerabilities.
@@ -50,7 +50,7 @@ Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md).
 - Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
 
 ## Reviewer
-Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR; the fixes have not been re-reviewed.
+Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR. Re-review of `bc760ad` ([re-review.md](re-review.md)) confirmed every fix and found N4, fixed below.
 
 | Finding | Fix | Test |
 |---|---|---|
@@ -59,6 +59,7 @@ Independent review, 2026-12-01: [independent-review.md](independent-review.md). 
 | F3 minor: the last owner can be removed | 409 `last_owner`, owner rows locked with `select_for_update` | `test_last_owner_cannot_be_removed` |
 | F4 minor: provider error text in audit | only allauth's error codes are logged, anything else as `other` | `test_provider_error_text_is_not_audited` |
 | N2 nit: sign-up race leaves a person row | new person, social account and acceptance in one transaction; rolled back and denied when nothing was accepted | `test_invitation_revoked_during_sign_in_leaves_nothing` |
+| N4 minor (re-review): the session list returned 500 for a signed-in person | `django.contrib.humanize` installed (allauth's template loads it) | `test_person_lists_and_ends_other_sessions` |
 | N1 nit: rate limit keys on `REMOTE_ADDR` | follow-up: set `ALLAUTH_TRUSTED_PROXY_COUNT` with the proxy and shared cache (R0-007/R0-008) | — |
 | N3 nit: revoke filters on the acting profile | follow-up: fails safe; noted in the person-profile model doc for multi-profile tenants | — |
 
