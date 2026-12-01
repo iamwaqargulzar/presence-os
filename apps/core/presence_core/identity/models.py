@@ -23,13 +23,15 @@ class Person(AbstractBaseUser):
 
     USERNAME_FIELD = "id"
     EMAIL_FIELD = "email"
-    REQUIRED_FIELDS: list[str] = []
+    REQUIRED_FIELDS = []
 
     objects = BaseUserManager["Person"]()
 
     class Meta:
         # Sign-in is Google only: the database refuses any usable password hash ("!" marks an unusable one).
-        constraints = [models.CheckConstraint(condition=models.Q(password__startswith="!"), name="person_no_password")]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(password__startswith="!"), name="person_no_password")  # noqa: S106
+        ]
 
     def set_password(self, raw_password: str | None) -> None:
         raise ValueError("Presence OS has no password sign-in (ADR-0039)")
@@ -68,15 +70,15 @@ class Tenant(models.Model):
     version = models.PositiveIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    def __str__(self) -> str:
+        return self.name
+
     def transition(self, new_state: str) -> None:
         """Move to `new_state` if the lifecycle allows it; the caller saves."""
         if new_state not in TENANT_TRANSITIONS[self.state]:
             raise ValidationError(f"tenant cannot move from {self.state} to {new_state}")
         self.state = new_state
         self.version += 1
-
-    def __str__(self) -> str:
-        return self.name
 
 
 class ProfileKind(models.TextChoices):

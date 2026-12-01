@@ -50,3 +50,12 @@ django_settings_module = "presence_core.settings"
 # shortcut: jsonschema ships no type hints and is used only in one test; add types-jsonschema if product code imports it.
 module = ["jsonschema.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# django-allauth ships no type hints; only presence_core.identity imports it (ADR-0039).
+module = ["allauth.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["presence_core.identity.adapter"]
+disallow_subclassing_any = false
