@@ -2,22 +2,27 @@
 
 import re
 from dataclasses import dataclass
+from uuid import UUID
 
-_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+# No leading dot, so "." and ".." can never act as a path segment.
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
 
 
 @dataclass(frozen=True)
 class TenantContext:
     """Who a workflow runs for. Passed explicitly in every workflow and activity input, so a retry on any worker
-    sees the same tenant. R0-003 turns it into the database tenant setting (see activities.tenant_scope)."""
+    sees the same tenant. tenant_id is the UUID R0-003's tenant_context() takes (see activities.tenant_scope).
+    Trust boundary: start helpers must build it from the authenticated server-side session, never from request data."""
 
-    tenant_id: str
+    tenant_id: UUID
     profile_id: str
     trace_id: str
 
     def __post_init__(self) -> None:
-        for name in ("tenant_id", "profile_id", "trace_id"):
-            if not _SAFE_ID.match(getattr(self, name)):
+        if not isinstance(self.tenant_id, UUID):
+            raise ValueError("tenant_id must be a UUID")
+        for name in ("profile_id", "trace_id"):
+            if not _SAFE_ID.fullmatch(getattr(self, name)):
                 raise ValueError(f"{name} must match {_SAFE_ID.pattern}")
 
 
@@ -56,7 +61,7 @@ class EffectResult:
 @dataclass(frozen=True)
 class Decision:
     approved: bool
-    decided_by: str
+    decided_by: str  # claimed by the sender and unverified until the Action Broker (R1-003) checks it
 
 
 @dataclass(frozen=True)

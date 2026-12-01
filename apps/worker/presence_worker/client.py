@@ -37,11 +37,11 @@ class PayloadLimitCodec(temporalio.converter.PayloadCodec):
 DATA_CONVERTER = dataclasses.replace(temporalio.converter.default(), payload_codec=PayloadLimitCodec())
 
 
-async def connect() -> Client:
+async def connect(identity: str | None = None) -> Client:
     address = os.environ.get(
         "PRESENCE_TEMPORAL_ADDRESS", f"127.0.0.1:{os.environ.get('PRESENCE_TEMPORAL_PORT', '17233')}"
     )
-    return await Client.connect(address, namespace="default", data_converter=DATA_CONVERTER)
+    return await Client.connect(address, namespace="default", data_converter=DATA_CONVERTER, identity=identity)
 
 
 def workflow_id(kind: str, ctx: TenantContext, business_key: str) -> str:
@@ -50,6 +50,8 @@ def workflow_id(kind: str, ctx: TenantContext, business_key: str) -> str:
 
 
 async def start_reference(client: Client, inp: ReferenceInput) -> WorkflowHandle[ReferenceWorkflow, ReferenceResult]:
+    """Trust boundary: the caller must build inp.ctx from the authenticated server-side session, never from request
+    data. Temporal itself has no caller authentication yet (mTLS or namespace authorization: R0-009)."""
     return await client.start_workflow(
         ReferenceWorkflow.run,
         inp,

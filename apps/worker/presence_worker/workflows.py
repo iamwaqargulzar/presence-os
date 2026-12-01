@@ -5,6 +5,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from presence_worker.contracts import (
@@ -33,12 +34,16 @@ class ReferenceWorkflow:
 
     @workflow.run
     async def run(self, inp: ReferenceInput) -> ReferenceResult:
+        # The tenant in the input must be the one the ID was built for (client.workflow_id), or nothing runs.
+        if not workflow.info().workflow_id.startswith(f"reference/{inp.ctx.tenant_id}/"):
+            raise ApplicationError("workflow ID does not match the input tenant", type="TenantMismatch")
         # Checkpoint: the result is a reference in history, so a restarted worker never recomputes this stage.
         draft = await workflow.execute_activity(
             "prepare_draft",
             PrepareInput(inp.ctx, inp.request_key),
             result_type=ArtifactRef,
             start_to_close_timeout=timedelta(minutes=5),
+            retry_policy=RetryPolicy(initial_interval=timedelta(seconds=1), maximum_attempts=5),
         )
         try:
             await workflow.wait_condition(

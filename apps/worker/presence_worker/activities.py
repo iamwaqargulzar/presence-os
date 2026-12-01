@@ -1,56 +1,76 @@
-"""Activities: every side effect lives here, is idempotent, and runs inside tenant_scope."""
+"""Activities: every side effect lives here, is idempotent, and runs inside tenant_scope.
+
+Tenant-scoped activities are plain `def` and run on the worker's thread pool (`activity_executor`), so the
+synchronous Django transaction of R0-003's tenant_context() can run inside them."""
 
 import hashlib
 import json
 import logging
 import os
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from temporalio import activity
+from temporalio.exceptions import ApplicationError
 
 from presence_worker.contracts import ArtifactRef, EffectInput, EffectResult, PrepareInput, TenantContext
 
 logger = logging.getLogger("presence.worker")
+# shortcut: a fixed allowlist of known-harmless actions; the Action Broker (R1-003) replaces it with real checks.
+_ALLOWED_ACTIONS = frozenset({"reference.apply"})
 
 
 def _root() -> Path:
-    # shortcut: artifacts and effect records are local files; move to the object store and Postgres in R0-009/R1.
+    # shortcut: artifacts and effect records are local files; move to the object store and Postgres in R0-009/R1,
+    # keeping the tenant in the key (under RLS).
     return Path(os.environ.get("PRESENCE_ARTIFACT_DIR", "var/artifacts"))
 
 
 def _key_path(kind: str, ctx: TenantContext, key: str) -> Path:
-    return _root() / kind / ctx.tenant_id / hashlib.sha256(key.encode()).hexdigest()
+    return _root() / kind / str(ctx.tenant_id) / hashlib.sha256(key.encode()).hexdigest()
 
 
-def put_artifact(data: bytes) -> ArtifactRef:
-    """Content-addressed store: the same bytes always give the same reference."""
+def _write_atomic(path: Path, data: bytes) -> None:
+    """A crash mid-write leaves a temp file, never a truncated target."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _blob_path(ctx: TenantContext, ref_sha256: str) -> Path:
+    return _root() / "blobs" / str(ctx.tenant_id) / ref_sha256
+
+
+def put_artifact(ctx: TenantContext, data: bytes) -> ArtifactRef:
+    """Content-addressed per tenant: the same bytes give the same reference, and tenants never share a blob."""
     sha = hashlib.sha256(data).hexdigest()
-    path = _root() / "blobs" / sha
+    path = _blob_path(ctx, sha)
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
+        _write_atomic(path, data)
     return ArtifactRef(sha, len(data))
 
 
-def read_artifact(ref: ArtifactRef) -> bytes:
-    return (_root() / "blobs" / ref.sha256).read_bytes()
+def read_artifact(ctx: TenantContext, ref: ArtifactRef) -> bytes:
+    """Reads only the given tenant's blobs, so a reference taken from another tenant finds nothing."""
+    return _blob_path(ctx, ref.sha256).read_bytes()
 
 
 @contextmanager
 def tenant_scope(ctx: TenantContext) -> Iterator[None]:
     """Everything an activity does for a tenant runs inside this scope."""
-    # shortcut: only logs the context; R0-003 opens a transaction here and sets the tenant with set_config(..., true).
+    # shortcut: only logs the context; R0-003 wraps the yield in `with tenant_context(ctx.tenant_id):` (sync, so the
+    # activity must be a plain def on the thread pool).
     info = activity.info()
     fields = {
         "workflow_id": info.workflow_id,
         "run_id": info.workflow_run_id,
         "activity": info.activity_type,
         "attempt": info.attempt,
-        "tenant_id": ctx.tenant_id,
+        "tenant_id": str(ctx.tenant_id),
         "profile_id": ctx.profile_id,
         "trace_id": ctx.trace_id,
     }
@@ -59,8 +79,10 @@ def tenant_scope(ctx: TenantContext) -> Iterator[None]:
 
 
 def revalidate(ctx: TenantContext, action: str) -> None:
-    """Called before every delayed side effect, because authority may have changed while the workflow waited."""
-    # shortcut: allows everything; the Action Broker (R1-003) checks authorization and tenant limits here.
+    """Called before every delayed side effect, because authority may have changed while the workflow waited.
+    Fails closed: an action not on the allowlist is refused until the Action Broker (R1-003) lands."""
+    if action not in _ALLOWED_ACTIONS:
+        raise ApplicationError(f"action {action!r} is not authorized", type="NotAuthorized", non_retryable=True)
 
 
 def build_draft(request_key: str) -> bytes:
@@ -69,19 +91,23 @@ def build_draft(request_key: str) -> bytes:
 
 
 @activity.defn
-async def prepare_draft(inp: PrepareInput) -> ArtifactRef:
+def prepare_draft(inp: PrepareInput) -> ArtifactRef:
     with tenant_scope(inp.ctx):
         marker = _key_path("checkpoints", inp.ctx, f"{activity.info().workflow_id}/{inp.request_key}")
         if marker.exists():  # an earlier attempt finished the work; do not recompute it
-            return ArtifactRef(**json.loads(marker.read_text()))
-        ref = put_artifact(build_draft(inp.request_key))
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps({"sha256": ref.sha256, "size": ref.size}))
+            try:
+                return ArtifactRef(**json.loads(marker.read_text()))
+            except (ValueError, TypeError) as err:  # retrying cannot repair a bad record
+                raise ApplicationError(
+                    "checkpoint record is unreadable", type="BadCheckpoint", non_retryable=True
+                ) from err
+        ref = put_artifact(inp.ctx, build_draft(inp.request_key))
+        _write_atomic(marker, json.dumps({"sha256": ref.sha256, "size": ref.size}).encode())
         return ref
 
 
 @activity.defn
-async def apply_effect(inp: EffectInput) -> EffectResult:
+def apply_effect(inp: EffectInput) -> EffectResult:
     with tenant_scope(inp.ctx):
         revalidate(inp.ctx, "reference.apply")
         path = _key_path("effects", inp.ctx, inp.idempotency_key)
