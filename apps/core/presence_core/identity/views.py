@@ -16,6 +16,7 @@ from django.views.decorators.http import require_POST, require_safe
 from presence_core.identity.audit import AuditEvent, emit_audit
 from presence_core.identity.models import MANAGING_ROLES, Invitation, Membership, ProfileKind, Role
 from presence_core.identity.services import Acting, acting_from, create_tenant, memberships_of
+from presence_core.identity.services import invite as invite_person
 from presence_core.identity.signals import ACTING_SESSION_KEY
 from presence_core.tenancy import tenant_context
 
@@ -47,10 +48,6 @@ def managing(view: View) -> View:
         return view(request, acting, *args, **kwargs)
 
     return signed_in(wrapper)
-
-
-def _person_id(request: HttpRequest) -> UUID:
-    return UUID(str(request.user.pk))  # only called behind @signed_in
 
 
 def _body(request: HttpRequest) -> dict[str, Any]:
@@ -105,7 +102,7 @@ def profiles(request: HttpRequest) -> JsonResponse:
                     "role": m.role,
                     "acting": acting is not None and acting.membership_id == m.id,
                 }
-                for m in memberships_of(_person_id(request))
+                for m in memberships_of(request.user)  # type: ignore[arg-type]
             ]
         }
     )
@@ -121,7 +118,7 @@ def context(request: HttpRequest) -> JsonResponse:
 @signed_in
 def switch_profile(request: HttpRequest) -> JsonResponse:
     wanted = str(_body(request).get("membership_id", ""))
-    membership = next((m for m in memberships_of(_person_id(request)) if str(m.id) == wanted), None)
+    membership = next((m for m in memberships_of(request.user) if str(m.id) == wanted), None)  # type: ignore[arg-type]
     actor = str(request.user.pk)
     if membership is None:
         emit_audit(AuditEvent(action="auth.profile_switch", result="denied", actor=actor))
@@ -171,9 +168,7 @@ def invite(request: HttpRequest, acting: Acting) -> JsonResponse:
     if role not in Role.values or (role == Role.OWNER and acting.role != Role.OWNER):
         return _error("invalid_role", 400)
     with tenant_context(acting.tenant_id):
-        invitation = Invitation.objects.create(
-            tenant_id=acting.tenant_id, profile_id=acting.profile_id, email=email, role=role
-        )
+        invitation = invite_person(acting.tenant_id, acting.profile_id, email, role)
         _audit_membership(acting, "invited", role=role)
     return JsonResponse({"invitation_id": str(invitation.id), "version": invitation.version}, status=201)
 

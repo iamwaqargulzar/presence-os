@@ -47,7 +47,7 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
                 deny(request, "inactive", actor=str(person.pk))
             if email:
                 accept_invitations(person, email)
-            if not person.is_operator and not memberships_of(person.pk):
+            if not person.is_operator and not memberships_of(person):
                 deny(request, "no_access", actor=str(person.pk))
         elif not email or not has_pending_invitation(email):
             deny(request, "not_invited")

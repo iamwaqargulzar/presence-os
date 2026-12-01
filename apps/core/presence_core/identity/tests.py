@@ -23,6 +23,7 @@ from presence_core.identity.middleware import ActingContextMiddleware
 from presence_core.identity.models import (
     TENANT_TRANSITIONS,
     Invitation,
+    InvitedEmail,
     Membership,
     Person,
     Profile,
@@ -31,7 +32,7 @@ from presence_core.identity.models import (
     Tenant,
     TenantState,
 )
-from presence_core.identity.services import create_tenant, memberships_of, person_context
+from presence_core.identity.services import accept_invitations, create_tenant, has_pending_invitation, memberships_of
 from presence_core.identity.signals import ACTING_SESSION_KEY
 from presence_core.rls_testing import TENANT_A, TENANT_B, TenantIsolationTestCase
 from presence_core.tenancy import tenant_context, unprotected_tenant_tables
@@ -44,7 +45,12 @@ PROVIDERS = {
         "OAUTH_PKCE_ENABLED": True,
     }
 }
-IDENTITY_TABLES = ("presence_identity_person", "presence_identity_tenant", "django_session")
+IDENTITY_TABLES = (
+    "presence_identity_person",
+    "presence_identity_tenant",
+    "presence_identity_invitedemail",
+    "django_session",
+)
 
 
 class LifecycleTests(SimpleTestCase):
@@ -65,7 +71,7 @@ class LifecycleTests(SimpleTestCase):
     def test_no_password_can_be_set_or_checked(self) -> None:
         with self.assertRaises(ValueError):
             Person().set_password("anything")
-        self.assertIsNone(GoogleOnlyBackend().authenticate(None, username="x", password="y"))
+        self.assertIsNone(GoogleOnlyBackend().authenticate(None, username="x", password="y"))  # type: ignore[func-returns-value]
         self.assertIsNone(authenticate(None, username="x", password="y"))
 
 
@@ -119,7 +125,8 @@ class _FakeGoogle:
     """Stands in for requests.Session: answers the token exchange with an ID token, records every URL."""
 
     def __init__(self, id_token: str) -> None:
-        self.id_token, self.urls = id_token, []
+        self.id_token = id_token
+        self.urls: list[str] = []
 
     def __enter__(self) -> _FakeGoogle:
         return self
@@ -176,10 +183,11 @@ class IdentityTestCase(TenantIsolationTestCase):
         return client
 
     def audit_actions(self, logs: Any) -> list[str]:
-        return [record.fields["audit"]["action"] for record in logs.records]  # type: ignore[attr-defined]
+        return [record.fields["audit"]["action"] for record in logs.records]
 
     def person(self, sub: str) -> Person:
-        return SocialAccount.objects.get(uid=sub).user
+        person: Person = SocialAccount.objects.get(uid=sub).user
+        return person
 
 
 class GoogleSignInTests(IdentityTestCase):
@@ -208,7 +216,7 @@ class GoogleSignInTests(IdentityTestCase):
         self.assertEqual(Person.objects.count(), 0)
         self.assertEqual(SocialAccount.objects.count(), 0)
         self.assertEqual(Session.objects.count(), 0)
-        with connections["default"].cursor() as cursor:
+        with connections["migrator"].cursor() as cursor:
             cursor.execute("SELECT count(*) FROM account_emailaddress")
             self.assertEqual(cursor.fetchone()[0], 0)
 
@@ -375,7 +383,7 @@ class OperatorTests(IdentityTestCase):
 
         # Without any membership the operator stays signed in but has no acting tenant and cannot write.
         person = self.person("sub-operator")
-        membership = memberships_of(person.pk)[0]
+        membership = memberships_of(person)[0]
         with tenant_context(membership.tenant_id):
             Membership.objects.filter(pk=membership.pk).delete()
         self.assertIsNone(operator.get("/api/context").json()["acting"])
@@ -446,24 +454,25 @@ class IdentityIsolationTests(TenantIsolationTestCase):
             with self.subTest(model.__name__), self.assertRaises(IntegrityError), tenant_context(TENANT_A):
                 model.objects.create(tenant_id=TENANT_A, profile=self.profiles[TENANT_B], role=Role.MEMBER, **extra)
 
-    def test_person_context_sees_only_own_memberships_and_own_invitations(self) -> None:
-        mine = self.seed(
-            TENANT_A, Membership, person=self.people[TENANT_A], profile=self.profiles[TENANT_A], role="OWNER"
-        )
-        self.seed(TENANT_A, Membership, person=self.people[TENANT_B], profile=self.profiles[TENANT_A], role="MEMBER")
+    def test_pointers_lead_only_to_rows_rls_allows(self) -> None:
+        """Person.tenant_ids and InvitedEmail are hints: every row they point at is re-read under that tenant."""
+        me, other = self.people[TENANT_A], self.people[TENANT_B]
+        mine = self.seed(TENANT_A, Membership, person=me, profile=self.profiles[TENANT_A], role="OWNER")
+        self.seed(TENANT_B, Membership, person=other, profile=self.profiles[TENANT_B], role="OWNER")
+        # A pointer to a tenant where the person has no membership (stale, or forged) finds nothing there.
+        me.tenant_ids = [TENANT_A, TENANT_B]
+        self.assertEqual([m.pk for m in memberships_of(me)], [mine.pk])
+
         self.seed(TENANT_B, Invitation, profile=self.profiles[TENANT_B], email="me@example.com", role="MEMBER")
-        self.seed(TENANT_B, Invitation, profile=self.profiles[TENANT_B], email="you@example.com", role="MEMBER")
-        with person_context(self.people[TENANT_A].pk):
-            self.assertEqual(list(Membership.objects.values_list("pk", flat=True)), [mine.pk])
-            self.assertEqual(list(Tenant.objects.values_list("pk", flat=True)), [TENANT_A])
-            self.assertEqual(list(Profile.objects.values_list("pk", flat=True)), [self.profiles[TENANT_A].pk])
-            self.assertEqual(Invitation.objects.count(), 0)
-            # Read-only: the person settings never allow a write.
-            self.assertEqual(Membership.objects.filter(pk=mine.pk).update(role="ADMIN"), 0)
-        with person_context(email="me@example.com"):
-            self.assertEqual(list(Invitation.objects.values_list("email", flat=True)), ["me@example.com"])
-            self.assertEqual(Membership.objects.count(), 0)
-            self.assertEqual(Invitation.objects.update(role="OWNER"), 0)
+        InvitedEmail.objects.create(email="me@example.com", tenant_ref=TENANT_A)  # stale: nothing pending in A
+        InvitedEmail.objects.create(email="me@example.com", tenant_ref=TENANT_B)
+        self.assertTrue(has_pending_invitation("me@example.com"))
+        self.assertFalse(has_pending_invitation("you@example.com"))
+        self.assertEqual(accept_invitations(other, "me@example.com"), 1)
+        self.assertFalse(InvitedEmail.objects.exists())  # used and stale pointers are removed
+        self.assertEqual(accept_invitations(other, "me@example.com"), 0)  # an invitation is used once
+        other.refresh_from_db()
+        self.assertEqual(other.tenant_ids, [TENANT_B])
 
 
 @tag("integration")

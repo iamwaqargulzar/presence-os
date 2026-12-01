@@ -13,7 +13,7 @@ ACTING_SESSION_KEY = "presence_acting_membership"
 
 @receiver(user_logged_in)
 def on_login(sender: Any, request: HttpRequest, user: Person, **kwargs: Any) -> None:
-    memberships = memberships_of(user.pk)
+    memberships = memberships_of(user)
     default = memberships[0] if memberships else None
     request.session[ACTING_SESSION_KEY] = str(default.id) if default else ""
     emit_audit(

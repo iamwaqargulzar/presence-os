@@ -21,7 +21,7 @@ class ActingContextMiddleware:
         request.acting = None  # type: ignore[attr-defined]
         user = request.user
         if user.is_authenticated:
-            memberships = memberships_of(user.pk)
+            memberships = memberships_of(user)
             if not memberships and not user.is_operator:
                 logout(request)
             elif memberships:

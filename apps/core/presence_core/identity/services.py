@@ -1,43 +1,27 @@
 """Tenant creation, invitations and membership lookup (R0-004). Every query runs as the runtime role.
 
-Tenant data is read in `tenant_context()`. Two narrower, transaction-scoped settings let a person find their own
-rows across tenants (migration 0001): `presence.person_id` shows their memberships and those memberships'
-profiles and tenants; `presence.login_email` shows pending invitations to that verified email.
+Tenant data is read only in `tenant_context()`; no tenant table has a cross-tenant policy. A person's tenants come
+from pointers (`Person.tenant_ids`, `InvitedEmail`) and every row they lead to is re-read under that tenant's RLS.
 """
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from django.db import DEFAULT_DB_ALIAS, connections, transaction
-from django.db.models import F
+from django.db.models import F, QuerySet
 from django.utils import timezone
 
 from presence_core.identity.audit import AuditEvent, emit_audit
-from presence_core.identity.models import Invitation, Membership, Person, Profile, Role, Tenant, TenantState
+from presence_core.identity.models import (
+    Invitation,
+    InvitedEmail,
+    Membership,
+    Person,
+    Profile,
+    Role,
+    Tenant,
+    TenantState,
+)
 from presence_core.tenancy import tenant_context
-
-PERSON_SETTING = "presence.person_id"
-EMAIL_SETTING = "presence.login_email"
-
-
-@contextmanager
-def person_context(person_id: UUID | None = None, email: str = "") -> Iterator[None]:
-    """Run the block in a transaction that sees `person_id`'s memberships and `email`'s pending invitations."""
-    with transaction.atomic(using=DEFAULT_DB_ALIAS):
-        _set_person_settings(str(person_id or ""), email)
-        yield
-        # On error the rollback restores the settings; on success clear them for the rest of an outer transaction.
-        _set_person_settings("", "")
-
-
-def _set_person_settings(person_id: str, email: str) -> None:
-    with connections[DEFAULT_DB_ALIAS].cursor() as cursor:
-        cursor.execute(
-            "SELECT set_config(%s, %s, true), set_config(%s, %s, true)",
-            [PERSON_SETTING, person_id, EMAIL_SETTING, email],
-        )
 
 
 @dataclass(frozen=True)
@@ -51,14 +35,15 @@ class Acting:
     role: str
 
 
-def memberships_of(person_id: UUID) -> list[Membership]:
+def memberships_of(person: Person) -> list[Membership]:
     """The person's memberships in active tenants, oldest first: the first is the default acting profile."""
-    with person_context(person_id):
-        return list(
-            Membership.objects.filter(person_id=person_id, tenant__state=TenantState.ACTIVE)
-            .select_related("tenant", "profile")
-            .order_by("created_at", "id")
-        )
+    found: list[Membership] = []
+    for tenant_id in person.tenant_ids:
+        with tenant_context(tenant_id):
+            found += Membership.objects.filter(person_id=person.pk, tenant__state=TenantState.ACTIVE).select_related(
+                "tenant", "profile"
+            )
+    return sorted(found, key=lambda m: (m.created_at, m.id))
 
 
 def acting_from(membership: Membership) -> Acting:
@@ -75,9 +60,7 @@ def create_tenant(
         tenant.transition(TenantState.ACTIVE)
         tenant.save(update_fields=["state", "version"])
         profile = Profile.objects.create(tenant=tenant, kind=kind, name=name)
-        invitation = Invitation.objects.create(
-            tenant=tenant, profile=profile, email=owner_email.lower(), role=Role.OWNER, grants_operator=grants_operator
-        )
+        invitation = invite(tenant_id, profile.id, owner_email, Role.OWNER, grants_operator=grants_operator)
         emit_audit(
             AuditEvent(
                 action="tenant.created", result="success", actor=actor, tenant_id=tenant_id, profile_id=profile.id
@@ -86,41 +69,66 @@ def create_tenant(
     return tenant, profile, invitation
 
 
+def invite(tenant_id: UUID, profile_id: UUID, email: str, role: str, grants_operator: bool = False) -> Invitation:
+    """Create a pending invitation; call inside tenant_context(tenant_id)."""
+    email = email.lower()
+    invitation = Invitation.objects.create(
+        tenant_id=tenant_id, profile_id=profile_id, email=email, role=role, grants_operator=grants_operator
+    )
+    InvitedEmail.objects.get_or_create(email=email, tenant_ref=tenant_id)
+    return invitation
+
+
+def _pending(email: str) -> QuerySet[Invitation]:
+    return Invitation.objects.filter(email=email, accepted_by=None, revoked_at=None)
+
+
+def _invited_tenants(email: str) -> list[UUID]:
+    return list(InvitedEmail.objects.filter(email=email).order_by("id").values_list("tenant_ref", flat=True))
+
+
 def has_pending_invitation(email: str) -> bool:
-    with person_context(email=email):
-        return Invitation.objects.filter(email=email, accepted_by=None, revoked_at=None).exists()
+    for tenant_id in _invited_tenants(email):
+        with tenant_context(tenant_id):
+            if _pending(email).exists():
+                return True
+    return False
 
 
 def accept_invitations(person: Person, email: str) -> int:
     """Turn every pending invitation to `email` (verified by Google) into a membership of `person`."""
-    with person_context(email=email):
-        pending = list(Invitation.objects.filter(email=email, accepted_by=None, revoked_at=None))
     accepted = 0
-    for invitation in pending:
-        with tenant_context(invitation.tenant_id):
-            # Re-checked under the tenant: a revocation since the lookup wins.
-            claimed = Invitation.objects.filter(id=invitation.id, accepted_by=None, revoked_at=None).update(
-                accepted_by=person, accepted_at=timezone.now(), version=F("version") + 1
-            )
-            if not claimed:
-                continue
-            Membership.objects.get_or_create(
-                person=person,
-                profile_id=invitation.profile_id,
-                defaults={"tenant_id": invitation.tenant_id, "role": invitation.role},
-            )
-            if invitation.grants_operator and not person.is_operator:
-                person.is_operator = True
-                person.save(update_fields=["is_operator"])
-            emit_audit(
-                AuditEvent(
-                    action="membership.changed",
-                    result="success",
-                    actor=str(person.pk),
-                    tenant_id=invitation.tenant_id,
-                    profile_id=invitation.profile_id,
-                    detail={"change": "joined", "role": invitation.role},
+    for tenant_id in _invited_tenants(email):
+        with tenant_context(tenant_id):
+            for invitation in list(_pending(email)):
+                # Claimed conditionally: a concurrent revocation or acceptance wins.
+                claimed = (
+                    _pending(email)
+                    .filter(id=invitation.id)
+                    .update(accepted_by=person, accepted_at=timezone.now(), version=F("version") + 1)
                 )
-            )
-            accepted += 1
+                if not claimed:
+                    continue
+                Membership.objects.get_or_create(
+                    person=person,
+                    profile_id=invitation.profile_id,
+                    defaults={"tenant_id": tenant_id, "role": invitation.role},
+                )
+                if tenant_id not in person.tenant_ids:
+                    person.tenant_ids.append(tenant_id)
+                person.is_operator = person.is_operator or invitation.grants_operator
+                person.save(update_fields=["tenant_ids", "is_operator"])
+                emit_audit(
+                    AuditEvent(
+                        action="membership.changed",
+                        result="success",
+                        actor=str(person.pk),
+                        tenant_id=tenant_id,
+                        profile_id=invitation.profile_id,
+                        detail={"change": "joined", "role": invitation.role},
+                    )
+                )
+                accepted += 1
+            if not _pending(email).exists():  # accepted or revoked: the pointer has nothing left to find
+                InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()
     return accepted

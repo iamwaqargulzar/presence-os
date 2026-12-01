@@ -7,6 +7,7 @@ Every other table here is a tenant table under row-level security (migration 000
 import uuid
 
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
+from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.db import models
 
@@ -20,6 +21,9 @@ class Person(AbstractBaseUser):
     is_operator = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    # Pointers, not authority: the tenants to look in for this person's memberships, each re-read under that
+    # tenant's RLS context. A stale entry finds nothing. Tenant tables get no cross-tenant policy (R0-003).
+    tenant_ids = ArrayField(models.UUIDField(), default=list, blank=True)
 
     USERNAME_FIELD = "id"
     EMAIL_FIELD = "email"
@@ -148,3 +152,19 @@ class Invitation(models.Model):
 
     def __str__(self) -> str:
         return f"invitation {self.id}"
+
+
+class InvitedEmail(models.Model):
+    """Pointer from a pending invitation's email to its tenant, so a first sign-in knows where to look.
+
+    Not tenant data (no role, profile or name); the invitation itself is re-read under the tenant's RLS context.
+    """
+
+    email = models.EmailField()
+    tenant_ref = models.UUIDField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["email", "tenant_ref"], name="invitedemail_email_tenant")]
+
+    def __str__(self) -> str:
+        return f"{self.email} {self.tenant_ref}"
