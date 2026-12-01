@@ -69,6 +69,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0034-r0-001-tooling-choices.md`](../docs/adrs/ADR-0034-r0-001-tooling-choices.md) — ADR-0034 — R0-001 Tooling Choices and Node Without Corepack
 - [`docs/adrs/ADR-0035-ci-pipeline-and-protected-paths.md`](../docs/adrs/ADR-0035-ci-pipeline-and-protected-paths.md) — ADR-0035 — CI Pipeline, Result Contract and Protected Paths
 - [`docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`](../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md) — ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
+- [`docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`](../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) — ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
 ## ai
@@ -166,6 +167,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 ## operations
 - [`docs/operations/capacity-and-noisy-neighbor.md`](../docs/operations/capacity-and-noisy-neighbor.md) — Capacity and Noisy-Neighbor Operations
 - [`docs/operations/change-management.md`](../docs/operations/change-management.md) — Change Management
+- [`docs/operations/identity-recovery.md`](../docs/operations/identity-recovery.md) — Identity Recovery
 - [`docs/operations/incident-management.md`](../docs/operations/incident-management.md) — Incident Management
 - [`docs/operations/model-policy-change-management.md`](../docs/operations/model-policy-change-management.md) — Model Default Change Procedure
 - [`docs/operations/service-levels-and-slo.md`](../docs/operations/service-levels-and-slo.md) — Service Levels and SLOs

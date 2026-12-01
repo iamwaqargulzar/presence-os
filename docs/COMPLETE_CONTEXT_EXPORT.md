@@ -324,6 +324,13 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-01 — R0-004 identity, profile and tenant kernel
+
+- `presence_core.identity`: Person, Tenant, Profile, Membership, Invitation, with RLS on every tenant table and composite profile keys; tenant lifecycle states, R0 reaches PROVISIONING → ACTIVE.
+- Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
+- Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
+- `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
 - Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
@@ -839,6 +846,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 ## Identity/tenancy
 - Login belongs to a Person. Sign-in is Google sign-in only, by invitation; no passwords are stored.
 - Platform authority and tenant authority are separate.
+- A person is their Google subject, never their email. Cross-tenant lookups use pointer tables re-read under each tenant's RLS; tenant tables get no second policy (R0-004, ADR-0039).
 - The operator acts in each tenant through an explicit, audited `MANAGED_SERVICE` TenantAccessGrant.
 - Client roles: viewer, requester, approver. No client role can start AI work; a client request creates a queue item.
 - Clients connect their own external accounts on the platforms' official consent pages and can disconnect them.
@@ -2289,6 +2297,62 @@ Two extra statements per transaction. `make services-up` reapplies roles and pas
 ## Supersedes
 
 ## Superseded by
+
+
+---
+
+# FILE: `docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`
+
+# ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
+Status: Accepted (2026-12-01). Made during R0-004 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the authentication and context-resolution code is pending.
+
+## Context
+R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting profile resolved on the server for every request. ADR-0030 allows only Google sign-in, by invitation, with no password anywhere. ADR-0033 chose django-allauth with only the Google provider, subject to a dependency review. R0-003 (ADR-0036) gives tenant tables exactly one `tenant_isolation` policy, and its check rejects any other policy, so a person cannot be given a policy that reads their memberships across tenants.
+
+## Decision
+1. **Library.** django-allauth 65.22.1 with `socialaccount` and `usersessions`, and only the Google provider. `SOCIALACCOUNT_ONLY` removes allauth's password, signup and email-management views. Review below.
+2. **No password.** `Person.set_password` raises; a database check (`person_no_password`) refuses any usable hash; the only authentication backend (`GoogleOnlyBackend`) refuses every credential, so a login form authenticates nobody. Tests prove each.
+3. **Identity is the Google subject.** A Person is found through `SocialAccount.uid` (Google `sub`), never by email: email authentication and auto-connect are off, and allauth keeps no email rows. A recycled address on another Google account inherits nothing (E-068).
+4. **Invitation only.** `InvitationOnlyAdapter.pre_social_login` admits a new subject only if Google says its email is verified and a pending invitation matches it. A denial flushes the session and creates no person, social account, email or session row (E-067). A returning person picks up new invitations at each sign-in.
+5. **Callback protection.** State check, PKCE, `prompt=select_account`; login starts only by POST with a CSRF token. Google's ID token arrives over TLS from the token endpoint, so allauth's state plus PKCE stand in for a separate nonce. OAuth tokens are not stored. Sign-in attempts, including the callback GET, are rate-limited per IP through allauth's internal `ratelimit.consume(..., limit_get=True)`, because the public helper never counts GET.
+6. **Pointers, not authority.** Tenant tables keep only the R0-003 policy. Two non-tenant pointer stores say where to look: `Person.tenant_ids` (tenants the person has joined) and `InvitedEmail(email, tenant_ref)` (tenants with a pending invitation for an address). Every row a pointer leads to is re-read inside `tenant_context(tenant_id)`, so a stale or forged pointer finds nothing. Pointers hold no role, profile or name.
+7. **Acting context.** `ActingContextMiddleware` resolves `Acting(person, tenant, profile, membership, role)` from current memberships on every request: the session's chosen membership if still valid, otherwise the oldest. A person with no membership who is not the operator is signed out on that request (E-073). Tenant-scoped endpoints take the tenant from `request.acting`, never from input.
+8. **Operator.** `Person.is_operator` lets a person create tenants and nothing else; tenant data still needs a membership. The flag is set only by an invitation with `grants_operator`, which only the `bootstrap_operator` command creates. There is no `TenantAccessGrant` before R1-001.
+9. **Individual profile.** An individual profile is its own tenant (owner, 2026-11-15).
+10. **Audit.** Events go through `presence_core.identity.audit.emit_audit(AuditEvent)` with R0-006's field names; until R0-006 merges it writes a structured log line.
+
+## Dependency review (2026-12-01)
+| Package | Licence | Maintenance | Why / duplication |
+|---|---|---|---|
+| django-allauth 65.22.1 | MIT | active, frequent releases; long security record | OIDC flow, state, PKCE, session list; no other auth library in the repo |
+| requests, urllib3, idna, charset-normalizer, certifi | Apache-2.0 / MIT / BSD / MPL-2.0 | widely used | allauth's HTTP client |
+| oauthlib | BSD-3-Clause | maintained | OAuth helpers used by allauth |
+| pyjwt | MIT | maintained | ID token decoding |
+| cryptography, cffi, pycparser | Apache-2.0 or BSD / MIT / BSD | maintained | pyjwt's key handling |
+
+`make audit` reports no known vulnerabilities on 2026-12-01. certifi is MPL-2.0 (file-level copyleft, unmodified use): allowed by ADR-0033's licence policy.
+
+## Alternatives considered
+- mozilla-django-oidc or a hand-written OIDC flow: less code to load, but we would own state, PKCE and session listing ourselves; allauth was already chosen by ADR-0033.
+- A second `person_access` RLS policy on tenant tables so a person reads their own memberships: rejected by the R0-003 strict policy check and would need a new ADR plus a session-level setting outside `tenancy.py`.
+- A SECURITY DEFINER lookup function: flagged by the R0-003 check; hides the access path from RLS.
+- Matching people by email: lets a recycled address take over access.
+
+## Consequences
+- Membership pointers are not removed when a membership is; a stale pointer costs one empty query per request. Invitation pointers are deleted once nothing is pending for that address in that tenant.
+- The rate limit uses Django's cache; with the local-memory cache each worker counts alone. Production needs a shared cache (R0-007/R0-008).
+- The internal allauth API in decision 5 must be rechecked on every allauth upgrade.
+- An invitation revoked between `pre_social_login` and `save_user` leaves a person with no access; the middleware signs them out on the next request.
+- Every tenant the person joined costs one query per request; fine for one operator and a few clients.
+
+## Security impact
+Password guessing is gone; account takeover risk moves to Google, so the operator's Google account must use two-step verification (E-070). Recovery has no password back door ([identity recovery](../operations/identity-recovery.md)).
+
+## Cost/operational impact
+No paid identity provider. One Google OAuth client per environment, set through `PRESENCE_GOOGLE_CLIENT_ID` and `PRESENCE_GOOGLE_CLIENT_SECRET`.
+
+## Migration/rollback
+`presence_identity` 0001 and 0002 reverse cleanly (tested). Rolling back removes every person and tenant; R0 has no production data.
 
 
 ---
@@ -5846,6 +5910,42 @@ Do not leave permanent stale flags; give flags owner, purpose and cleanup condit
 
 ---
 
+# FILE: `docs/operations/identity-recovery.md`
+
+# Identity Recovery
+
+Sign-in is Google only (ADR-0039). There is no password and no back door. Every recovery below runs on the server, as the runtime role.
+
+## First operator
+Run once on the server, without `PRESENCE_DB_MIGRATOR_PASSWORD` in the environment (runtime commands refuse to start with the migrator alias):
+
+```bash
+uv run python apps/core/manage.py bootstrap_operator --email operator@example.com --tenant-name "Operator company"
+```
+
+The operator then signs in with Google using that address. The invitation makes them owner of the new tenant and sets the operator flag.
+
+## Operator's Google account locked, or Google down (E-069)
+- Running workflows are unaffected; only sign-in waits.
+- If the account is recovered with Google, sign in as before.
+- If the account is lost for good, run `bootstrap_operator` again with a new Google address. It creates a new operator tenant and invitation only; it gives no access to existing tenants.
+- Another owner or admin of each existing tenant invites the new address. Where the lost account was the only owner, R0 has no in-product way back in: that waits for break glass (R1-001). Until then, keep a second owner on every tenant that matters.
+
+## Operator's Google account taken over (E-070)
+- Two-step verification on the operator's Google account is an operating requirement.
+- Recover the Google account with Google, then revoke all Presence sessions at `/accounts/sessions/`.
+
+## Operator's phone lost or stolen (E-090)
+1. From another device, sign in and revoke every other session at `/accounts/sessions/`.
+2. In the Google account, sign the lost device out (Security → Your devices).
+3. Record the drill in the operations log. Tried once before R1.
+
+## Client loses access
+Revoke the client's membership (`POST /api/memberships/<id>/remove`); it takes effect on their next request. Invite the client's new address.
+
+
+---
+
 # FILE: `docs/operations/incident-management.md`
 
 # Incident Management
@@ -5978,6 +6078,13 @@ PAUSED blocks new external actions and new AI work while preserving data.
 OFFBOARDING is a controlled workflow: export for the client, disconnect external accounts, release or transfer domains, then retention and deletion with legal-hold considerations.
 
 When a tenant is created, the operator's `MANAGED_SERVICE` access grant for that tenant is created and audited at the same time.
+
+## Implemented in R0-004
+- The allowed transitions live in `TENANT_TRANSITIONS` (`apps/core/presence_core/identity/models.py`); `Tenant.transition` refuses any other move and bumps `version`.
+- R0 reaches only PROVISIONING → ACTIVE: the operator creates a tenant (`POST /api/tenants` or `bootstrap_operator`), which creates its profile and owner invitation and makes it ACTIVE in one transaction.
+- Defined but not reachable yet: ACTIVE ⇄ PAUSED, ACTIVE/PAUSED → OFFBOARDING, OFFBOARDING → ACTIVE or CLOSED, PROVISIONING → CLOSED, CLOSED → DELETION_PENDING, DELETION_PENDING → CLOSED or DELETED.
+- Only memberships of ACTIVE tenants count for sign-in and the acting context.
+- The `MANAGED_SERVICE` grant above waits for R1-001.
 
 
 ---
@@ -6616,8 +6723,23 @@ Each tenant owns one stable logical `TenantAIIdentity` / Presence AI. The model 
 ## Digital properties
 Each tenant may own multiple `DigitalProperty` records. Property count, runtime and domain limits are per-tenant limits, not identity boundaries.
 
-## Open decision
-Whether an operator-owned personal profile is its own tenant or a profile inside a personal tenant (carried from R0-004).
+## Implemented in R0-004 (ADR-0039)
+Code: `apps/core/presence_core/identity/`. An individual profile is its own tenant (owner, 2026-11-15).
+
+| Entity | Fields | Isolation |
+|---|---|---|
+| Person | `id`, `email` (contact only, not unique, never used to match a login), `display_name`, `is_operator`, `is_active`, `created_at`, `tenant_ids` | not tenant data; found by Google subject through allauth's social account |
+| Tenant | `tenant_id`, `name`, `state`, `version`, `created_at` | RLS on its own `tenant_id` |
+| Profile | `id`, `tenant`, `kind` (INDIVIDUAL or COMPANY), `name`, `version`, `created_at` | RLS |
+| Membership | `id`, `tenant`, `person`, `profile`, `role`, `version`, `created_at`; one per person and profile | RLS; `(tenant_id, profile_id)` composite key |
+| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `version`, `created_at` | RLS; composite key as above |
+| InvitedEmail | `email`, `tenant_ref` | not tenant data; pointer only |
+
+- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001.
+- `Person.tenant_ids` and `InvitedEmail` are pointers, not authority: each row they lead to is re-read under that tenant's RLS context, and tenant tables keep only the R0-003 policy. A stale pointer finds nothing.
+- The acting context (person, tenant, profile, membership, role) is resolved on the server for every request and returned by `GET /api/context`. Switch with `POST /api/context/switch`; the switch is audited.
+- Endpoints: `GET /api/me`, `GET /api/profiles`, `GET /api/context`, `POST /api/context/switch`, `POST /api/tenants` (operator only), `POST /api/invitations`, `POST /api/invitations/<id>/revoke`, `POST /api/memberships/<id>/remove`. Sign-in and the session list are under `/accounts/`.
+- The `TenantAccessGrant` described above arrives with R1-001; in R0 the operator has tenant authority only through an ordinary membership.
 
 
 ---
@@ -7742,6 +7864,10 @@ PostgreSQL runs foreign-key checks without row security. A plain `child.parent_i
 Unique constraints have the same property: a unique violation can reveal another tenant's value. Include `tenant_id` in every unique constraint on a tenant table, unless global uniqueness is the point.
 
 The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
+
+## Cross-tenant lookups use pointers
+
+A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds no tenant data and grants nothing: a stale or wrong pointer finds no rows (ADR-0039).
 
 ## How to add a tenant table
 
@@ -9141,6 +9267,84 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ## Docs updated
 `docs/security/database-tenancy-rls.md`, ADR-0036, `.env.example`, `evidence/R0/R0-003/independent-review.md`, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/report.md`
+
+# Implementation Report — R0-004 Identity, Profile and Tenant Kernel
+
+Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md). Decisions: [ADR-0039](../../../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md). Design: [person, profile and tenant model](../../../docs/product/person-profile-tenant-model.md), [tenant lifecycle](../../../docs/operations/tenant-lifecycle.md), [identity recovery](../../../docs/operations/identity-recovery.md).
+
+- Starting commit: `219e776` on `feat/R0-003-postgres-rls`; R0-003's review fixes (`15237b2`) merged in afterwards.
+- Resulting commit: the head of branch `feat/R0-004-identity-kernel`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `d149b69d1c5ad353d2d8fb34bc755ac036e3f886afbc5e5177353e56e6df508a` of `specs/R0/R0-004-identity-kernel.md` (revision 3).
+- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 and 0002). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
+- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) and 0002 (grants on Django session and allauth tables). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
+- Rollback: revert the branch; R0 has no production data.
+
+## What was built
+- Person (a login, bound to the Google subject), Tenant with lifecycle states, Profile (individual or company), Membership with base roles, Invitation.
+- Google sign-in by invitation only through django-allauth; no password login anywhere.
+- Acting context resolved on the server on every request; endpoints for current person, operable profiles, context, switch, tenant creation, invitations, revocation and membership removal, with optimistic `version` checks.
+- `bootstrap_operator` management command; audit events through a narrow interface for R0-006.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| no endpoint accepts a password | yes: password URLs return 404, the login form authenticates nobody, the database refuses a usable hash (tested) |
+| uninvited Google account creates no user, session or tenant-visible record | yes, tested (also for an unverified email) |
+| recycled email on a different Google subject inherits nothing | yes, tested |
+| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left |
+| person operates individual and company profiles; sees only their own memberships | yes, tested |
+| profile switch audited; switch to a profile without membership denied | yes, tested |
+| tenant lifecycle base states | yes; R0 reaches PROVISIONING → ACTIVE, other moves validated (tested) |
+| only the operator can create a tenant | yes, tested |
+| no implicit operator tenant authority; operator cannot write tenant data without a membership | yes, tested (endpoint 403 and database error without context) |
+| acting profile deterministic | yes: session choice if still valid, else the oldest membership (tested) |
+| new tenant tables pass the R0-003 isolation suite | yes: CRUD isolation for tenant, profile, membership, invitation; composite key; unprotected-table check passes |
+| each audit event recorded once with actor and context | yes for login, failed login, logout, switch, tenant created, membership changed (log line until R0-006) |
+
+## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`)
+- `make check`: format, lint, mypy strict (34 files, no issues), unit tests pass.
+- `make test-integration`: no missing migrations; 37 tests pass.
+- `make scan-secrets`: no leaks.
+- `tools/gate_selftest.sh`: all gates reject seeded violations.
+- `make audit`: no known vulnerabilities.
+- Tests never call Google: the requests session is replaced by a fake that serves a locally signed ID token and asserts every URL is Google's token endpoint.
+
+## Security checks
+- No OAuth client ID or secret in the repository; `.env.example` has empty placeholders. Tests use a fake client ID and a signing key marked not a secret.
+- OAuth tokens not stored; no emails, tokens or names in audit detail or logs.
+- Sign-in callback: state and PKCE checked, login started only by POST with CSRF, attempts rate-limited including the callback GET (tested: 429).
+- Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
+
+## Reviewer
+**Independent review of the authentication and context-resolution code is pending.** The spec's definition of done requires it before merge. Points for the reviewer: the pointer design (ADR-0039 decision 6), the internal allauth rate-limit call, `InvitationOnlyAdapter`, `ActingContextMiddleware` and `accept_invitations`.
+
+## Shortcuts (marked `shortcut:` in code)
+- Audit is a structured log line until R0-006 merges; then `append_audit` inside the operation's transaction.
+- Rate limit uses allauth's internal API (pinned at 65.22.1) and Django's local-memory cache, so each worker counts alone until a shared cache exists.
+- An invitation revoked between the two adapter steps leaves a person with no access; the middleware signs them out on the next request.
+- Membership pointers are not removed with the membership (harmless, one empty query).
+- Two concurrent sign-ins for the same address can race on deleting an invitation pointer; the worst case is a leftover pointer.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `TenantAccessGrant`, full RBAC and break glass are R1-001; an operator whose only-owner Google account is lost cannot regain existing tenants in R0 (documented in identity recovery).
+- `bootstrap_operator` is a runtime command and must run without `PRESENCE_DB_MIGRATOR_PASSWORD`.
+- R0-006 merge: replace `request.log_fields` with R0-006's `correlate(...)` and swap the audit shim body.
+- Primary-key existence oracle (R0-003 F4) applies here too; IDs are server-generated only.
+
+## Docs updated
+ADR-0039, `docs/product/person-profile-tenant-model.md`, `docs/operations/tenant-lifecycle.md`, new `docs/operations/identity-recovery.md`, `docs/security/database-tenancy-rls.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, compiled exports.
 
 
 ---
