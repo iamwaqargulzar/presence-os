@@ -51,3 +51,16 @@ Tenant privacy/policy may forbid cloud use.
 - media requirements.
 
 Local inference is an optimization and privacy option, not a hard dependency.
+
+## Implementation (R0-007, 2026-12-01)
+
+Code: `apps/core/presence_core/ai/gateway.py`. Registries and routing data: [registry](model-harness-registry.md#implementation-r0-007-2026-12-01).
+
+- `Gateway.call(profile, operation, inputs, ctx, ...)` rechecks every hard filter before it calls an adapter: profile status, credential class, locality, tenant provider policy (`allowed_providers`) and capability. Any failure raises `ResolutionDenied` with the reasons; nothing is called (fails closed, E-006).
+- `resolve(registry, task_class, ctx, ...)` picks the first profile in the task class's route that passes the same filters. An unmapped task class fails closed. Only `QUALIFIED`, `CANARY` and `ACTIVE` profiles route.
+- Routing modes are declared in `RoutingMode`. The default is `CLOUD_ONLY`. `LOCAL_FIRST` and `LOCAL_ONLY` raise `local_inference_unavailable` while the inference host is off (E-062); the run pauses with that reason.
+- Adapters plug in by configuration: `PRESENCE_AI_ADAPTERS` in settings maps a key to a class in `presence_core/ai/adapters/`; `ExecutionProfile.adapter` names the key. Only the deterministic fake adapter exists. No real adapter yet: the first is Anthropic (ADR-0033), after the R0-008 secrets broker.
+- Import boundary: ruff rule TID251 bans vendor AI SDK imports (`anthropic`, `openai`, `google.genai`, ...) everywhere except `presence_core/ai/adapters/`. `make lint` enforces it.
+- Output carries the `GENERATED` trust label and never authorizes anything.
+- Each call writes one `gateway_call` log line on `presence.ai`: operation, execution profile, provider, model, latency, outcome and usage with provenance grades, correlated with task and tenant. Prompts and outputs are never logged. Usage is logged as a list of `{measure, value, grade}`, because the log redactor blanks any key containing "token".
+- Usage values that a provider or harness does not report are `null` with grade `X`, never zero. Provider prompt-cache and harness-cache counts are separate fields.

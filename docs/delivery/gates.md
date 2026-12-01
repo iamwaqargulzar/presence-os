@@ -28,7 +28,7 @@ Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and
 | Make target | Gates it runs |
 |---|---|
 | `make fmt-check` | Format (ruff, Biome) |
-| `make lint` | Lint (ruff, Biome) |
+| `make lint` | Lint (ruff, Biome), and the import boundary: ruff TID251 bans vendor AI SDKs outside `presence_core/ai/adapters/` (R0-007) |
 | `make typecheck` | Type check (mypy strict, `tsc`) |
 | `make test` | Unit tests, contract schemas, web build and smoke test |
 | `make check` | All four above, in order |

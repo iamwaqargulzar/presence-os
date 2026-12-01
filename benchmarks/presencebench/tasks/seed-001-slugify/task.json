@@ -1,0 +1,19 @@
+{
+  "id": "seed-001-slugify",
+  "version": "1",
+  "set": "development",
+  "operation": "code",
+  "prompt_file": "prompt.md",
+  "system_prompt": "You are a careful Python developer. Follow the task exactly.",
+  "verifier": "verifier/verify.py",
+  "verifier_sha256": "57e5902b73fe43822b9eaaaccbb1e5c004d008798570abb5d31633b422fe7fcb",
+  "limits": {"max_output_tokens": 2000, "max_seconds": 120, "max_cost_usd": "0.05"},
+  "audit": {
+    "audited_on": "2026-12-01",
+    "spec": "prompt.md states every rule the verifier checks; nothing hidden is required.",
+    "fixtures": "none; the verifier holds its own cases.",
+    "verifier": "verifier/verify.py, pinned by SHA-256; the runner refuses a changed verifier.",
+    "expected_behavior": "reference_solution.py passes; it is the audit's proof the task is solvable.",
+    "unintended_shortcuts": "early exit is caught by the stdin nonce; reading the verifier from disk is possible until the R0-012 sandbox mounts only prompt.md; in-process inspection of the verifier's frames is a residual risk accepted for a seed task."
+  }
+}

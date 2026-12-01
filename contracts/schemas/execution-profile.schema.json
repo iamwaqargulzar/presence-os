@@ -89,6 +89,24 @@
         "OPERATOR_SUBSCRIPTION",
         "API"
       ]
+    },
+    "credential_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "name the secrets broker resolves; never the secret"
+    },
+    "adapter": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "gateway adapter key; null for harness-only profiles"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
     }
   },
   "additionalProperties": false

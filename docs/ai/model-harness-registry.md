@@ -86,3 +86,17 @@ Never merge provider prompt-cache usage with local harness caches.
 ## Reasoning level
 
 Reasoning/thinking configuration remains a benchmarked routing dimension. Use progressive escalation; exact labels and support are provider-specific and versioned.
+
+## Implementation (R0-007, 2026-12-01)
+
+- Tables (platform-level, no `tenant_id`, public schema): `presence_core_aimodel`, `_harness`, `_developmentcontroller`, `_executionprofile`, `_taskclassroute`, `_evaluationrun`. Migration 0003 grants the runtime role `presence_app` `SELECT` on the registries and `SELECT, INSERT` on `_evaluationrun`; registry writes run only inside `migrate`. An integration test proves the runtime role cannot change the registries or rewrite a run.
+- Data, not code: the registry is `apps/core/presence_core/ai/registry_seed.json`. A `post_migrate` handler (`registry.sync_registry`) applies it as the owner role after every `make migrate`; the runtime role only reads the registry tables and appends evaluation runs (R0-003 keeps the owner role out of runtime processes). Change any entry, route or profile status by editing that file and running `make migrate`. Each changed entry gets `revision + 1` and the change is audited (`ai.registry_apply`, actor `service:migrate`). A route naming an unknown profile is rejected.
+- Lifecycle: a status edit must be a valid transition (`gateway.TRANSITIONS`) or the whole apply is rolled back; each status change is audited (`ai.profile_status`). The file is the single source, so there is no base-revision check: `migrate` is the only writer.
+- Every seed profile starts `CANDIDATE`, so nothing routes until the operator promotes a profile.
+- Seed harness roles follow ADR-0033: Claude Code (Agent SDK) is the primary worker, `CANDIDATE` until qualified; Prime Agent is the qualified second worker (`ACTIVE`). Codex, Oh My Pi, OpenCode and ReasoniX are fallback, challenger or specialist entries. Harness versions are `unpinned` until R0-011 pins them.
+- Controllers are a separate table: OpenHands `CANARY`, selected; the direct Presence controller `CANDIDATE`.
+- Task-class routes: planning, architecture, security_sensitive and review → frontier profiles; implementation → Claude Code subscription, then Prime with the low-cost model; machine_checkable → low-cost profiles.
+- Credentials are referenced by name (`credential_ref`), resolved later by the secrets broker, never stored or logged.
+- Read interface for R0-011 and R1-012: `presence_core.ai.registry.load_registry()` returns a `Registry` snapshot; `profile_contract(profile)` gives the `execution-profile.schema.json` shape.
+- `HarnessAdapter` and `DevelopmentController` are Protocols in `presence_core/ai/interfaces.py` (interfaces only; R0-011 implements them).
+- Run usage (`RunUsage`) keeps controller, worker parent, worker children, reviewer and external resources apart; the names are harness-neutral.

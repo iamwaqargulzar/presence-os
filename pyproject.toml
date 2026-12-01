@@ -26,9 +26,24 @@ line-length = 120
 src = ["apps/core"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF"]
+select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF", "TID251"]
+
+# Import boundary (R0-007): vendor AI SDKs only in the adapter layer, apps/core/presence_core/ai/adapters/.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"anthropic".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"claude_agent_sdk".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"openai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"google.genai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"google.generativeai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"mistralai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"cohere".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"groq".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"ollama".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"litellm".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"deepseek".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
 
 [tool.ruff.lint.per-file-ignores]
+"apps/core/presence_core/ai/adapters/*" = ["TID251"]
 "**/tests.py" = ["S"]
 "**/tests/*.py" = ["S"]
 # CI tools run fixed commands from this repository by design.

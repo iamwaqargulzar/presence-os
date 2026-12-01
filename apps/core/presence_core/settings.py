@@ -43,6 +43,10 @@ if os.environ.get("PRESENCE_DB_MIGRATOR_PASSWORD"):
     DATABASES["default"]["TEST"] = {"MIRROR": "migrator"}
 DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 
+# AI gateway adapters (R0-007): key used by ExecutionProfile.adapter -> adapter class. Adding a provider is a new
+# file in presence_core/ai/adapters/ plus one line here.
+PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 
