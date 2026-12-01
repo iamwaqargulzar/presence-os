@@ -864,6 +864,8 @@ rather than hard-coded model IDs.
 
 # Durable Workflows and Temporal
 
+Current as of 2026-11-25. Concrete conventions added by R0-005 ([ADR-0037](../adrs/ADR-0037-temporal-foundation.md)); how-to: [How to write a workflow](how-to-write-a-workflow.md).
+
 ## Principle
 
 Agents do bounded work. Temporal (or the durable workflow layer) owns long waits, retries, schedules and recoverability.
@@ -891,9 +893,36 @@ Use workflows for:
 - Support cancellation/revocation.
 - Revalidate authorization and entitlements before delayed side effects.
 
-## Worker upgrades
+## Conventions (R0-005)
 
-Use safe versioned deployments and rollback. Temporal Worker Versioning is treated as a capability to exploit, not a reason to deploy Kubernetes early.
+| Topic | Rule |
+|---|---|
+| Code | `apps/worker/presence_worker`: `workflows.py` (deterministic, never imports activities), `activities.py`, `contracts.py`, `client.py`. |
+| Task queue | `presence-default` until a workload needs its own queue. |
+| Workflow ID | `{kind}/{tenant_id}/{business_key}`; repeated start returns the existing run; a finished ID cannot be reused. |
+| Context | Every input carries `TenantContext` (tenant UUID, profile, trace ID). Activities take the tenant from their input, never from the worker, so a retry on another worker keeps the same tenant. The workflow fails unless its ID was built for that tenant. Start helpers are the trust boundary: they build the context from the authenticated server-side session, never from request data. Temporal has no caller authentication yet; mTLS or namespace authorization comes with R0-009. |
+| Activities | Tenant-scoped activities are plain `def` and run on the worker's thread pool (`activity_executor`), so the synchronous tenant transaction from R0-003's `tenant_context()` can wrap them. |
+| Logs | Each activity logs workflow ID, run ID, activity, attempt, tenant, profile and trace ID. |
+| Payloads | One payload at most 64 KiB, enforced by the shared data converter. Larger data goes to the artifact store; history carries `ArtifactRef` (sha256, size). The store is keyed by tenant, and `read_artifact(ctx, ref)` finds only that tenant's blobs. |
+| Idempotency | A side effect uses a key derived from the workflow ID (for example `{workflow_id}/apply`) and records it once. |
+| Checkpoints | An expensive stage stores its result and a marker keyed by tenant and workflow ID, written atomically; a retry returns the stored reference, and an unreadable marker fails without retrying. |
+| Human waits | `wait_condition` with a timeout; the first decision wins; a signal carries no authority (ADR-0003), and `decided_by` is unverified until the Action Broker (R1-003) checks it; authority is rechecked before the side effect, and `revalidate()` refuses any action not on its allowlist. |
+| Cancellation | Workflows let cancellation propagate; activities that must clean up use `WAIT_CANCELLATION_COMPLETED`. An activity that can run long heartbeats and sets a `heartbeat_timeout`; its cancel test then uses the real activity, not a stand-in. |
+| Local service | `compose.yaml` runs the Temporal development server on `127.0.0.1` only. Production: newest stable server with its own PostgreSQL database (ADR-0033, R0-009). |
+
+## Versioning and worker deployment
+
+A running workflow is replayed by whatever worker picks it up, so workflow code must stay compatible with histories already recorded.
+
+1. A change that does not alter the order or kind of commands (activities, timers, signals awaited) may ship directly.
+2. A change that alters them must use `workflow.patched("<change-id>")` around the new path, or ship as a new workflow type (`Reference` → `ReferenceV2`) while the old type drains. Remove a patch only after no run that started before it remains.
+3. Every workflow has recorded histories in `apps/worker/presence_worker/tests/histories/`, one per path through each wait (the reference has approve, reject, timeout and cancel, each entering the timed wait). The replay test must pass before a worker is deployed (E-081). A new incompatible version adds a new history file; old files stay until their runs are gone.
+4. Deploy: start new workers, check they poll, then stop old workers with a graceful shutdown. Roll back by redeploying the previous worker image; histories created by the new version must still replay on it, which rule 2 guarantees.
+5. Temporal Worker Versioning (build IDs) is a capability to adopt when deployments need it, not a reason to deploy Kubernetes early. Rollout automation is out of scope for R0.
+
+## Outbox design (not built yet)
+
+Business code that must both change tenant data and start a workflow or publish an event writes an `outbox` row in the same database transaction. Columns: `id`, `tenant_id` (RLS, R0-003), `kind`, `payload` (small JSON, references only), `idempotency_key` (unique per tenant), `created_at`, `dispatched_at`. A dispatcher reads undispatched rows with `FOR UPDATE SKIP LOCKED`, starts the workflow using the idempotency key as business key (so a repeated dispatch returns the same run) and sets `dispatched_at`. The table is built by the first task that needs it, after R0-003, because it must be under row-level security.
 
 ## Eventing
 
@@ -1936,6 +1965,36 @@ This host may stay powered off. Presence OS runs cloud-only by default (ADR-0030
 
 Split further only when scale/security/operations justify it.
 
+## Allocations and names (R0-009)
+
+Built by `infra/proxmox/vms.sh`. Sizes are a starting point (assumption; confirm against host A's real CPU, RAM and disks) and can be changed with `qm set`.
+
+| VM | ID | Name | Bridge | Address | vCPU | RAM | Disk |
+|---|---|---|---|---|---|---|---|
+| Edge | 110 | `edge.presence.internal` | vmbr1 | 10.77.10.10 | 2 | 2 GB | 20 GB |
+| Core | 120 | `core.presence.internal` | vmbr1 | 10.77.10.20 | 4 | 8 GB | 60 GB |
+| Data | 130 | `data.presence.internal` | vmbr1 | 10.77.10.30 | 4 | 8 GB | 200 GB |
+| Worker | 140 | `worker.presence.internal` | vmbr2 | 10.77.20.10 | 8 | 16 GB | 200 GB |
+| Inference (host B) | — | `inference.presence.internal` | LAN | site-specific | — | — | — |
+
+- `vmbr0`: the LAN and management network, as the Proxmox installer created it. Only the host has an address there.
+- `vmbr1` (10.77.10.0/24, services) and `vmbr2` (10.77.20.0/24, worker sandbox): host-only bridges, NAT to the Internet through the host (`infra/proxmox/interfaces.presence`). Nothing on the LAN can open a connection to a VM.
+- Names resolve from `infra/proxmox/presence.internal.hosts`; upstream DNS is public resolvers.
+- SSH to a VM goes through the Proxmox host (`ssh -J`); the VM firewall accepts SSH only from the host's bridge address.
+
+Allowed flows (Proxmox firewall, default drop both ways per VM; `infra/proxmox/firewall/`):
+
+| From | To | Port | Why |
+|---|---|---|---|
+| Edge | Core | 3000 | Caddy to the console |
+| Core | Data | 5432, 3900 | PostgreSQL, object storage |
+| Core | Inference | 8443 | private inference gateway |
+| Edge, Core, Worker | Internet | any | tunnel, providers, crawling (R0-012 narrows the Worker) |
+| Data | Internet | 53, 123, 80, 443 | DNS, time, package updates |
+| Management set | Proxmox host | 8006, 22 | administration |
+
+Everything else between VMs, to the LAN, to the router, to the Proxmox host and to the inference host is dropped. Inference host B runs `infra/proxmox/inference-host.nft`: only the gateway port, only from host A.
+
 ## Administrative access
 
 Proxmox and SSH are reached from the local management network, or remotely through the operator's WireGuard VPN on the router. The VPN is managed by the operator outside this project. Nothing administrative is published through the Cloudflare Tunnel.
@@ -2075,6 +2134,25 @@ Record:
 Do not invent contractual enterprise RPO/RTO numbers before measuring restore capability.
 
 R0 should define internal recovery objectives, then validate them with drills before publishing commitments.
+
+## R0 strategy and internal objectives (R0-009)
+
+- PostgreSQL: nightly `pg_dump -Fc` per database plus globals at 01:30 on the Data VM (`infra/proxmox/scripts/pg-backup.sh`), kept 7 days on the VM.
+- VMs: nightly Proxmox Backup Server snapshot of all four VMs at 02:30, with the guest agent freezing file systems; keep 7 daily, 4 weekly, 6 monthly, enforced by prune, verify and garbage-collection jobs on host C; host A's backup user can only add backups, so a compromised host A cannot delete them. PBS client-side encryption is on; the key is kept offline by the operator, not on host A or C.
+- Second copy: PBS sync to the encrypted USB drive (interim, not offsite; see the Decision Register). Replaced by the cloud target before the first client's production data.
+- Object storage is inside the Data VM snapshot until R0-011 sets a separate policy.
+
+Internal objectives, not commitments; compare each restore drill against them:
+
+| Scope | RPO | RTO |
+|---|---|---|
+| Data VM (database and objects) | 24 h | 4 h |
+| Whole host A rebuilt on replacement hardware | 24 h | 1 working day |
+| Inference host | none (no state) | none (cloud-only fallback) |
+
+Upgrade before the first client's production data: WAL archiving for point-in-time recovery (RPO minutes) and the offsite copy.
+
+On site loss (E-084) the offsite copy, this repository and the PBS encryption key are enough to rebuild: install Proxmox, apply `infra/`, restore the VMs from PBS. On power loss (E-085) the UPS signals a clean shutdown of the VMs and the host (`docs/runbooks/infrastructure-baseline.md`).
 
 ## Failure cases
 
