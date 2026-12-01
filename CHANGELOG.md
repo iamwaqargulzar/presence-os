@@ -12,12 +12,14 @@
 - Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.
 - Redaction of secrets and personal data in every log line and audit row, with a `redactions` count; correlation IDs via `observability.correlate()`; W3C `traceparent` continued from the web proxy to the core.
 - Event catalogue and emit guide in `docs/security/audit-ledger.md`; `PRESENCE_SMOKE_PORT` overrides the web smoke-test port.
+- Review fixes: triggers make audit rows append-only for every role, the owner included; the database sets `occurred_at`; per-column grants after `REVOKE ALL`; NOLOGIN role `presence_audit_reader` for platform events; wider redaction and an `audit_redacted` warning; reserved log keys protected; the public web edge starts its own trace (`linked_trace_id`).
 
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
 - Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
 - `presence_core.tenancy`: `tenant_context()`, `protect_tenant_table()`, unprotected-table check, `rls_denied` log. `presence_core.rls_testing`: reusable isolation test case.
 - Fixture tables with forced RLS and a composite foreign key; isolation tests run as the runtime role. ADR-0036.
+- Review fixes: the migrator alias exists only for migrate and test jobs (`make migrate`; startup check and source scan); tenant setting reset at request start; stricter unprotected-object check; per-table grants instead of default privileges; no TEMP for PUBLIC.
 
 ## 2026-11-25 — R0-002 CI and environments
 

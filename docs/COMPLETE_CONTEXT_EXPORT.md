@@ -336,12 +336,14 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.
 - Redaction of secrets and personal data in every log line and audit row, with a `redactions` count; correlation IDs via `observability.correlate()`; W3C `traceparent` continued from the web proxy to the core.
 - Event catalogue and emit guide in `docs/security/audit-ledger.md`; `PRESENCE_SMOKE_PORT` overrides the web smoke-test port.
+- Review fixes: triggers make audit rows append-only for every role, the owner included; the database sets `occurred_at`; per-column grants after `REVOKE ALL`; NOLOGIN role `presence_audit_reader` for platform events; wider redaction and an `audit_redacted` warning; reserved log keys protected; the public web edge starts its own trace (`linked_trace_id`).
 
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
 - Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
 - `presence_core.tenancy`: `tenant_context()`, `protect_tenant_table()`, unprotected-table check, `rls_denied` log. `presence_core.rls_testing`: reusable isolation test case.
 - Fixture tables with forced RLS and a composite foreign key; isolation tests run as the runtime role. ADR-0036.
+- Review fixes: the migrator alias exists only for migrate and test jobs (`make migrate`; startup check and source scan); tenant setting reset at request start; stricter unprotected-object check; per-table grants instead of default privileges; no TEMP for PUBLIC.
 
 ## 2026-11-25 — R0-002 CI and environments
 
@@ -2270,29 +2272,38 @@ Revert the commit. The local PostgreSQL volume can be removed with `docker compo
 # FILE: `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`
 
 # ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
-Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the role and policy migrations is pending.
+Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-11-25 ([review](../../evidence/R0/R0-003/independent-review.md)) requested changes; decisions 7–10 and the amended 1, 2 and 5 are the fixes (2026-12-01).
 
 ## Context
 R0-003 must separate the migration and runtime roles, set tenant context so a reused connection cannot leak it, decide where FORCE ROW LEVEL SECURITY applies, and stop foreign-key checks from crossing tenants. ADR-0004 and ADR-0033 fix the baseline: shared database, `tenant_id`, RLS, transaction-scoped context, no external pooler at the start.
 
 ## Decision
-1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`.
-2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing.
+1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`. The `migrator` alias exists only when the migrator password is set, and only migrate and test jobs get it (F1).
+2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing. Every request start runs `RESET presence.tenant_id` on open connections, and `tenant_context` refuses a session-level value (F2).
 3. **FORCE on every tenant table.** No per-table exceptions without a new ADR. Data migrations therefore set a tenant context too.
 4. **Composite foreign keys.** Tenant tables reference each other through `(tenant_id, id)`, because foreign-key checks ignore RLS.
-5. **Detection.** A test lists every public table with a `tenant_id` column that lacks enabled and forced RLS or a policy.
+5. **Detection.** A test lists, in every application schema: tenant tables without enabled and forced RLS or without exactly the expected `tenant_isolation` policy; views, materialized views and foreign tables with `tenant_id`; and SECURITY DEFINER functions (F3).
 6. **Tests commit real rows** (`SimpleTestCase`, not `TestCase`), so each tenant context is a real transaction, as in production.
+7. **No owner credentials at runtime (F1).** `check_no_runtime_migrator` refuses to start any process except `manage.py migrate|makemigrations|showmigrations|sqlmigrate|test` when the `migrator` alias exists. A source scan rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers, and any tenant `SET`/`set_config` outside `tenancy.py`.
+8. **Per-table grants, no default privileges (F5).** Each table's migration grants `presence_app` what it needs. Append-only tables grant SELECT and INSERT only. Default privileges were rejected: they are per database (Django's test databases would lack them), they grant UPDATE and DELETE to every future table, and reversing an app migration silently removed them.
+9. **Frozen helper (F6).** `protect_tenant_table` is v1 and never changes; a test pins its SQL. A new policy shape is a new versioned helper.
+10. **Fewer PUBLIC rights (F8).** Migration 0001 revokes TEMPORARY on the database from PUBLIC; `roles.sh` limits CONNECT on the `postgres` database to the migrator.
 
 ## Alternatives considered
 - Session-scoped `SET presence.tenant_id`: leaks through pooled connections. Rejected by ADR-0033.
 - FORCE only on selected tables: the owner role runs migrations and could silently read or write across tenants. Uniform FORCE is simpler to check.
 - A trigger that checks parent tenant: more code than a composite key, and the plain foreign key would still leak existence.
 - Policies generated by a third-party library: a dependency for three SQL statements.
+- Separate settings module for migrate jobs (F1): two settings files to keep in step; an alias that exists only when its password is set, plus a startup check, needs no second file.
+- Default privileges set in `roles.sh` (F5): do not reach test databases, and still grant UPDATE and DELETE to append-only tables.
 
 ## Consequences
 - Every query on a tenant table needs `tenant_context()`; forgetting it returns nothing rather than leaking.
 - `presence_migrator` has CREATEDB in development and CI only; production provisioning (R0-007/R0-008) must create it without CREATEDB.
-- Tables created before migration 0001 are not granted to `presence_app`.
+- Tables Django creates itself (`django_migrations`, `django_content_type`) are not granted to `presence_app`.
+- A globally unique primary key lets a caller who chooses IDs learn that an ID exists; IDs are generated on the server only (F4, accepted risk).
+- `rls_denied` is logged only inside `tenant_context` and not counted; a counter and logging outside the context wait for metrics infrastructure (F7, follow-up).
+- Developers with an older local volume reset it (`docker compose down -v`), because migration 0001 changed before merge.
 
 ## Security impact
 Isolation is enforced by the database for both roles. The runtime role cannot change policies, truncate, or bypass RLS.
@@ -2313,22 +2324,22 @@ Two extra statements per transaction. `make services-up` reapplies roles and pas
 # FILE: `docs/adrs/ADR-0038-audit-and-trace-correlation.md`
 
 # ADR-0038 — Audit Schema, Redaction and Trace Correlation
-Status: Accepted (2026-11-25). Made during R0-006 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the audit grants is pending.
+Status: Accepted (2026-11-25). Made during R0-006 under the owner's delegation in ADR-0032 and ADR-0033. Revised 2026-12-01 after the independent review (`evidence/R0/R0-006/independent-review.md`).
 
 ## Context
 R0-006 needs an append-only, tenant-scoped audit log, redaction of secrets and personal data in logs and audit payloads, and correlation IDs across the web and core apps. ADR-0033 picks the OpenTelemetry Collector, Prometheus, Loki, Tempo and Grafana, but none is deployed yet, and the worker has no code. ADR-0033 also says audit is readable only by the operator role, while the R0-006 spec lets the runtime role insert and select. By the authority order in `AGENTS.md`, the task contract wins; this ADR records how the two are reconciled.
 
 ## Decision
-1. **Schema `audit`, two tables.** `audit.tenant_event` holds events about one tenant, with FORCE RLS like every tenant table (ADR-0036); `presence_app` may INSERT and SELECT under RLS. `audit.platform_event` holds events with no tenant; `presence_app` may INSERT only. Neither grants UPDATE, DELETE or TRUNCATE. Tests prove each is rejected.
-2. **Readers.** A tenant's own events are readable in its tenant context (spec). Platform events are readable only by the owner role until an operator audit-reader role exists (ADR-0033).
+1. **Schema `audit`, two tables.** `audit.tenant_event` holds events about one tenant, with FORCE RLS like every tenant table (ADR-0036); `presence_app` may INSERT the caller columns and SELECT under RLS. `audit.platform_event` holds events with no tenant; `presence_app` may INSERT only. Grants are explicit per column after `REVOKE ALL`; neither table grants UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. The database sets `occurred_at` (`statement_timestamp()`), which no role may supply; it also sets a tenant event's `id`. A platform event's `id` is a random UUID from `append_audit`, because `INSERT … RETURNING` needs SELECT, which the runtime role must not have there. Triggers (`audit.refuse_change()`, SQLSTATE 42501) refuse UPDATE, DELETE and TRUNCATE by every role, the owner included. A privilege-matrix test checks every role, table and privilege.
+2. **Readers.** A tenant's own events are readable in its tenant context (spec). Platform events are readable only by the NOLOGIN role `presence_audit_reader` (SELECT on `audit.platform_event`), which an operator login role will be granted (ADR-0033).
 3. **One append path.** `presence_core.audit.append_audit(AuditEvent)` writes in the caller's transaction and refuses to run outside one. A failed write logs `audit_write_failed` and raises, so the operation rolls back rather than proceeding unaudited. The tenant is always named explicitly, never taken from context.
-4. **Redaction in one place.** `observability.redact()` runs on every JSON log line and every audit row: sensitive keys and credential or email patterns become `[REDACTED]`; log lines count hits in `redactions`.
-5. **In-house W3C Trace Context.** Both apps read a valid `traceparent`, otherwise start a trace, and return one; the web proxy forwards it to the core. No OpenTelemetry SDK or Collector until a backend runs, so no new dependency.
+4. **Redaction in one place.** `observability.redact()` runs on every JSON log line and every audit row: sensitive keys and credential, OAuth, URL-userinfo or email patterns become `[REDACTED]`; values that are not text are redacted through their text form. Log lines count hits in `redactions`, and an audit append that redacted something logs `audit_redacted` with the count. Reserved log keys (`ts`, `level`, correlation IDs) cannot be overwritten by caller fields.
+5. **In-house W3C Trace Context.** The public web edge always starts a new trace and logs a valid incoming one only as `linked_trace_id`, so outsiders cannot choose trace IDs; it forwards its own `traceparent` to the core. The core continues a valid `traceparent` (it is reached only through the proxy) and otherwise starts one. Parsing uses a full match. No OpenTelemetry SDK or Collector until a backend runs, so no new dependency.
 6. **Correlation context.** `observability.correlate()` holds request, trace, tenant, profile, workflow, task and action IDs for the current request or job; `tenant_context()` adds the tenant.
 
 ## Alternatives considered
 - One audit table with nullable `tenant_id`: an RLS policy would need a special case for platform rows, and the runtime role could read them. Rejected.
-- Database triggers to block UPDATE/DELETE: grants already do it, and the owner can bypass triggers anyway. Rejected.
+- Grants alone, without triggers: the owner could still change rows. Rejected in review; triggers now refuse it, and only a deliberate DDL change (dropping a trigger) could bypass them.
 - OpenTelemetry SDK now: two dependencies and exporter configuration with nowhere to export to. Deferred.
 - Django ORM model for audit: the ORM invites `update()` and `delete()` calls that would only fail at run time. Raw insert instead.
 
@@ -2338,7 +2349,7 @@ R0-006 needs an append-only, tenant-scoped audit log, redaction of secrets and p
 - Spans are not exported; a trace ID joins logs only.
 
 ## Security impact
-Audit rows cannot be changed or removed by the runtime role. Tenant audit isolation is enforced by the database, not by application filters. Platform events, which may concern unknown users, are not readable by the runtime role. Redaction is a safety net; callers must still not log secrets.
+Audit rows cannot be changed or removed by any role without a DDL change. Tenant audit isolation is enforced by the database, not by application filters. Platform events, which may concern unknown users, are not readable by the runtime role. Redaction is a safety net; callers must still not log secrets.
 
 ## Cost
 None. No new service or dependency.
@@ -5612,7 +5623,7 @@ Adding the OpenTelemetry SDK and Collector is a follow-up once the first backend
 | ID | Set by |
 |---|---|
 | `request_id` | `X-Request-ID` header if it is a short plain token, otherwise new (web proxy and core middleware) |
-| `trace_id` | incoming valid `traceparent`, otherwise new; the web proxy forwards it to the core |
+| `trace_id` | the public web proxy always starts a new trace (a valid incoming one is logged as `linked_trace_id`) and forwards it; the core continues a valid `traceparent`, otherwise starts one |
 | `tenant_id` | `tenant_context()` |
 | `profile_id`, `workflow_id`, `task_id`, `action_id` | `presence_core.observability.correlate(...)` in the code that knows them |
 
@@ -5622,13 +5633,17 @@ Also to correlate later: skill/version, connector/provider, model/harness/reason
 
 ## Redaction
 `presence_core.observability.redact()` runs on every log line (message, fields and exception text) and every audit payload. It replaces with `[REDACTED]`:
-- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session or OTP;
-- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, private-key blocks, `key=value` credentials, cookie headers and email addresses, anywhere in text.
+- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session, signature, refresh or OTP;
+- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, Google OAuth tokens and codes, private-key blocks, `key=value` and `key: value` credentials (quoted or not), `code=` query parameters, URL user-info (`user:pass@`), cookie headers and email addresses, anywhere in text;
+- values that are not text (other than numbers and `None`), through their text form.
+
+Caller fields cannot overwrite reserved log keys (`ts`, `level`, `logger`, `msg`, correlation IDs, `redactions`).
 
 Known over-redaction: any key containing `token` (for example `tokens_used`) is redacted; rename such fields (`token_count`) rather than weakening the rule.
 
 ## Health signals
 - `redactions`: count added to a log line when something sensitive was removed. A rising count means code is logging what it should not.
+- `audit_redacted` (WARNING): an audit payload had something redacted, with the count. It means a caller put a secret in an event.
 - `audit_write_failed` (ERROR): an audit append failed and its operation rolled back.
 - `rls_denied` (WARNING): the database refused a cross-tenant access.
 - Telemetry export failures: none yet, since nothing is exported.
@@ -7288,7 +7303,7 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(50))"
 ```
 `.env` is ignored by Git. Never commit it.
 
-Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role: `uv run python apps/core/manage.py migrate --database migrator`. If your PostgreSQL volume predates R0-003, run `make services-up` once more, or reset it with `docker compose down -v`.
+Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role with `make migrate`. The Makefile passes `PRESENCE_DB_MIGRATOR_PASSWORD` only to `services-up`, `migrate` and `test-integration`; `make dev-core` and any other running process never get it, and Django refuses to start a runtime process that has it. If your PostgreSQL volume predates R0-003, or was migrated before the R0-003 review fixes, reset it with `docker compose down -v` and run `make migrate` again.
 
 ## 3. Check everything
 ```bash
@@ -7559,15 +7574,15 @@ Built in R0-006 ([ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). C
 
 ## Storage
 - Schema `audit`, owned by `presence_migrator`.
-- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT and SELECT, only inside the matching `tenant_context()`.
-- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back.
-- Neither table grants UPDATE, DELETE or TRUNCATE to `presence_app`. A test proves each is rejected.
+- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT the caller columns and SELECT, only inside the matching `tenant_context()`.
+- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back. Only `presence_audit_reader` (NOLOGIN, for a future operator login role) may SELECT them.
+- Grants are per column after `REVOKE ALL`. No role is granted UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN, and triggers refuse UPDATE, DELETE and TRUNCATE by every role, the owner included (SQLSTATE 42501). A privilege-matrix test checks each role, table and privilege.
 - Retention is not decided; nothing deletes audit rows in R0.
 - Expected row size: about 0.5–1 KB (mostly short text and a small `detail` object).
-- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator audit-reader role.
+- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator login role that is a member of `presence_audit_reader`.
 
 ## Fields
-Every row has `id`, `occurred_at` (UTC, set by the application) and the fields below. Only `action`, `result` and `actor` are required.
+Every row has `id` and `occurred_at` (UTC, set by the database; no role may supply it) and the fields below. A tenant event's `id` comes from the database; a platform event's is a random UUID from `append_audit`. `append_audit` returns the `id`. Only `action`, `result` and `actor` are required.
 
 | Field | Meaning |
 |---|---|
@@ -7841,16 +7856,20 @@ Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-ten
 | Role | Used by | Attributes |
 |---|---|---|
 | bootstrap superuser (`POSTGRES_USER`) | `infra/postgres/roles.sh` only | creates the two roles below; Django never connects as it |
-| `presence_migrator` | Django alias `migrator`: `manage.py migrate --database migrator` | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
-| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; SELECT/INSERT/UPDATE/DELETE on tables (no TRUNCATE) through default privileges |
+| `presence_migrator` | Django alias `migrator`, defined only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set: `make migrate` and the test runner | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
+| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; only the privileges each table's migration grants it (no TRUNCATE); no TEMP on the database; no CONNECT to the `postgres` database |
 
+- **The runtime never holds the owner's credentials.** The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
+- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate` or `test`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
 - A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
-- Default privileges are granted in `presence_core` migration 0001, so they cover tables created after it. Tables created earlier (`django_migrations`, `django_content_type`) are not readable by `presence_app`; a later task that needs them grants them in a migration.
+- No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
 - Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
 - `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
 
 ## Tenant context
 
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
 - `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
 - Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows and every write is rejected (fails closed).
 - Cost: two extra statements per transaction. This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
@@ -7874,15 +7893,25 @@ PostgreSQL runs foreign-key checks without row security. A plain `child.parent_i
 
 Unique constraints have the same property: a unique violation can reveal another tenant's value. Include `tenant_id` in every unique constraint on a tenant table, unless global uniqueness is the point.
 
+The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
+
 ## How to add a tenant table
 
 1. Give the model a non-null `tenant_id = models.UUIDField()`.
-2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse.
-3. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
-4. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
-5. Run all queries inside `tenant_context()`.
+2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse. The helper is frozen because applied migrations call it; a new policy shape is a new `protect_tenant_table_v2`.
+3. In the same migration, grant the runtime role only what it needs, for example `GRANT SELECT, INSERT, UPDATE, DELETE ON <table> TO presence_app`. **Append-only tables** (such as the audit log) grant `SELECT, INSERT` only, never `UPDATE` or `DELETE`, and a test asserts `has_table_privilege` is false for both.
+4. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
+5. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
+6. Run all queries inside `tenant_context()`.
 
-`test_every_tenant_table_is_protected` fails if any table with a `tenant_id` column lacks enabled and forced RLS or a policy.
+`test_every_tenant_table_is_protected` (`unprotected_tenant_tables`) checks every application schema. It fails on any of these:
+
+- a table with a `tenant_id` column that lacks enabled and forced RLS;
+- a table whose policies are not exactly the one permissive `tenant_isolation` policy, with the expected expression, for all commands and roles;
+- any view, materialized view or foreign table with a `tenant_id` column;
+- any SECURITY DEFINER function.
+
+A view that must exist needs `security_invoker` and an ADR.
 
 ## Observability
 
@@ -9115,11 +9144,155 @@ Not measured. CI runs on free standard runners (public repository); one run take
 
 ---
 
+# FILE: `evidence/R0/R0-003/independent-review.md`
+
+# R0-003 Independent Review
+
+Posted on pull request #4 by an independent Claude Code session on 2026-11-25. It is copied below the line unchanged, except that every heading is one level lower. The fixes are listed in [the report](report.md#review-findings-and-fixes) and [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md).
+
+---
+
+## R0-003 independent security review
+
+- Pull request: #4 (`feat/R0-003-postgres-rls`), head `219e776`
+- Reviewed against: `specs/R0/R0-003-postgres-rls.md`, ADR-0036, `docs/security/database-tenancy-rls.md`, `evidence/R0/R0-003/report.md`
+- Diff: `git diff origin/feat/R0-002-ci-environments...HEAD`, plus the connected code (settings, router, `infra/postgres/roles.sh`, Makefile, compose)
+- Reviewer: an independent Claude Code session (Opus 5.5) that did not write the code. No code was changed. Every mutation below was made in place, tested, then reverted with `git checkout`; the tree is clean.
+- Date: 2026-11-25
+
+### Verdict
+
+**Changes requested. No blocker. One major finding.**
+
+The RLS core is sound. Every tenant table has ENABLE and FORCE. The policy covers all commands with matching USING and WITH CHECK. The tenant context is transaction-scoped, and the code fails closed. The runtime role is not the owner and has no BYPASSRLS. The tests run as the runtime role, and they catch every weakened policy I tried.
+
+The major finding is that the runtime process holds the owner (migrator) credentials. This breaks the spec's rule that the migration role is "never used at runtime". I showed live that one `connections["migrator"]` call in the web process can turn off FORCE and read every tenant's rows. Fix it before merge, or record it as an owner-accepted exception with a deadline, before R0-004 adds request handling. The minor findings can go into follow-up tasks.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `make check` | pass (rc=0) |
+| `make test-integration` | pass (rc=0): 12 tests OK; `makemigrations --check` reports "No changes detected" |
+| `tools/gate_selftest.sh` | pass (rc=0): every gate rejected its seeded violation |
+
+Environment: `.env` built from `.env.example` with `PRESENCE_DB_PORT=15441` and random passwords (`openssl rand -hex 24`); PostgreSQL 18.7 in compose. `.env` is git-ignored and was not committed.
+
+### Mutation testing (do the tests fail when isolation is weakened?)
+
+Each mutation was applied to `apps/core/presence_core/tenancy.py` or `settings.py`, followed by `make test-integration`, then reverted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Policy `USING (true) WITH CHECK (true)` | killed: 11 failures, 3 errors |
+| M2 | `WITH CHECK (true)` only | killed: 5 failures (insert into another tenant, insert with no context, denial logging) |
+| M3 | Fail-open `coalesce(current_tenant, tenant_id)` | killed: 3 failures |
+| M4 | FORCE removed | killed, but only by the detection test and the migration test. The isolation tests still pass because the runtime role is not the owner, as intended. |
+| M5 | RLS not enabled | killed: 14 failures, 3 errors |
+| M6 | `set_config(..., false)` (session scope) | killed: 4 failures (pooled leak, cleared after an error, no context) |
+| M7 | Runtime alias connects as `presence_migrator` | killed by 1 test only (the role-attribute test). FORCE keeps the isolation tests passing even as the owner, so that single test is the only guard. Keep it. |
+
+The suite is effective.
+
+### Live probes (dev database migrated with `--database migrator`)
+
+Good:
+- `presence_app` is NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT. It owns nothing, has no role memberships and has no CREATE on `public`.
+- Both fixture tables have `relrowsecurity = t` and `relforcerowsecurity = t`. `presence_app` has `arwd` only, with no TRUNCATE, REFERENCES or TRIGGER.
+- There are no SECURITY DEFINER functions or views in `public`.
+- `pg_stats` shows `presence_app` 0 rows for the RLS tables, so column statistics do not leak.
+- A malformed tenant value raises a uuid cast error, so it fails closed.
+- `manage.py migrate` without `--database migrator` fails loudly with "permission denied for schema public", so it fails closed.
+- The composite FK `(tenant_id, parent_id)` stops a child row from pointing at another tenant's parent.
+
+Problems (detailed in the findings below):
+- From the runtime Django process, `connections["migrator"]` ran `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` and then `.using("migrator")` read all 51 of tenant B's rows. I rolled this back and confirmed `relforcerowsecurity` is still `t`.
+- A session-level `SET presence.tenant_id = '<B>'` run as `presence_app` outside any transaction persists on the connection: 51 of tenant B's rows were visible with no `tenant_context`.
+- Primary-key existence oracle: tenant A inserting a row with tenant B's UUID gets `duplicate key value violates unique constraint presence_core_rlsfixtureparent_pkey`; a fresh UUID inserts fine.
+- `presence_app` has TEMP on the database and CONNECT to the `postgres` database, both through PUBLIC.
+
+### Findings
+
+#### F1 — MAJOR: the runtime process holds the owner credentials
+
+- **Where:** `apps/core/presence_core/settings.py:35-39`. The `migrator` alias (USER `presence_migrator`, password from `PRESENCE_DB_MIGRATOR_PASSWORD`) is defined in the same settings module the web and worker processes load. Only the router's `allow_migrate` restricts it, and that restricts migrations, not queries.
+- **Spec:** `specs/R0/R0-003-postgres-rls.md` says the migration/owner role is "never used at runtime". ADR-0036 assumes the same split.
+- **Failure scenario:** a stray `.using("migrator")`, a `connections["migrator"]` in a later module, a SQL injection that reaches that alias, or any code-execution bug in the web process gets the schema owner. The owner can run `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, `DROP POLICY`, or simply read every tenant's rows. I demonstrated this live (see the probes above). It also puts the owner password in every runtime environment, its process memory and any crash dump.
+- **Fix:**
+  1. Define the `migrator` alias only for migrate and test jobs. For example, add it only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set, or only in a separate `settings_migrate` module used by `make migrate` and the test runner.
+  2. Never pass `PRESENCE_DB_MIGRATOR_PASSWORD` to the runtime deployment. Say this in `.env.example` and the deployment docs.
+  3. Add a gate that rejects `using("migrator")`, `using('migrator')` and `connections["migrator"]` outside migrations and test helpers.
+  4. Add a startup check that fails when a runtime process (not migrate, not test) has a `migrator` alias configured.
+
+#### F2 — MINOR: a session-level SET leaks across pooled requests
+
+- **Where:** `apps/core/presence_core/tenancy.py:42,52` are correct (`set_config(..., true)`), but nothing stops other code doing the wrong thing. `settings.py:30` sets `CONN_MAX_AGE = 60`, so connections are reused across requests.
+- **Failure scenario:** one raw-SQL `SET presence.tenant_id = ...` or `set_config(..., false)` anywhere in the runtime persists on that connection. Later requests on it with no `tenant_context` see that tenant's rows, so the code fails open instead of closed. I showed live that 51 of tenant B's rows were visible this way.
+- **Fix:** (a) on connection checkout or request start, run `RESET presence.tenant_id`, or assert `current_setting('presence.tenant_id', true)` is empty, for example through middleware or the `connection_created` and request-started signals; (b) add a gate that rejects `SET presence.` and `set_config(` with a non-`true` third argument outside `tenancy.py`; (c) when `tenant_context` is not nested, assert the outer value is empty.
+
+#### F3 — MINOR: the unprotected-table check accepts any policy
+
+- **Where:** `apps/core/presence_core/tenancy.py:84-95` (`unprotected_tenant_tables`), especially line 92 (`nspname = 'public' AND relkind IN ('r','p')`) and line 94 (`EXISTS (SELECT FROM pg_policy ...)`).
+- **Failure scenario:**
+  - A later table with `CREATE POLICY p ON t USING (true)` passes the check.
+  - So does a protected table with an extra PERMISSIVE policy. Permissive policies are ORed, so the extra one widens what each tenant sees.
+  - Tenant data in a materialized view (`m`), a view (`v`), a foreign table (`f`) or another schema is never checked. A materialized view ignores RLS completely.
+- **Fix:**
+  - Compare each table's policies in `pg_policies` (`qual`, `with_check`, `permissive`, `cmd`, `roles`) against the expected `tenant_isolation` expression, and flag any extra policy.
+  - Flag any relkind `m`, `v` or `f`, in any non-system schema, that has a `tenant_id` column.
+  - Also fail on any `prosecdef` function in application schemas.
+
+#### F4 — MINOR: the primary key works as a cross-tenant existence oracle
+
+- **Where:** the fixture models use a globally unique UUID primary key, so the PK constraint is checked against every tenant's rows. `docs/security/database-tenancy-rls.md:45` covers unique constraints but not the primary key.
+- **Failure scenario:** a tenant who can choose IDs on insert (client-supplied UUIDs, imports, sync) can test whether an ID exists in another tenant from the duplicate-key error. This matters once IDs appear in URLs (R0-004 and later).
+- **Fix:** generate IDs on the server only and never accept a client-chosen PK, or map unique violations to a generic error. Add a sentence to the doc next to line 45, or record it as an accepted risk.
+
+#### F5 — MINOR: default privileges are set in an app migration
+
+- **Where:** `apps/core/presence_core/migrations/0001_tenant_rls_fixtures.py:19-23`.
+- **Failure scenarios:**
+  1. Ordering: tables created before this migration runs (`django_migrations`, `django_content_type`) get no runtime grant. The report already lists this as a known gap.
+  2. `migrate presence_core zero` revokes the default grants, so tables created later by other apps silently get none.
+  3. The defaults grant full SELECT/INSERT/UPDATE/DELETE on every future table. That includes append-only tables such as the R0-006 audit log, which must not allow UPDATE or DELETE. Someone has to remember to revoke them each time.
+- **Fix:** set the default privileges in role bootstrap (`infra/postgres/roles.sh`) or in a first migration that every app depends on. Or drop them and grant per table explicitly in the migration that creates each table. Either way, note the append-only exception in the "How to add a tenant table" section of the doc.
+
+#### F6 — MINOR: a historical migration calls the live helper
+
+- **Where:** `0001_tenant_rls_fixtures.py:52-53` call `protect_tenant_table()` from `tenancy.py:62`.
+- **Failure scenario:** a later edit to `protect_tenant_table` (a new policy expression, a FOR clause, a rename) silently changes what migration 0001 does on fresh databases but not on existing ones. Dev, CI and production then drift apart, and `makemigrations --check` cannot detect it.
+- **Fix:** freeze the SQL inside the migration, or treat the helper as versioned (`protect_tenant_table_v1`) and only ever add new versions.
+
+#### F7 — MINOR: RLS denials are only partly observable
+
+- **Where:** `tenancy.py:47`. Only a SQLSTATE 42501 raised inside `tenant_context` is logged as `rls_denied`.
+- **Failure scenario:** denials outside a context are not logged, and nothing counts denials, although the spec's observability section says to "count and log" RLS failures. A read filtered by RLS returns no rows rather than an error, which is expected and cannot be logged.
+- **Fix:** log denials wherever they happen (for example, a database error handler or middleware) and add a counter, or narrow the spec wording in the report.
+
+#### F8 — NIT: PUBLIC grants that the runtime role does not need
+
+- **Where:** role provisioning (`infra/postgres/roles.sh`).
+- **Scenario:** `presence_app` inherits TEMP (it can create temporary tables and `pg_temp` functions) and CONNECT to the `postgres` database from PUBLIC. Neither breaks RLS, but they widen what an attacker who gets SQL access can do.
+- **Fix:** `REVOKE TEMPORARY ON DATABASE presence FROM PUBLIC; REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;` (or the equivalent per database) in provisioning, then grant only what is needed.
+
+#### F9 — NIT: the migrator has CREATEDB in dev and CI
+
+Already listed in the report's known limitations. The test runner needs it. Make sure production provisioning does not copy it.
+
+### Not checked
+
+- Production provisioning and secret delivery, which do not exist yet.
+- Performance of the policy expression on large tables.
+- Behaviour behind a transaction-mode pooler (PgBouncer). Transaction-scoped `set_config` is the right choice for that; it was not tested.
+
+
+---
+
 # FILE: `evidence/R0/R0-003/report.md`
 
 # Implementation Report — R0-003 PostgreSQL Tenancy and Row Level Security
 
-Written 2026-11-25. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
+Written 2026-11-25; updated 2026-12-01 after the independent review. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
 
 - Starting commit: `00d2b03` (fix(docs): skip agent worktrees when building the context export), branch based on R0-002; R0-002's worktree secret-scan fix (`f208a1c`) merged in afterwards.
 - Resulting commit: the head of branch `feat/R0-003-postgres-rls`. It contains this report, so it cannot name its own hash.
@@ -9128,13 +9301,13 @@ Written 2026-11-25. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). De
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
 - Reasoning: default for the session.
 - Task/spec hash: sha256 `5f902b7eebfc43156836b5fd55d7656a67c9f619de1ddb888ae0b3399b099c94` of `specs/R0/R0-003-postgres-rls.md` (revision 2).
-- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, `Makefile` (one line), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
-- Migrations: `presence_core` 0001 — default privileges for `presence_app`, two fixture tables, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
+- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, new `apps.py`, `Makefile` (migrator password limited to three targets, new `migrate` target), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
+- Migrations: `presence_core` 0001 — TEMPORARY revoked from PUBLIC, two fixture tables, per-table grants to `presence_app`, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
 - Rollback: revert the branch; locally `docker compose down -v` removes the roles and data.
 
 ## What was built
 - Roles `presence_migrator` (owns the schema) and `presence_app` (runtime), created idempotently by `infra/postgres/roles.sh` on `make services-up`.
-- Two Django aliases; a router allows migrations only on `migrator`.
+- Two Django aliases; `migrator` exists only for migrate and test jobs, a startup check refuses it anywhere else, and a router allows migrations only on it.
 - `tenant_context()`: transaction-scoped `presence.tenant_id`, nested use restores the outer tenant; RLS write denials logged as `rls_denied` with tenant and SQLSTATE only.
 - `protect_tenant_table()`: one migration operation for ENABLE + FORCE + policy, with a reverse.
 - `unprotected_tenant_tables()` and a test that fails on any unprotected tenant table.
@@ -9144,7 +9317,9 @@ Written 2026-11-25. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). De
 None added.
 
 ## Tests
-- `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
+- After the review fixes (2026-12-01), in this worktree with `PRESENCE_DB_PORT=15451`: `make check` passes; `make test-integration` passes 14 tests; `make scan-secrets` scans 10 commits and finds no leaks; `tools/gate_selftest.sh` reports that all gates reject seeded violations. Mutation check: with the request-start reset disabled, `test_session_level_tenant_is_reset_at_request_start` fails.
+- New tests from the review: the startup check refuses a runtime process with the `migrator` alias and allows migrate and test jobs; the source scan finds no forbidden use in the code and finds each seeded violation; the helper SQL is pinned; the runtime role has no TEMPORARY and cannot connect to `postgres`; a session-level `SET` is reset at request start and refused by `tenant_context`; a wrong policy expression, an extra permissive policy, a view, a materialized view and a SECURITY DEFINER function are each detected.
+- Before the review: `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
   - role attributes: not superuser, no BYPASSRLS, no CREATEROLE/CREATEDB, owns no relation, not a member of the owner role, no TRUNCATE;
   - parent and child: cross-tenant SELECT hidden, UPDATE and DELETE affect 0 rows, INSERT into and moving a row to another tenant rejected, other tenant's row unchanged;
   - no tenant context: zero rows, deletes nothing, insert rejected;
@@ -9178,18 +9353,163 @@ None added.
 | isolation holds through joins and relationships | yes, tested |
 
 ## Reviewer
-**Independent review of the role and policy migrations is still pending.** The spec's definition of done requires it for this security-sensitive task. Items for the reviewer: `infra/postgres/roles.sh`, migration `0001_tenant_rls_fixtures.py`, `tenancy.py`.
+An independent Claude Code session (Opus 5.5) reviewed head `219e776` on 2026-11-25 and requested changes: one major finding, no blocker ([review](independent-review.md)). The fixes below are not yet re-reviewed.
+
+## Review findings and fixes
+| Finding | Fix |
+|---|---|
+| F1 major: runtime holds the owner credentials | The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. `presence_core.apps.check_no_runtime_migrator` refuses to start any other process that has it. `forbidden_db_access` rejects `using("migrator")` / `connections["migrator"]` outside migrations and test helpers. Documented in `.env.example`, the bootstrap runbook and the design doc. |
+| F2: session-level SET leaks | `RESET presence.tenant_id` on open connections at every request start. `tenant_context` refuses a session-level value. The source scan rejects `SET presence.` and `set_config(` outside `tenancy.py`. The reviewer's leak is a test. |
+| F3: any policy accepted | The check requires exactly one permissive `tenant_isolation` policy for all commands and roles with the expected expression. It flags views, materialized views and foreign tables with `tenant_id`, and SECURITY DEFINER functions, in every application schema. |
+| F4: primary key existence oracle | Accepted risk, documented: IDs are generated on the server only; map unique violations to a generic error if client IDs are ever accepted. |
+| F5: default privileges in an app migration | Removed. Grants are per table in the creating migration. Append-only rule in "How to add a tenant table". **R0-006 (PR #6) must grant its audit table explicitly (`SELECT, INSERT` only).** |
+| F6: migration calls the live helper | `protect_tenant_table` declared frozen (v1); `test_protect_tenant_table_is_frozen` pins its SQL. |
+| F7: denials partly observable | Follow-up: log denials outside `tenant_context` and add a counter when metrics infrastructure exists (R0-005 observability). |
+| F8: PUBLIC TEMP and CONNECT | TEMPORARY revoked from PUBLIC in migration 0001; CONNECT on `postgres` limited to the migrator in `roles.sh`. Tested. |
+| F9: CREATEDB in dev/CI | Unchanged; listed below. |
 
 ## Cost/tokens/cache
 Not measured; the desktop session does not expose usage to the worker. No paid service used.
 
 ## Known limitations
 - `presence_migrator` has CREATEDB for test databases; production provisioning must omit it.
-- `django_migrations` and `django_content_type` were created before the default privileges and are not granted to `presence_app`.
+- `django_migrations` and `django_content_type` are not granted to `presence_app`.
+- Migration 0001 changed after first push (before merge): local volumes migrated earlier need `docker compose down -v`.
+- The policy-expression check compares PostgreSQL 18's printed form; a major PostgreSQL upgrade may need the constant updated (the test then fails, it does not pass silently).
+- Foreign tables (`f`) are covered by the check's query but not by a seeded test (needs an FDW extension).
+- `check_no_runtime_migrator` reads `sys.argv`; a future worker entry point must not be named `manage.py test`.
+- F7 observability follow-up above.
 - `.github/workflows/ci.yml` and `Makefile` are protected paths; the pull request needs the owner's label.
 
 ## Docs updated
-`docs/security/database-tenancy-rls.md`, ADR-0036, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+`docs/security/database-tenancy-rls.md`, ADR-0036, `.env.example`, `evidence/R0/R0-003/independent-review.md`, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-006/independent-review.md`
+
+## Independent review — R0-006 audit and observability (head `2d0b5d1`)
+
+**Verdict: changes requested.** The runtime-role grants are correct and hold up when tested live. Merge only after R0-003's migrator-credential fix lands, and after findings M1–M4 below are fixed. I found no blockers in the runtime path itself.
+
+### How it was tested
+- Ran `make services-up` with PostgreSQL 18.7 on port 15481, then `make test-integration`: **18/18 pass**.
+- Migrated the dev database as `presence_migrator`, then probed it with psql as `presence_app` (NOINHERIT, NOBYPASSRLS, member of no other role).
+- Ran redaction and `traceparent` probes against `observability.py`.
+- Ran 8 mutations of the code. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Live proof: append-only for the runtime role ✅
+I ran these as `presence_app`:
+- `UPDATE`, `DELETE` and `TRUNCATE` on both tables: `permission denied`.
+- `SELECT` on `audit.platform_event`: denied.
+- `CREATE TRIGGER` on `audit.tenant_event`: denied.
+- `ALTER TABLE … DISABLE ROW LEVEL SECURITY`: `must be owner`.
+- `CREATE TABLE` in `audit` or `public`: denied.
+- `SET ROLE presence_migrator`: denied.
+- `has_table_privilege` for REFERENCES, TRIGGER and MAINTAIN: all false.
+
+Table ACLs are `presence_app=ar` on the tenant table and `presence_app=a` on the platform table. Both tables are owned by `presence_migrator`. The only default ACLs are `IN SCHEMA public`, so they do not reach `audit`.
+
+Tenant isolation also holds. With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. SELECT, INSERT, UPDATE and DELETE are all covered by the single `FOR ALL` policy, and the table uses FORCE RLS.
+
+---
+
+### Medium
+
+**M1. The owner role can still erase the audit log, so append-only depends on R0-003's open fix.**
+Tested live as `presence_migrator`: `TRUNCATE audit.tenant_event` and `ALTER TABLE audit.tenant_event DISABLE ROW LEVEL SECURITY` both succeed. FORCE RLS does not stop TRUNCATE. The earlier R0-003 finding still applies: the migrator credentials are reachable from runtime. Until that is fixed, any runtime compromise can wipe the audit tables.
+
+ADR-0038 rejects triggers because "the owner can bypass triggers anyway". That is only half true. A trigger does block the owner's UPDATE, DELETE and TRUNCATE. To get past it, the owner has to run deliberate DDL (`DROP TRIGGER`), and that is exactly what a data migration or ORM mistake would not do.
+
+*Fix:*
+- (a) Do not merge before R0-003's credential separation lands.
+- (b) Add `BEFORE UPDATE OR DELETE` (row-level) and `BEFORE TRUNCATE` (statement-level) triggers that `RAISE EXCEPTION`, on both tables.
+- (c) Preferred over (b): make the `audit` schema and tables owned by a dedicated `NOLOGIN` role (for example `presence_audit_owner`) that `presence_migrator` is not a member of. Create them from `roles.sh` or a superuser bootstrap step.
+- Update ADR-0038 to match.
+
+**M2. Redaction misses common secret shapes, including Google OAuth ones (sign-in is Google-only).**
+Probe results. Each of these came back unchanged (`hits=0`):
+
+| Input | Result |
+|---|---|
+| `{"password": "hunter2xyz"}` (JSON-quoted key) | leaked |
+| `{"access_token":"abcdefgh…"}` (value shortened in this copy so the secret scanner passes) | leaked |
+| `Authorization: Token abcdef…`, `authorization=abcdef…` (any scheme other than Bearer/Basic) | leaked |
+| `code=4/0Aean…` (OAuth authorization code), `1//0gAbC…` (Google refresh token), `{"refresh": …}` | leaked |
+| `postgres://presence:s3cretpw@localhost:5432/db` (DSN with a dotless host; dotted hosts are caught only by the email rule) | leaked |
+| `X-Amz-Signature=…` (presigned URL, relevant to R0-008's S3 API) | leaked |
+| `bytes` or `set` values inside a dict | passed through unredacted, then `json.dumps(default=str)` printed them verbatim |
+
+*Fix:*
+- Allow optional quotes around the key=value separator: `["']?\s*[=:]\s*["']?`.
+- Add `authorization` to the key=value list.
+- Add the Google shapes: `\b1//[0-9A-Za-z_-]{20,}`, `\bya29\.[0-9A-Za-z_-]+`, and `(?:^|[?&])code=[^&\s]+`.
+- Add URL userinfo: `://[^/\s:@]+:[^/\s@]+@`.
+- Add `signature|sig` and `refresh` to `_SENSITIVE_KEY`.
+- In `redact()`, run anything that is not a str/Mapping/list/tuple/number/bool/None through `str()` first, then redact it.
+- Add each shape to `SEEDED_SECRETS`.
+
+**M3. The app chooses `id` and `occurred_at`, so audit time can be forged.**
+Tested live: as `presence_app` I inserted a `tenant_event` with `occurred_at = '1999-01-01'` and `actor = 'user:victim'`, and it was accepted. The ledger is ordered by `occurred_at`, including in the baseline query in `observability.md`. A caller-chosen `id` also lets a caller probe whether another tenant's event ID exists, because the primary key is global and a duplicate raises `unique_violation`.
+
+*Fix:*
+- Set `id uuid DEFAULT gen_random_uuid()` and `occurred_at timestamptz DEFAULT statement_timestamp()`.
+- Grant INSERT on the other columns only, e.g. `GRANT INSERT (tenant_id, action, …) ON audit.tenant_event`, so the runtime role cannot set those two columns.
+- Get the ID back with `RETURNING id` in `append_audit`.
+
+**M4. Two code mutations survive the tests.**
+- *Granting `TRUNCATE` on `audit.platform_event` to `presence_app`:* all tests still pass. TRUNCATE is only tested on the tenant table, although the report says "both tables, plus TRUNCATE".
+- *Swallowing the exception in `append_audit`* (`except: log; return event_id`): all tests still pass. `test_failed_audit_write_rolls_back_the_operation` passes only by accident. PostgreSQL marks the transaction as aborted, so `tenant_context`'s closing `set_config` raises `InternalError`. The test never checks that `append_audit` itself raises.
+
+*Fix:*
+- Add a privilege-matrix test. For each audit table and each of `UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN`, assert `has_table_privilege('presence_app', t, p)` is false, and assert SELECT is false on the platform table. This also catches a future default-privilege regression (see L1).
+- Assert that `append_audit(...)` raises directly, e.g. `with self.assertRaises(DatabaseError): append_audit(...)` placed inside the `tenant_context`.
+- Narrow `assertRaises(DatabaseError)` in the grant tests to SQLSTATE `42501`. As written, a typo in the SQL would also make them pass.
+
+### Low
+
+**L1. Default privileges are about to move.**
+R0-003 is moving `ALTER DEFAULT PRIVILEGES` out of migration 0001. If the new form drops `IN SCHEMA public`, for example `ALTER DEFAULT PRIVILEGES FOR ROLE presence_migrator GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO presence_app`, then every new table in `audit` gets UPDATE and DELETE for the runtime role.
+*Fix:* in 0002, run `REVOKE ALL ON audit.tenant_event, audit.platform_event FROM PUBLIC, presence_app` before the GRANTs. Also add `ALTER DEFAULT PRIVILEGES IN SCHEMA audit REVOKE ALL ON TABLES FROM presence_app`. The M4 privilege-matrix test then guards this.
+
+**L2. The public edge continues an untrusted `traceparent`.**
+`apps/web/proxy.ts` is the internet edge, and it adopts any well-formed incoming trace ID. An outside caller can therefore pin its requests to a chosen trace ID, including one seen in another tenant's response header. Once Tempo/Loki exist, that mixes its spans and logs into another tenant's trace view. This is the spec's own threat about the telemetry backend exposing cross-tenant data.
+*Fix:* at the public edge, always start a new trace and keep the incoming ID only as an attribute or span link (the OTel recommendation for untrusted boundaries). Keep continuation for internal hops (web → core).
+
+**L3. Log fields can overwrite reserved keys.**
+`JsonFormatter` spreads `fields` after `msg`, `level` and `ts`. I tested it: `fields={"msg": "forged", "level": "CRITICAL", "redactions": 0}` produced a line with a forged level and message.
+*Fix:* build `entry` as `{**fields, **reserved}`, or reject colliding keys.
+
+**L4. The evidence overstates what the tests cover.**
+- The report says "web → core: smoke test and `CorrelationTests`". But `apps/web` never calls the core, the smoke test checks only the web's own response header, and `CorrelationTests` calls the core directly. No test crosses the hop.
+- The report also says "plus TRUNCATE" for both tables (see M4), and ADR-0038 §1 says "Tests prove each is rejected".
+
+*Fix:* correct `evidence/R0/R0-006/report.md` and ADR-0038. Mark the web → core hop as not yet exercised until the web calls the core.
+
+**L5. Redaction hits from audit rows are thrown away.**
+`append_audit` discards the hit count (`row, _ = redact(row)`). The spec asks for redaction hits to be measured.
+*Fix:* when `hits > 0`, log `audit_redacted` with the action and count.
+
+**L6. ADR-0038 has the platform-event reader wrong.**
+ADR-0038 §2 makes the *owner* role (the migrator) the reader of platform events. That conflicts with ADR-0033 ("readable only by the operator role"), and it gives the migrator a runtime job that R0-003 is trying to remove.
+*Fix:* record it as a temporary deviation with an owner and date, or add the `presence_audit_reader` role now. It is one `CREATE ROLE` and one `GRANT SELECT`.
+
+### Nits
+- `_TRACEPARENT` ends in `$`, which also matches a trailing `\n`. It is harmless, because only the captured group is used, but `fullmatch` or `\Z` says what is meant.
+- The incoming sampled flag is ignored; responses always send `-01`.
+- Versions above `00` are rejected rather than parsed leniently as W3C asks for future versions. This is acceptable for now.
+- A mutation that takes the tenant from correlation context survived, but it is equivalent: the platform path deletes `tenant_id`. Nothing to fix.
+
+### What is good
+- One append path, which refuses to run outside a transaction.
+- The tenant is always named explicitly.
+- No ORM model, so there are no `update()` or `delete()` paths.
+- RLS uses FORCE.
+- `unprotected_tenant_tables` now covers every schema.
+- Incoming request IDs and trace IDs are validated against tight patterns.
+- No new dependencies.
+- The mutations that drop key redaction, the email pattern, audit redaction or the all-zero trace check are all caught.
 
 
 ---
@@ -9198,15 +9518,15 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 # Implementation Report — R0-006 Audit and Observability
 
-Written 2026-11-25. Spec: [R0-006](../../../specs/R0/R0-006-audit-observability.md). Decisions: [ADR-0038](../../../docs/adrs/ADR-0038-audit-and-trace-correlation.md).
+Written 2026-11-25; revised 2026-12-01 after the independent review. Spec: [R0-006](../../../specs/R0/R0-006-audit-observability.md). Decisions: [ADR-0038](../../../docs/adrs/ADR-0038-audit-and-trace-correlation.md).
 
-- Starting commit: `219e776` (R0-003 branch head), which was still the tip of `origin/feat/R0-003-postgres-rls` at commit time.
+- Starting commit: `219e776` (R0-003 branch head). Repair: merged `origin/feat/R0-003-postgres-rls` at `15237b2` (per-table grants, no runtime migrator alias), then fixed the review findings.
 - Resulting commit: the head of branch `feat/R0-006-audit-observability`. It contains this report, so it cannot name its own hash.
 - Execution profile: side session started by the operator's interactive session; owner away; no controller yet (R0-011).
 - Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
 - Task/spec hash: sha256 `d4107100c8b57bf6d389f8ed659ae04784e873e6957c4d0374c8a12664d0bd17` of `specs/R0/R0-006-audit-observability.md`.
-- Changed files: `apps/core/presence_core/{audit.py (new), observability.py, tenancy.py, tests.py, migrations/0002_audit.py (new)}`, `apps/web/{proxy.ts, test/smoke.test.js}`, `docs/security/audit-ledger.md`, `docs/infrastructure/observability.md`, ADR-0038, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
-- Migrations: `presence_core/0002_audit` creates schema `audit`, tables `tenant_event` (FORCE RLS) and `platform_event`, indexes and grants. Reverse drops the schema; tested by the existing `migrate presence_core zero` integration test and by hand (0002 → 0001 → 0002) on the dev database.
+- Changed files: `apps/core/presence_core/{audit.py (new), observability.py, tenancy.py, tests.py, migrations/0002_audit.py (new)}`, `apps/web/{proxy.ts, test/smoke.test.js}`, `infra/postgres/roles.sh` (new NOLOGIN role `presence_audit_reader`), `docs/security/audit-ledger.md`, `docs/infrastructure/observability.md`, ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+- Migrations: `presence_core/0002_audit` creates schema `audit`, tables `tenant_event` (FORCE RLS) and `platform_event`, indexes, append-only triggers and per-column grants. Reverse drops the schema; tested by the existing `migrate presence_core zero` integration test and by hand (0002 → 0001 → 0002) on the dev database.
 - Rollback: revert the branch and run the reverse migration while audit tables are empty. Once events exist, changes are forward-only (spec).
 
 ## Dependencies (review)
@@ -9214,24 +9534,24 @@ None added. Tracing is in-house W3C Trace Context; the OpenTelemetry SDK and Col
 
 ## Tests
 - `make check` passes: format, lint, mypy strict, `tsc`, Django unit tests (redaction and correlation included), contract schemas, web build and 3 web smoke tests. The smoke tests were run with `PRESENCE_SMOKE_PORT=3197`, because another session's `next start` held port 3199 (see Known limitations).
-- `make test-integration` passes: 18 tests as the runtime role against PostgreSQL 18.7, including 6 audit tests.
-- `tools/gate_selftest.sh` passes: every gate rejects its seeded violation.
-- Mutation check: granting UPDATE and DELETE on the audit tables to `presence_app` made the append-only tests fail, so they catch the regression. The grant was then removed.
+- `make test-integration` passes: 23 tests against PostgreSQL 18.7 on port 15443, including 9 audit tests.
+- `make scan-secrets` and `tools/gate_selftest.sh` pass.
+- Mutation checks (each made a test fail, then was reverted): granting UPDATE and DELETE to `presence_app`; granting TRUNCATE on `audit.platform_event` to `presence_app` (`test_privilege_matrix`); swallowing the exception in `append_audit` (`test_failed_audit_write_raises_and_rolls_back_the_operation`).
 - Output: [test-output.txt](test-output.txt).
 
 | Spec test | Where |
 |---|---|
 | Seeded bearer token, password, cookie and API-key patterns never stored | `RedactionTests`, `AuditTests` (checks the stored row and log output) |
-| UPDATE and DELETE by the runtime role rejected | `AuditTests` (both tables, plus TRUNCATE) |
+| UPDATE and DELETE by the runtime role rejected | `test_runtime_role_cannot_change_or_delete_audit_rows` (both tables, UPDATE, DELETE and TRUNCATE, SQLSTATE 42501), `test_owner_role_cannot_change_or_delete_audit_rows_either`, `test_privilege_matrix` |
 | Cross-tenant audit read denied | `AuditTests` |
-| Trace propagation web → core → worker | web → core: smoke test and `CorrelationTests`. Worker hop not built: `apps/worker` has no code. |
+| Trace propagation web → core → worker | Partly. The web smoke test checks that the edge starts its own trace; `CorrelationTests` checks that the core continues or replaces a `traceparent`. No test sends a request through the web proxy to the core, and the worker hop is not built (`apps/worker` has no code). |
 | Audit-write failure rolls back the operation | `AuditTests` |
 
 ## Security checks
 - `make scan-secrets`: gitleaks found no leaks. Seeded secrets in tests are built at run time from fragments, and the evidence files contain none of them ([redaction-sample.txt](redaction-sample.txt)).
-- Runtime role: INSERT and SELECT (tenant table, under RLS), INSERT only (platform table); no UPDATE, DELETE or TRUNCATE.
+- Runtime role: column INSERT and SELECT (tenant table, under RLS), column INSERT only (platform table); no UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. Triggers refuse UPDATE, DELETE and TRUNCATE by the owner too.
 - Tenant is never taken from correlation context into an audit row; RLS rejects a mismatched tenant.
-- Incoming `traceparent` and `X-Request-ID` are validated; invalid ones are replaced, so they cannot forge log lines.
+- Incoming `X-Request-ID` and the core's `traceparent` are validated (full match); invalid ones are replaced, so they cannot forge log lines. The public web edge never continues an incoming trace.
 - `append_audit` refuses to run outside a transaction; on failure it logs `audit_write_failed` without the event and re-raises.
 
 ## Acceptance criteria
@@ -9247,7 +9567,23 @@ None added. Tracing is in-house W3C Trace Context; the OpenTelemetry SDK and Col
 | an operation whose audit append fails does not commit | yes, tested |
 
 ## Reviewer
-No independent review yet. The audit grants are security-critical; the owner or a second worker should review migration `0002_audit` and `audit.py` before merge.
+Independent review on PR #6: [independent-review.md](independent-review.md), verdict "changes requested" at `2d0b5d1`. Every finding is fixed:
+
+| Finding | Fix | Test |
+|---|---|---|
+| M1 owner can erase the log | `audit.refuse_change()` triggers refuse UPDATE, DELETE and TRUNCATE by every role (42501); R0-003 removed the runtime migrator alias | `test_owner_role_cannot_change_or_delete_audit_rows_either` |
+| M2 redaction misses secret shapes | quoted and `key: value` credentials, full `Authorization` values, Google OAuth tokens and codes, `code=` parameters, URL user-info, `signature`/`refresh` keys; non-text values redacted via their text | `test_common_secret_shapes_are_redacted`, `test_non_text_values_are_redacted_through_their_text_form` |
+| M3 caller sets `id` and `occurred_at` | database defaults and per-column INSERT grants; no role may set `occurred_at`. A tenant event's `id` comes back with `RETURNING`. A platform event's `id` is a random UUID from `append_audit`, because `RETURNING` needs SELECT, which the runtime role must not have there; a caller cannot probe tenant IDs with it, since tenant events have their own table and key | `test_database_sets_id_and_time`, `test_privilege_matrix` |
+| M4 surviving mutations | privilege matrix over every role, table and privilege; direct `append_audit` raise check; 42501 narrowing | `test_privilege_matrix`, `test_failed_audit_write_raises_and_rolls_back_the_operation`, `assert_refused` |
+| L1 default privileges | `REVOKE ALL` before the grants. The suggested `ALTER DEFAULT PRIVILEGES` is not needed: R0-003 removed default privileges | `test_privilege_matrix` |
+| L2 edge continues untrusted trace | web proxy always starts a new trace; logs a valid incoming one as `linked_trace_id` | web smoke test |
+| L3 fields overwrite reserved keys | reserved keys win | `test_fields_cannot_overwrite_reserved_keys` |
+| L4 evidence overstates | report and ADR-0038 corrected (trace row above, TRUNCATE now tested on both tables) | n/a (documentation) |
+| L5 audit redaction hits discarded | `audit_redacted` warning with the count | `test_tenant_event_is_stored_redacted_and_correlated` |
+| L6 platform reader wrong in ADR | NOLOGIN role `presence_audit_reader` with SELECT on `audit.platform_event`; ADR-0038 corrected | `test_privilege_matrix` |
+| Nit traceparent `match` | `fullmatch` | `test_replaces_missing_or_invalid_trace` |
+
+The fixes have not had a second review.
 
 ## Cost/tokens/cache
 Not measured; the desktop session does not expose usage to the worker. No paid service used.
@@ -9256,12 +9592,13 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 - Wire login, logout, profile-switch and workflow events into R0-004 and R0-005.
 - Worker trace hop when `apps/worker` gains code.
 - OpenTelemetry SDK, Collector and telemetry-export-failure metric once a backend runs; Grafana dashboards.
-- Operator audit-reader role so platform events are readable without the owner role.
+- An operator login role that is a member of `presence_audit_reader` (with R0-004 sign-in).
+- A test that sends a request through the web proxy to the core and checks the trace hop end to end.
 - Any key containing `token` is redacted (over-redaction); rename such fields.
 - The web smoke test defaults to port 3199. While another `next start` holds that port, plain `make check` fails; set `PRESENCE_SMOKE_PORT` to a free port.
 
 ## Docs updated
-`docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+`docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
 
 
 ---

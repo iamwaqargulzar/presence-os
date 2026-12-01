@@ -1,21 +1,27 @@
 import io
 import json
 import logging
+import os
 import sys
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
 from django.db import DatabaseError, connections, transaction
 from django.test import SimpleTestCase, tag
 
+from presence_core.apps import check_no_runtime_migrator
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.models import RlsFixtureChild, RlsFixtureParent
 from presence_core.observability import REDACTED, JsonFormatter, correlate, redact
-from presence_core.rls_testing import TENANT_A, TENANT_B, TenantIsolationTestCase
-from presence_core.tenancy import current_tenant_id, tenant_context, unprotected_tenant_tables
+from presence_core.rls_testing import TENANT_A, TENANT_B, TenantIsolationTestCase, forbidden_db_access
+from presence_core.tenancy import current_tenant_id, protect_tenant_table, tenant_context, unprotected_tenant_tables
 
 
 class HealthTests(SimpleTestCase):
@@ -100,6 +106,49 @@ class RedactionTests(SimpleTestCase):
         self.assertEqual(entry["headers"], {"Cookie": REDACTED})
         self.assertGreaterEqual(entry["redactions"], 7)
 
+    def test_common_secret_shapes_are_redacted(self) -> None:
+        # (text, the secret part that must disappear); built from fragments so no scanner mistakes them for real.
+        cases = [
+            ('{"password": "hunter2xyz"}', "hunter2xyz"),
+            ('{"access_token":"' + "abcdefgh" + '12345"}', "abcdefgh12345"),
+            ("Authorization: Token " + "abcdef0123456789", "abcdef0123456789"),
+            ("authorization=" + "abcdef0123456789", "abcdef0123456789"),
+            ("GET /callback?state=x&code=" + "4/0AeanS0bTestOnly", "4/0AeanS0bTestOnly"),
+            ("code=" + "4/0AeanS0bTestOnly", "4/0AeanS0bTestOnly"),
+            ("saw 4/0A" + "eanS0bTestOnlyValue in body", "eanS0bTestOnlyValue"),
+            ("refresh " + "1//0gAbCdEfGhIjKlMnOpQrStUv", "0gAbCdEfGhIjKlMnOpQrStUv"),
+            ("access ya29." + "a0TestOnlyValue", "a0TestOnlyValue"),
+            ('{"refresh": "' + "r3fr3shTestOnly" + '"}', "r3fr3shTestOnly"),
+            ("postgres://presence:" + "s3cretpw" + "@localhost:5432/db", "s3cretpw"),
+            ("https://bucket/obj?X-Amz-Signature=" + "deadbeef0123", "deadbeef0123"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text):
+                out, hits = redact(text)
+                self.assertNotIn(secret, out)
+                self.assertGreater(hits, 0)
+        self.assertEqual(redact({"refresh_ttl": 60, "x_amz_signature": "abc"})[0]["x_amz_signature"], REDACTED)
+
+    def test_non_text_values_are_redacted_through_their_text_form(self) -> None:
+        secret = SEEDED_SECRETS["password"]
+        out, hits = redact({"raw": ("password=" + secret).encode(), "set": {"password=" + secret}})
+        self.assertNotIn(secret, json.dumps(out))
+        self.assertEqual(hits, 2)
+        line = JsonFormatter().format(self.record({"raw": ("password=" + secret).encode()}))
+        self.assertNotIn(secret, line)
+
+    def test_fields_cannot_overwrite_reserved_keys(self) -> None:
+        record = self.record({"msg": "forged", "level": "CRITICAL", "request_id": "forged", "redactions": 0})
+        with correlate(request_id="req-1"):
+            entry = json.loads(JsonFormatter().format(record))
+        self.assertEqual((entry["msg"], entry["level"], entry["request_id"]), ("real", "INFO", "req-1"))
+        self.assertNotIn("redactions", entry)
+
+    def record(self, fields: dict[str, Any]) -> logging.LogRecord:
+        record = logging.LogRecord("t", logging.INFO, __file__, 1, "real", None, None)
+        record.fields = fields
+        return record
+
     def test_ordinary_values_are_kept(self) -> None:
         value = {"path": "/healthz", "status": 200, "password": None, "note": "user 42 signed in"}
         self.assertEqual(redact(value), (value, 0))
@@ -117,10 +166,16 @@ class CorrelationTests(SimpleTestCase):
         self.assertEqual(line["request_id"], response["X-Request-ID"])
 
     def test_replaces_missing_or_invalid_trace(self) -> None:
-        for header in ("", "00-" + "0" * 32 + "-00f067aa0ba902b7-01", "zz-bad\n"):
+        for header in (
+            "",
+            "00-" + "0" * 32 + "-00f067aa0ba902b7-01",
+            "zz-bad\n",
+            f"00-{self.TRACE}-00f067aa0ba902b7-01\n",
+        ):
             response = self.client.get("/healthz", headers={"traceparent": header} if header else {})
             self.assertRegex(response["traceparent"], r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
             self.assertNotIn("0" * 32, response["traceparent"])
+            self.assertNotIn(self.TRACE, response["traceparent"])
 
     def test_context_ids_reach_log_lines_and_end_with_the_block(self) -> None:
         record = logging.LogRecord("t", logging.INFO, __file__, 1, "m", None, None)
@@ -131,6 +186,58 @@ class CorrelationTests(SimpleTestCase):
         self.assertNotIn("tenant_id", json.loads(JsonFormatter().format(record)))
         with self.assertRaises(ValueError):
             correlate(tenant=1).__enter__()
+
+
+class MigratorSeparationTests(SimpleTestCase):
+    """The owner role is for migrate and test jobs only (R0-003 review F1)."""
+
+    def test_runtime_process_with_migrator_alias_refuses_to_start(self) -> None:
+        dbs: dict[str, object] = {"default": {}, "migrator": {}}
+        for argv in (["gunicorn", "presence_core.wsgi"], ["manage.py", "runserver"], ["manage.py", "shell"], []):
+            with self.subTest(argv=argv), self.assertRaises(ImproperlyConfigured):
+                check_no_runtime_migrator(dbs, argv)
+
+    def test_migrate_and_test_jobs_may_hold_the_migrator_alias(self) -> None:
+        for argv in (["manage.py", "migrate"], ["/repo/apps/core/manage.py", "test"], ["manage.py", "makemigrations"]):
+            check_no_runtime_migrator({"default": {}, "migrator": {}}, argv)
+        check_no_runtime_migrator({"default": {}}, ["gunicorn"])
+
+    def test_alias_exists_only_when_the_migrator_password_is_set(self) -> None:
+        # `make test` never receives the password, so there the alias is absent.
+        self.assertEqual("migrator" in settings.DATABASES, bool(os.environ.get("PRESENCE_DB_MIGRATOR_PASSWORD")))
+
+    def test_no_runtime_code_uses_the_migrator_or_sets_the_tenant(self) -> None:
+        self.assertEqual(forbidden_db_access(Path(__file__).resolve().parents[1]), [])
+
+    def test_scan_detects_seeded_violations(self) -> None:
+        bad = {
+            "a.py": 'Model.objects.using("migrator").all()',
+            "b.py": "f(using='migrator')",
+            "c.py": 'connections["migrator"].cursor()',
+            "d.py": 'cursor.execute("SET presence.tenant_id = %s", [x])',
+            "e.py": "cursor.execute(\"SELECT set_config('presence.tenant_id', %s, false)\", [x])",
+        }
+        allowed = {"migrations/0002_x.py": 'connections["migrator"]', "tests.py": 'using("migrator")'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in {**bad, **allowed, "tenancy.py": "set_config(x)"}.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text)
+            self.assertEqual(forbidden_db_access(root), sorted(bad))
+
+
+class ProtectTenantTableTests(SimpleTestCase):
+    def test_protect_tenant_table_is_frozen(self) -> None:
+        # Applied migrations call this helper; a change here would make fresh and existing databases differ (F6).
+        expr = "NULLIF(current_setting('presence.tenant_id', true), '')::uuid"
+        self.assertEqual(
+            protect_tenant_table("t").sql,
+            [
+                "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+                "ALTER TABLE t FORCE ROW LEVEL SECURITY",
+                f"CREATE POLICY tenant_isolation ON t USING (tenant_id = {expr}) WITH CHECK (tenant_id = {expr})",
+            ],
+        )
 
 
 @tag("integration")
@@ -170,6 +277,8 @@ class RuntimeRoleTests(TenantIsolationTestCase):
         self.assertEqual(self.query("SELECT count(*) FROM pg_class WHERE relowner = 'presence_app'::regrole"), 0)
         self.assertFalse(self.query("SELECT pg_has_role('presence_app', 'presence_migrator', 'MEMBER')"))
         self.assertFalse(self.query("SELECT has_table_privilege('presence_core_rlsfixtureparent', 'TRUNCATE')"))
+        self.assertFalse(self.query("SELECT has_database_privilege(current_database(), 'TEMPORARY')"))
+        self.assertFalse(self.query("SELECT has_database_privilege('postgres', 'CONNECT')"))
 
     def test_every_tenant_table_is_protected(self) -> None:
         self.assertEqual(unprotected_tenant_tables(), [])
@@ -179,19 +288,47 @@ class RuntimeRoleTests(TenantIsolationTestCase):
 class UnprotectedTableDetectionTests(SimpleTestCase):
     databases = {"migrator"}
 
+    def run_sql(self, *statements: str) -> None:
+        with connections["migrator"].cursor() as cursor:
+            for sql in statements:
+                cursor.execute(sql)
+
     def test_seeded_unprotected_table_is_detected(self) -> None:
-        migrator = connections["migrator"]
-        with migrator.cursor() as cursor:
-            cursor.execute("CREATE TABLE rls_unprotected_probe (id int, tenant_id uuid)")
+        self.run_sql("CREATE TABLE rls_unprotected_probe (id int, tenant_id uuid)")
         try:
             self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
-            with migrator.cursor() as cursor:  # a policy without FORCE still counts as unprotected
-                cursor.execute("ALTER TABLE rls_unprotected_probe ENABLE ROW LEVEL SECURITY")
-                cursor.execute("CREATE POLICY p ON rls_unprotected_probe USING (true)")
+            # Enabled and forced, but the policy is not the tenant policy.
+            self.run_sql(
+                "ALTER TABLE rls_unprotected_probe ENABLE ROW LEVEL SECURITY",
+                "ALTER TABLE rls_unprotected_probe FORCE ROW LEVEL SECURITY",
+                "CREATE POLICY tenant_isolation ON rls_unprotected_probe USING (true)",
+            )
+            self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
+            self.run_sql("DROP POLICY tenant_isolation ON rls_unprotected_probe")
+            self.run_sql(str(protect_tenant_table("rls_unprotected_probe").sql[2]))
+            self.assertEqual(unprotected_tenant_tables("migrator"), [])
+            # An extra permissive policy is ORed with the tenant policy and widens access.
+            self.run_sql("CREATE POLICY extra ON rls_unprotected_probe FOR SELECT USING (true)")
             self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
         finally:
-            with migrator.cursor() as cursor:
-                cursor.execute("DROP TABLE rls_unprotected_probe")
+            self.run_sql("DROP TABLE rls_unprotected_probe")
+
+    def test_views_and_security_definer_functions_are_detected(self) -> None:
+        self.run_sql(
+            "CREATE VIEW rls_probe_view AS SELECT tenant_id FROM presence_core_rlsfixtureparent",
+            "CREATE MATERIALIZED VIEW rls_probe_matview AS SELECT tenant_id FROM presence_core_rlsfixtureparent",
+            "CREATE FUNCTION rls_probe_definer() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+        )
+        try:
+            self.assertEqual(
+                unprotected_tenant_tables("migrator"), ["rls_probe_definer()", "rls_probe_matview", "rls_probe_view"]
+            )
+        finally:
+            self.run_sql(
+                "DROP VIEW rls_probe_view",
+                "DROP MATERIALIZED VIEW rls_probe_matview",
+                "DROP FUNCTION rls_probe_definer()",
+            )
 
 
 @tag("integration")
@@ -247,6 +384,23 @@ class TenantIsolationTests(TenantIsolationTestCase):
             self.assertIsNone(current_tenant_id())
             self.assertEqual(RlsFixtureParent.objects.count(), 0)
 
+    def test_session_level_tenant_is_reset_at_request_start(self) -> None:
+        # The reviewer's leak: a session-level SET outlives its request on a reused connection (F2).
+        self.seed(TENANT_B, RlsFixtureParent, name="b")
+        conn = connections["default"]
+        with conn.cursor() as cursor:
+            cursor.execute(f"SET presence.tenant_id = '{TENANT_B}'")
+        try:
+            self.assertEqual(RlsFixtureParent.objects.count(), 1)  # the leak is real without the reset
+            with self.assertRaises(RuntimeError), tenant_context(TENANT_A):
+                pass  # tenant_context refuses to run on top of a session-level tenant
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+            self.assertIsNone(current_tenant_id())
+            self.assertEqual(RlsFixtureParent.objects.count(), 0)
+        finally:
+            with conn.cursor() as cursor:
+                cursor.execute("RESET presence.tenant_id")
+
     def test_rls_denial_is_logged_without_row_data(self) -> None:
         with self.assertLogs("presence.rls", level="WARNING") as logs, self.assertRaises(DatabaseError):
             with tenant_context(TENANT_A):
@@ -261,9 +415,25 @@ class TenantIsolationTests(TenantIsolationTestCase):
             return int(cursor.fetchone()[0])
 
 
+def sqlstate(error: BaseException) -> str | None:
+    return getattr(error.__cause__, "sqlstate", None)
+
+
+AUDIT_TABLES = ("audit.tenant_event", "audit.platform_event")
+
+
 @tag("integration")
 class AuditTests(TenantIsolationTestCase):
-    tenant_tables = ("audit.tenant_event", "audit.platform_event", "presence_core_rlsfixtureparent")
+    tenant_tables = ("presence_core_rlsfixtureparent",)
+
+    def tearDown(self) -> None:
+        # The append-only triggers block TRUNCATE even for the owner; a test cleanup lifts them deliberately.
+        with transaction.atomic(using="migrator"), connections["migrator"].cursor() as cursor:
+            for table in AUDIT_TABLES:
+                cursor.execute(f"ALTER TABLE {table} DISABLE TRIGGER USER")
+                cursor.execute(f"TRUNCATE {table}")
+                cursor.execute(f"ALTER TABLE {table} ENABLE TRIGGER USER")
+        super().tearDown()
 
     def event(self, tenant: UUID | None = TENANT_A, **fields: Any) -> AuditEvent:
         return AuditEvent(
@@ -278,15 +448,27 @@ class AuditTests(TenantIsolationTestCase):
             names = [c.name for c in cursor.description]
             return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
+    def assert_refused(self, sql: str, using: str = "default", tenant: UUID | None = TENANT_A) -> None:
+        """`sql` fails with insufficient_privilege (42501), not for some other reason such as a typo."""
+        context = tenant_context(tenant, using=using) if tenant else transaction.atomic(using=using)
+        with self.assertRaises(DatabaseError) as caught, context, connections[using].cursor() as cursor:
+            cursor.execute(sql)
+        self.assertEqual(sqlstate(caught.exception), "42501", caught.exception)
+
     def test_tenant_event_is_stored_redacted_and_correlated(self) -> None:
-        with correlate(request_id="req-1", trace_id="t" * 32), tenant_context(TENANT_A):
-            event_id = append_audit(
-                self.event(target=SEEDED_TEXT, detail={"password": SEEDED_SECRETS["password"], "note": SEEDED_TEXT})
-            )
+        with self.assertLogs("presence.audit", level="WARNING") as logs:
+            with correlate(request_id="req-1", trace_id="t" * 32), tenant_context(TENANT_A):
+                event_id = append_audit(
+                    self.event(target=SEEDED_TEXT, detail={"password": SEEDED_SECRETS["password"], "note": SEEDED_TEXT})
+                )
         (row,) = self.stored("audit.tenant_event", TENANT_A)
         self.assertEqual((row["id"], row["tenant_id"], row["request_id"]), (event_id, TENANT_A, "req-1"))
         self.assertEqual(json.loads(row["detail"])["password"], REDACTED)  # Django reads jsonb as text
         assert_clean(self, json.dumps(row, default=str))
+        (record,) = logs.records
+        self.assertEqual(record.getMessage(), "audit_redacted")
+        self.assertGreater(record.fields["count"], 0)  # type: ignore[attr-defined]
+        assert_clean(self, JsonFormatter().format(record))
 
     def test_platform_event_has_no_tenant(self) -> None:
         with transaction.atomic():
@@ -295,25 +477,77 @@ class AuditTests(TenantIsolationTestCase):
         self.assertEqual((row["actor"], row["break_glass_reason"]), ("operator:op-1", "incident 7"))
         self.assertNotIn("tenant_id", row)
 
+    def test_database_sets_id_and_time(self) -> None:
+        with transaction.atomic(), connections["default"].cursor() as cursor:
+            cursor.execute("SELECT statement_timestamp()")
+            (before,) = cursor.fetchone()
+            event_id = append_audit(self.event(tenant=None))
+        (row,) = self.stored("audit.platform_event")
+        self.assertEqual(row["id"], event_id)
+        self.assertGreaterEqual(row["occurred_at"], before)
+        forged = "'00000000-0000-4000-8000-000000000001'"
+        for table, tenant in (("audit.tenant_event", TENANT_A), ("audit.platform_event", None)):
+            tenant_cols = ("tenant_id, ", f"'{TENANT_A}', ") if tenant else ("", "")
+            # Platform event IDs come from the app (no RETURNING without SELECT); their time never does.
+            columns = (
+                (("id", forged), ("occurred_at", "'1999-01-01'")) if tenant else (("occurred_at", "'1999-01-01'"),)
+            )
+            for column, value in columns:
+                with self.subTest(table=table, column=column):
+                    self.assert_refused(
+                        f"INSERT INTO {table} ({tenant_cols[0]}action, result, actor, {column}) "
+                        f"VALUES ({tenant_cols[1]}'x', 'success', 'user:victim', {value})",
+                        tenant=tenant,
+                    )
+
     def test_runtime_role_cannot_change_or_delete_audit_rows(self) -> None:
         with tenant_context(TENANT_A):
             append_audit(self.event())
         with transaction.atomic():
             append_audit(self.event(tenant=None))
-        statements = {
-            "update tenant": "UPDATE audit.tenant_event SET result = 'failure'",
-            "delete tenant": "DELETE FROM audit.tenant_event",
-            "truncate tenant": "TRUNCATE audit.tenant_event",
-            "update platform": "UPDATE audit.platform_event SET result = 'failure'",
-            "delete platform": "DELETE FROM audit.platform_event",
-            "read platform": "SELECT count(*) FROM audit.platform_event",
-        }
-        for name, sql in statements.items():
-            with self.subTest(name), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
-                with connections["default"].cursor() as cursor:
-                    cursor.execute(sql)
+        for table in AUDIT_TABLES:
+            for sql in (f"UPDATE {table} SET result = 'failure'", f"DELETE FROM {table}", f"TRUNCATE {table}"):
+                with self.subTest(sql):
+                    self.assert_refused(sql)
+        with self.subTest("read platform"):
+            self.assert_refused("SELECT count(*) FROM audit.platform_event")
         self.assertEqual([r["result"] for r in self.stored("audit.tenant_event", TENANT_A)], ["success"])
         self.assertEqual([r["result"] for r in self.stored("audit.platform_event")], ["success"])
+
+    def test_owner_role_cannot_change_or_delete_audit_rows_either(self) -> None:
+        with tenant_context(TENANT_A):
+            append_audit(self.event())
+        with transaction.atomic():
+            append_audit(self.event(tenant=None))
+        for table in AUDIT_TABLES:
+            for sql in (f"UPDATE {table} SET result = 'failure'", f"DELETE FROM {table}", f"TRUNCATE {table}"):
+                with self.subTest(sql):
+                    self.assert_refused(sql, using="migrator", tenant=TENANT_A if "tenant" in table else None)
+        self.assertEqual(len(self.stored("audit.tenant_event", TENANT_A)), 1)
+        self.assertEqual(len(self.stored("audit.platform_event")), 1)
+
+    def test_privilege_matrix(self) -> None:
+        """Only the grants the design names exist; catches a default privilege or a stray GRANT widening them."""
+        expected = {
+            ("presence_app", "audit.tenant_event"): {"SELECT"},
+            ("presence_app", "audit.platform_event"): set(),
+            ("presence_audit_reader", "audit.tenant_event"): set(),
+            ("presence_audit_reader", "audit.platform_event"): {"SELECT"},
+        }
+        privileges = ("SELECT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
+        with connections["default"].cursor() as cursor:
+            for (role, table), allowed in expected.items():
+                for privilege in privileges:
+                    with self.subTest(role=role, table=table, privilege=privilege):
+                        cursor.execute("SELECT has_table_privilege(%s, %s, %s)", [role, table, privilege])
+                        self.assertEqual(cursor.fetchone()[0], privilege in allowed)
+                # Insert only through the caller columns: never occurred_at, and id only for platform events.
+                app = role == "presence_app"
+                platform_id = app and table == "audit.platform_event"
+                for column, insertable in (("action", app), ("id", platform_id), ("occurred_at", False)):
+                    with self.subTest(role=role, table=table, insert=column):
+                        cursor.execute("SELECT has_column_privilege(%s, %s, %s, 'INSERT')", [role, table, column])
+                        self.assertEqual(cursor.fetchone()[0], insertable)
 
     def test_tenant_reads_and_writes_only_its_own_audit_rows(self) -> None:
         with tenant_context(TENANT_A):
@@ -329,11 +563,15 @@ class AuditTests(TenantIsolationTestCase):
             cursor.execute("SELECT count(*) FROM audit.tenant_event")
             self.assertEqual(cursor.fetchone(), (0,))
 
-    def test_failed_audit_write_rolls_back_the_operation(self) -> None:
+    def test_failed_audit_write_raises_and_rolls_back_the_operation(self) -> None:
         with self.assertLogs("presence.audit", level="ERROR") as logs, self.assertRaises(DatabaseError):
             with tenant_context(TENANT_A):
                 RlsFixtureParent.objects.create(tenant_id=TENANT_A, name="must-not-commit")
-                append_audit(self.event(TENANT_B))  # rejected by RLS
+                # append_audit itself must raise: a swallowed error would let the operation look audited.
+                with self.assertRaises(DatabaseError) as caught:
+                    append_audit(self.event(TENANT_B))  # rejected by RLS
+                self.assertEqual(sqlstate(caught.exception), "42501")
+                raise caught.exception
         self.assertEqual(logs.records[0].getMessage(), "audit_write_failed")
         with tenant_context(TENANT_A):
             self.assertFalse(RlsFixtureParent.objects.exists())

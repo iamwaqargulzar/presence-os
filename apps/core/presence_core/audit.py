@@ -10,7 +10,6 @@ import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -70,23 +69,25 @@ def append_audit(event: AuditEvent, using: str = DEFAULT_DB_ALIAS) -> UUID:
     row: dict[str, Any] = {
         key: ids.get(key) if value is None and key != "tenant_id" else value for key, value in asdict(event).items()
     }
-    row, _ = redact(row)  # keys and the tenant UUID come back unchanged; strings and detail are redacted
+    row, hits = redact(row)  # keys come back unchanged; strings and detail are redacted
     row["detail"] = Jsonb(row["detail"])
     if event.tenant_id is None:
         table = "audit.platform_event"
         del row["tenant_id"], row["profile_id"]
+        row["id"] = uuid.uuid4()  # the runtime role cannot read platform events back, so RETURNING is not allowed
     else:
         table = "audit.tenant_event"
-    event_id = uuid.uuid4()
-    row |= {"id": event_id, "occurred_at": datetime.now(UTC)}
+    if hits:
+        # Health signal: a caller put something sensitive into an audit event.
+        logger.warning("audit_redacted", extra={"fields": {"action": event.action, "count": hits}})
     try:
         with connection.cursor() as cursor:
-            cursor.execute(
-                f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})",  # noqa: S608 (column names come from AuditEvent)
-                list(row.values()),
-            )
+            # The database sets occurred_at (and a tenant event's id); the runtime role cannot supply them.
+            sql = f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})"  # noqa: S608 (column names come from AuditEvent)
+            cursor.execute(sql if "id" in row else sql + " RETURNING id", list(row.values()))
+            event_id = row["id"] if "id" in row else cursor.fetchone()[0]
     except Exception:
         # Health signal; never log the event itself.
         logger.error("audit_write_failed", extra={"fields": {"action": event.action, "table": table}})
         raise
-    return event_id
+    return UUID(str(event_id))

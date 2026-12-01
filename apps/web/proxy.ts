@@ -11,16 +11,20 @@ function hex(bytes: number): string {
   ).join("");
 }
 
-function traceId(traceparent: string): string {
+// The incoming trace ID if the header is valid W3C Trace Context, otherwise undefined.
+function incomingTraceId(traceparent: string): string | undefined {
   const [, trace = "", parent = ""] = TRACEPARENT.exec(traceparent) ?? [];
-  return trace && !/^0+$/.test(trace) && !/^0+$/.test(parent) ? trace : hex(16);
+  return trace && !/^0+$/.test(trace) && !/^0+$/.test(parent) ? trace : undefined;
 }
 
 export function proxy(request: NextRequest) {
   const incoming = request.headers.get("x-request-id") ?? "";
   const requestId = SAFE_ID.test(incoming) ? incoming : crypto.randomUUID().replaceAll("-", "");
-  const trace = traceId(request.headers.get("traceparent") ?? "");
-  // shortcut: no span export yet; each hop gets a fresh parent ID so the core can join the trace.
+  // This is the public edge: never continue a caller's trace, or an outsider could join another tenant's trace.
+  // The caller's trace ID is kept only as a logged link (OpenTelemetry advice for untrusted boundaries).
+  const linked = incomingTraceId(request.headers.get("traceparent") ?? "");
+  const trace = hex(16);
+  // shortcut: no span export yet; the forwarded header names this hop so the core continues the trace.
   const traceparent = `00-${trace}-${hex(8)}-01`;
   const headers = new Headers(request.headers);
   headers.set("x-request-id", requestId);
@@ -36,6 +40,7 @@ export function proxy(request: NextRequest) {
       msg: "request",
       request_id: requestId,
       trace_id: trace,
+      ...(linked && { linked_trace_id: linked }),
       method: request.method,
       path: request.nextUrl.pathname,
     }),
