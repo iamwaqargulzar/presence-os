@@ -335,6 +335,20 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - `infra/proxmox`: Proxmox firewall files (default drop, explicit allow list, Worker isolated from everything private), host-only bridges with NAT, `presence.internal` names, VM and backup-job script, inference-host nftables, nightly `pg_dump`, acceptance check script.
 - `infra/compose` and `infra/cloudflare`: Edge VM cloudflared 2026.11.2 and Caddy 2.11.9 pinned by digest, no published ports.
 - `infra/tests` offline checks, run by `make test`. Runbook `docs/runbooks/infrastructure-baseline.md` for the steps on the real hardware; backup strategy, internal RPO/RTO and drill cadence documented.
+## 2026-11-25 — R0-005 Temporal foundation
+
+- Temporal worker package `apps/worker/presence_worker`: typed contracts, reference workflow (checkpointed draft, human wait with timeout, revalidated idempotent effect), client with 64 KiB payload limit and workflow ID convention; `make dev-worker`.
+- `temporalio` 1.36.1 added (MIT, review in ADR-0037). Temporal development server 1.10.1 in `compose.yaml`, bound to 127.0.0.1.
+- Unit and replay tests run in `make test`; integration tests (timeout, cancel, retry, duplicate start, oversized payload, worker kill and restart) run in `make test-integration`.
+- Workflow conventions, versioning and worker deployment policy, outbox design: `docs/architecture/workflows-and-temporal.md`; new guide `docs/architecture/how-to-write-a-workflow.md`. ADR-0037.
+- Review repair (2026-12-01): tenant-scoped activities are synchronous on a worker thread pool; `TenantContext.tenant_id` is a UUID; artifact blobs are keyed by tenant; the workflow checks its ID against the input tenant; `revalidate()` refuses unknown actions; atomic checkpoint marker and bounded retries; four replay histories cover the human wait. ADR renumbered from 0036 to 0037.
+
+## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
+
+- Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
+- `presence_core.tenancy`: `tenant_context()`, `protect_tenant_table()`, unprotected-table check, `rls_denied` log. `presence_core.rls_testing`: reusable isolation test case.
+- Fixture tables with forced RLS and a composite foreign key; isolation tests run as the runtime role. ADR-0036.
+- Review fixes: the migrator alias exists only for migrate and test jobs (`make migrate`; startup check and source scan); tenant setting reset at request start; stricter unprotected-object check; per-table grants instead of default privileges; no TEMP for PUBLIC.
 
 ## 2026-11-25 — R0-002 CI and environments
 
@@ -605,11 +619,20 @@ Run with `make dev-web`; test with `make test`. Setup: [developer bootstrap](../
 # FILE: `apps/worker/README.md`
 
 # apps/worker
-Future async/browser/sandbox worker code.
+
+Current as of 2026-11-25. Temporal worker for durable workflows (R0-005). Part of the root Python project (`pyproject.toml`).
+
+- `presence_worker/workflows.py` — workflow definitions. Deterministic; never imports activities.
+- `presence_worker/activities.py` — activities: plain `def` on the worker thread pool, idempotent, small typed inputs, large data by tenant-keyed artifact reference.
+- `presence_worker/contracts.py` — typed inputs and outputs shared by both.
+- `presence_worker/client.py` — connection, payload limit, workflow ID convention, start helper.
+- `presence_worker/__main__.py` — `build_worker` and the worker process: `python -m presence_worker` (or `make dev-worker`) runs a worker on the task queue `presence-default`.
+
+Tests: `make test` runs unit and replay tests (no server). Re-record the replay histories with `PRESENCE_RECORD_HISTORY=1 make test-integration`, only for a new workflow version. `make test-integration` starts Temporal from `compose.yaml` and runs the integration tests, including the worker-kill recovery test.
+
+Rules and conventions: [Durable workflows and Temporal](../../docs/architecture/workflows-and-temporal.md) and [How to write a workflow](../../docs/architecture/how-to-write-a-workflow.md).
 
 Untrusted generated code and risky parsing/browser activity must run under the documented isolation/network policies.
-
-Current as of 2026-11-25: empty. Worker code will join the root Python project (`pyproject.toml`) when its task starts.
 
 
 ---
@@ -876,6 +899,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 ## Data
 - PostgreSQL shared DB + tenant_id + RLS.
 - runtime DB role does not own tables / BYPASSRLS.
+- Roles `presence_migrator` (owns schema, runs migrations) and `presence_app` (runtime); transaction-scoped `presence.tenant_id`; FORCE RLS on every tenant table; composite `(tenant_id, id)` foreign keys (R0-003, ADR-0036).
 - external observations become Candidate Facts before canonical truth.
 - FACT/PREFERENCE/DECISION/CONVERSATION_SUMMARY/TASK_STATE are distinct.
 - score formulas versioned.
@@ -998,6 +1022,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
@@ -2255,6 +2280,102 @@ The repository and its CI logs are public, so nothing confidential may go into t
 
 ## Migration / rollback
 Revert the commit. The local PostgreSQL volume can be removed with `docker compose down -v`.
+
+## Supersedes
+
+## Superseded by
+
+
+---
+
+# FILE: `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`
+
+# ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
+Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-11-25 ([review](../../evidence/R0/R0-003/independent-review.md)) requested changes; decisions 7–10 and the amended 1, 2 and 5 are the fixes (2026-12-01).
+
+## Context
+R0-003 must separate the migration and runtime roles, set tenant context so a reused connection cannot leak it, decide where FORCE ROW LEVEL SECURITY applies, and stop foreign-key checks from crossing tenants. ADR-0004 and ADR-0033 fix the baseline: shared database, `tenant_id`, RLS, transaction-scoped context, no external pooler at the start.
+
+## Decision
+1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`. The `migrator` alias exists only when the migrator password is set, and only migrate and test jobs get it (F1).
+2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing. Every request start runs `RESET presence.tenant_id` on open connections, and `tenant_context` refuses a session-level value (F2).
+3. **FORCE on every tenant table.** No per-table exceptions without a new ADR. Data migrations therefore set a tenant context too.
+4. **Composite foreign keys.** Tenant tables reference each other through `(tenant_id, id)`, because foreign-key checks ignore RLS.
+5. **Detection.** A test lists, in every application schema: tenant tables without enabled and forced RLS or without exactly the expected `tenant_isolation` policy; views, materialized views and foreign tables with `tenant_id`; and SECURITY DEFINER functions (F3).
+6. **Tests commit real rows** (`SimpleTestCase`, not `TestCase`), so each tenant context is a real transaction, as in production.
+7. **No owner credentials at runtime (F1).** `check_no_runtime_migrator` refuses to start any process except `manage.py migrate|makemigrations|showmigrations|sqlmigrate|test` when the `migrator` alias exists. A source scan rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers, and any tenant `SET`/`set_config` outside `tenancy.py`.
+8. **Per-table grants, no default privileges (F5).** Each table's migration grants `presence_app` what it needs. Append-only tables grant SELECT and INSERT only. Default privileges were rejected: they are per database (Django's test databases would lack them), they grant UPDATE and DELETE to every future table, and reversing an app migration silently removed them.
+9. **Frozen helper (F6).** `protect_tenant_table` is v1 and never changes; a test pins its SQL. A new policy shape is a new versioned helper.
+10. **Fewer PUBLIC rights (F8).** Migration 0001 revokes TEMPORARY on the database from PUBLIC; `roles.sh` limits CONNECT on the `postgres` database to the migrator.
+
+## Alternatives considered
+- Session-scoped `SET presence.tenant_id`: leaks through pooled connections. Rejected by ADR-0033.
+- FORCE only on selected tables: the owner role runs migrations and could silently read or write across tenants. Uniform FORCE is simpler to check.
+- A trigger that checks parent tenant: more code than a composite key, and the plain foreign key would still leak existence.
+- Policies generated by a third-party library: a dependency for three SQL statements.
+- Separate settings module for migrate jobs (F1): two settings files to keep in step; an alias that exists only when its password is set, plus a startup check, needs no second file.
+- Default privileges set in `roles.sh` (F5): do not reach test databases, and still grant UPDATE and DELETE to append-only tables.
+
+## Consequences
+- Every query on a tenant table needs `tenant_context()`; forgetting it returns nothing rather than leaking.
+- `presence_migrator` has CREATEDB in development and CI only; production provisioning (R0-007/R0-008) must create it without CREATEDB.
+- Tables Django creates itself (`django_migrations`, `django_content_type`) are not granted to `presence_app`.
+- A globally unique primary key lets a caller who chooses IDs learn that an ID exists; IDs are generated on the server only (F4, accepted risk).
+- `rls_denied` is logged only inside `tenant_context` and not counted; a counter and logging outside the context wait for metrics infrastructure (F7, follow-up).
+- Developers with an older local volume reset it (`docker compose down -v`), because migration 0001 changed before merge.
+
+## Security impact
+Isolation is enforced by the database for both roles. The runtime role cannot change policies, truncate, or bypass RLS.
+
+## Cost/operational impact
+Two extra statements per transaction. `make services-up` reapplies roles and passwords each run.
+
+## Migration / rollback
+`manage.py migrate presence_core zero --database migrator` reverses migration 0001 (tested in CI). Roles stay until removed by hand or with `docker compose down -v` locally.
+
+## Supersedes
+
+## Superseded by
+
+
+---
+
+# FILE: `docs/adrs/ADR-0037-temporal-foundation.md`
+
+# ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
+Status: Accepted (2026-11-25). Made during R0-005 under the owner's delegation in ADR-0032 and ADR-0033.
+
+## Context
+R0-005 needs a Temporal service for local and CI use, a Python client and worker, and tests for determinism, cancellation, retries and worker restarts. ADR-0005 chose Temporal; ADR-0033 section 7 chose the newest stable server, the Python SDK and a separate PostgreSQL database in production. Versions below were checked against PyPI, GitHub releases and Docker Hub on 2026-11-25 and must be rechecked before the next upgrade.
+
+## Decision
+1. **Python SDK `temporalio==1.36.1`.** 1.37.0 was released on 2026-11-24, less than one day before; the one-day release cooldown (ADR-0034) applies to Python packages too. Licence MIT. It ships `abi3` wheels for CPython 3.11 and later and works on the pinned Python 3.15.2: imports, unit tests and integration tests pass. No toolchain change is needed.
+2. **Development server: Temporal CLI image `temporalio/temporal:1.10.1`, pinned by digest** in `compose.yaml`. It runs `temporal server start-dev` (embedded server, SQLite in memory). Its port binds only to `127.0.0.1` (default 17233, `PRESENCE_TEMPORAL_PORT`); the web UI is off (`--headless`). History is lost when the container stops. This server is for development and CI only. Production uses the newest stable server (v1.32.2 on 2026-11-02) with PostgreSQL in its own database and role; R0-009 deploys it.
+3. **No time-skipping test server.** The SDK's time-skipping environment downloads a test-server binary at run time without a pinned checksum. Instead: unit tests use the SDK `Replayer` against committed histories, one per path through the human wait (no server), and run activities in the SDK `ActivityEnvironment`; integration tests run against the compose server with timeouts of one or two seconds. Revisit if the SDK can verify a pinned binary.
+4. **Payload limit.** The client and worker share one data converter whose codec rejects any single payload over 64 KiB (`PayloadTooLargeError`). Larger data goes to the artifact store and history carries an `ArtifactRef` (sha256 and size). Temporal's own limits are much higher; 64 KiB keeps history small and makes "data in history" fail loudly in tests.
+5. **Workflow IDs** are `{kind}/{tenant_id}/{business_key}`. A start uses conflict policy "use existing" and reuse policy "reject duplicate", so a repeated start returns the same run and a finished business key cannot start again.
+6. **Package layout.** `presence_worker.workflows` never imports activity code; workflows call activities by name. A unit test checks the imports.
+7. **Synchronous tenant-scoped activities.** They are plain `def` and run on a `ThreadPoolExecutor` given to the worker as `activity_executor`, so R0-003's synchronous `tenant_context(UUID)` can wrap them. `TenantContext.tenant_id` is a `UUID` for the same reason.
+8. **Renumbered.** This ADR was first numbered ADR-0036; R0-003 already used that number, so it is ADR-0037.
+
+## Alternatives considered
+- `temporalio/auto-setup` or a full server with PostgreSQL locally: closer to production, but more containers and memory for every developer. The production database setup belongs to R0-009.
+- SDK time-skipping environment: faster timeout tests, but an unverified binary download (rejected above).
+- Temporal's default payload limits only: oversized payloads would still be accepted until about 2 MiB, so tests would not catch the mistake.
+
+## Consequences
+- Dependency review (ADR-0033 section 3): `temporalio` (MIT) brings `nexus-rpc` 1.5.0 (MIT), `protobuf` 7.36.2 (BSD-3-Clause), `types-protobuf` (Apache-2.0) and `typing-extensions` (PSF-2.0). No duplication: no other workflow engine or protobuf library is in the repository. `uv audit` reports no known vulnerabilities on 2026-11-25. The SDK contains a compiled Rust core; its source is public in the same repository.
+- `make services-up` now also starts Temporal; `make test-integration` runs the worker integration tests; `make test` runs the worker unit and replay tests.
+- Shortcuts until other tasks land are listed in `evidence/R0/R0-005/report.md` (tenant context from R0-003, structured logs from R0-006, object store, authorization recheck from R1-003, outbox table).
+
+## Security impact
+Temporal is reachable only on the loopback interface. No secret is stored in workflow inputs or history; the codec limit and a history-size test guard against large tenant data in history. Signals carry no authority (ADR-0003): the reference workflow calls a revalidation step before its side effect.
+
+## Cost/operational impact
+Measured on 2026-11-25 on the development machine: see the report for the dev server's memory use. No paid service.
+
+## Migration / rollback
+Revert the commit and run `docker compose rm -sf temporal`. No business data is stored.
 
 ## Supersedes
 
@@ -3521,6 +3642,37 @@ flowchart TD
 
 ---
 
+# FILE: `docs/architecture/how-to-write-a-workflow.md`
+
+# How to Write a Workflow
+
+Current as of 2026-11-25. For later tasks that add workflows. The reference is `ReferenceWorkflow` in `apps/worker/presence_worker/workflows.py`. Rules: [Durable workflows and Temporal](workflows-and-temporal.md).
+
+## Steps
+1. **Contracts.** Add frozen dataclasses for inputs and outputs to `contracts.py`. Every workflow input starts with `ctx: TenantContext`. Inputs and outputs stay small: put large data in the artifact store and pass an `ArtifactRef`.
+2. **Activities.** Add them to `activities.py` (or a new module beside it) with `@activity.defn(name="...")`. Each tenant-scoped activity:
+   - is a plain `def`, not `async def`: it runs on the worker's thread pool, where the synchronous Django transaction of R0-003's `tenant_context()` works;
+   - starts with `with tenant_scope(inp.ctx):`, so logs and (after R0-003) the database use the workflow's tenant;
+   - reads and writes artifacts with the same `ctx` (`put_artifact(ctx, …)`, `read_artifact(ctx, ref)`), so a reference from another tenant finds nothing;
+   - is idempotent: a side effect takes an idempotency key derived from the workflow ID, never a random value;
+   - checkpoints expensive work: store the result, record a marker, and return the stored reference on a retry;
+   - calls `revalidate(ctx, action)` before any external side effect, because time has passed since the human decided. Until R1-003 it refuses every action not on its allowlist, so add a new action there only after review;
+   - heartbeats and sets a `heartbeat_timeout` when it can run long.
+3. **Workflow.** Add it to `workflows.py` with `@workflow.defn(name="...")`. Call activities by name with `result_type=`. Do not import activities, `os`, `time`, `random`, `uuid` or I/O; use `workflow.now()`, `workflow.uuid4()` and `workflow.wait_condition`. Give every activity a timeout and a retry policy with `maximum_attempts`; raise a non-retryable `ApplicationError` for errors a retry cannot fix. Check at the start that the workflow ID belongs to the input tenant, as `ReferenceWorkflow` does. Use `WAIT_CANCELLATION_COMPLETED` when an activity must clean up on cancel.
+4. **Signals.** A signal is a message, not a permission. Record who sent it (the sender's claim, unverified until R1-003), accept only the first decision, and check authority in an activity before acting.
+5. **Start.** The start helper is the trust boundary: build `ctx` from the authenticated server-side session, never from request data. Build the workflow ID with `client.workflow_id(kind, ctx, business_key)` and start it like `client.start_reference`: conflict policy "use existing", reuse policy "reject duplicate".
+6. **Register.** Add the workflow and activities to `build_worker` in `__main__.py`.
+7. **Tests.**
+   - Unit: call activities directly; check idempotency, the checkpoint and tenant separation.
+   - Integration (`test_integration.py`, needs `make services-up`): happy path, timeout, cancel during wait and during an activity, retry keeps the tenant, worker kill and restart.
+   - Replay: record one history per path through each wait (`PRESENCE_RECORD_HISTORY=1 make test-integration`), with any signal sent after the wait has started, commit them under `tests/histories/`, and replay them in the unit tests. Assert that each history contains the timer, so it cannot silently skip the wait.
+
+## Changing a workflow that may be running
+Read the versioning policy in [Durable workflows and Temporal](workflows-and-temporal.md#versioning-and-worker-deployment). Never edit the command order of a released workflow without `workflow.patched(...)` or a new workflow type, and keep the old replay history passing.
+
+
+---
+
 # FILE: `docs/architecture/modular-monolith.md`
 
 # Modular Monolith Boundaries
@@ -3816,6 +3968,8 @@ Control plane, tenant-generated sites, untrusted workers and GPU inference are s
 
 # Durable Workflows and Temporal
 
+Current as of 2026-11-25. Concrete conventions added by R0-005 ([ADR-0037](../adrs/ADR-0037-temporal-foundation.md)); how-to: [How to write a workflow](how-to-write-a-workflow.md).
+
 ## Principle
 
 Agents do bounded work. Temporal (or the durable workflow layer) owns long waits, retries, schedules and recoverability.
@@ -3843,9 +3997,36 @@ Use workflows for:
 - Support cancellation/revocation.
 - Revalidate authorization and entitlements before delayed side effects.
 
-## Worker upgrades
+## Conventions (R0-005)
 
-Use safe versioned deployments and rollback. Temporal Worker Versioning is treated as a capability to exploit, not a reason to deploy Kubernetes early.
+| Topic | Rule |
+|---|---|
+| Code | `apps/worker/presence_worker`: `workflows.py` (deterministic, never imports activities), `activities.py`, `contracts.py`, `client.py`. |
+| Task queue | `presence-default` until a workload needs its own queue. |
+| Workflow ID | `{kind}/{tenant_id}/{business_key}`; repeated start returns the existing run; a finished ID cannot be reused. |
+| Context | Every input carries `TenantContext` (tenant UUID, profile, trace ID). Activities take the tenant from their input, never from the worker, so a retry on another worker keeps the same tenant. The workflow fails unless its ID was built for that tenant. Start helpers are the trust boundary: they build the context from the authenticated server-side session, never from request data. Temporal has no caller authentication yet; mTLS or namespace authorization comes with R0-009. |
+| Activities | Tenant-scoped activities are plain `def` and run on the worker's thread pool (`activity_executor`), so the synchronous tenant transaction from R0-003's `tenant_context()` can wrap them. |
+| Logs | Each activity logs workflow ID, run ID, activity, attempt, tenant, profile and trace ID. |
+| Payloads | One payload at most 64 KiB, enforced by the shared data converter. Larger data goes to the artifact store; history carries `ArtifactRef` (sha256, size). The store is keyed by tenant, and `read_artifact(ctx, ref)` finds only that tenant's blobs. |
+| Idempotency | A side effect uses a key derived from the workflow ID (for example `{workflow_id}/apply`) and records it once. |
+| Checkpoints | An expensive stage stores its result and a marker keyed by tenant and workflow ID, written atomically; a retry returns the stored reference, and an unreadable marker fails without retrying. |
+| Human waits | `wait_condition` with a timeout; the first decision wins; a signal carries no authority (ADR-0003), and `decided_by` is unverified until the Action Broker (R1-003) checks it; authority is rechecked before the side effect, and `revalidate()` refuses any action not on its allowlist. |
+| Cancellation | Workflows let cancellation propagate; activities that must clean up use `WAIT_CANCELLATION_COMPLETED`. An activity that can run long heartbeats and sets a `heartbeat_timeout`; its cancel test then uses the real activity, not a stand-in. |
+| Local service | `compose.yaml` runs the Temporal development server on `127.0.0.1` only. Production: newest stable server with its own PostgreSQL database (ADR-0033, R0-009). |
+
+## Versioning and worker deployment
+
+A running workflow is replayed by whatever worker picks it up, so workflow code must stay compatible with histories already recorded.
+
+1. A change that does not alter the order or kind of commands (activities, timers, signals awaited) may ship directly.
+2. A change that alters them must use `workflow.patched("<change-id>")` around the new path, or ship as a new workflow type (`Reference` → `ReferenceV2`) while the old type drains. Remove a patch only after no run that started before it remains.
+3. Every workflow has recorded histories in `apps/worker/presence_worker/tests/histories/`, one per path through each wait (the reference has approve, reject, timeout and cancel, each entering the timed wait). The replay test must pass before a worker is deployed (E-081). A new incompatible version adds a new history file; old files stay until their runs are gone.
+4. Deploy: start new workers, check they poll, then stop old workers with a graceful shutdown. Roll back by redeploying the previous worker image; histories created by the new version must still replay on it, which rule 2 guarantees.
+5. Temporal Worker Versioning (build IDs) is a capability to adopt when deployments need it, not a reason to deploy Kubernetes early. Rollout automation is out of scope for R0.
+
+## Outbox design (not built yet)
+
+Business code that must both change tenant data and start a workflow or publish an event writes an `outbox` row in the same database transaction. Columns: `id`, `tenant_id` (RLS, R0-003), `kind`, `payload` (small JSON, references only), `idempotency_key` (unique per tenant), `created_at`, `dispatched_at`. A dispatcher reads undispatched rows with `FOR UPDATE SKIP LOCKED`, starts the workflow using the idempotency key as business key (so a repeated dispatch returns the same run) and sets `dispatched_at`. The table is built by the first task that needs it, after R0-003, because it must be under row-level security.
 
 ## Eventing
 
@@ -7221,11 +7402,13 @@ cp .env.example .env
 ```
 `make bootstrap` installs both lockfiles exactly (`--locked`, `--frozen-lockfile`) and turns on the pre-commit secret scan (`git config core.hooksPath .githooks`).
 
-Edit `.env` and set both `PRESENCE_SECRET_KEY` and `PRESENCE_DB_PASSWORD`, each to its own output of:
+Edit `.env` and set `PRESENCE_SECRET_KEY`, `PRESENCE_DB_PASSWORD`, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`, each to its own output of:
 ```bash
 uv run python -c "import secrets; print(secrets.token_urlsafe(50))"
 ```
 `.env` is ignored by Git. Never commit it.
+
+Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role with `make migrate`. The Makefile passes `PRESENCE_DB_MIGRATOR_PASSWORD` only to `services-up`, `migrate` and `test-integration`; `make dev-core` and any other running process never get it, and Django refuses to start a runtime process that has it. If your PostgreSQL volume predates R0-003, or was migrated before the R0-003 review fixes, reset it with `docker compose down -v` and run `make migrate` again.
 
 ## 3. Check everything
 ```bash
@@ -7834,26 +8017,84 @@ Development agents may produce merge candidates and staging artifacts. They do n
 
 ## Baseline
 
-Shared PostgreSQL with `tenant_id` and Row Level Security.
+Shared PostgreSQL with `tenant_id` and Row Level Security. Do not create a database or schema per tenant.
 
-Do not create a database per tenant initially.
+Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-tenant-context.md). Code: `apps/core/presence_core/tenancy.py`, `apps/core/presence_core/rls_testing.py`, `infra/postgres/roles.sh`.
 
 ## Roles
 
-- migration/owner role: schema ownership, not used by runtime;
-- runtime application role: **must not own tables** and **must not have BYPASSRLS**;
-- read/reporting roles as needed with explicit policies.
+| Role | Used by | Attributes |
+|---|---|---|
+| bootstrap superuser (`POSTGRES_USER`) | `infra/postgres/roles.sh` only | creates the two roles below; Django never connects as it |
+| `presence_migrator` | Django alias `migrator`, defined only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set: `make migrate` and the test runner | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
+| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; only the privileges each table's migration grants it (no TRUNCATE); no TEMP on the database; no CONNECT to the `postgres` database |
 
-Use `FORCE ROW LEVEL SECURITY` where appropriate.
+- **The runtime never holds the owner's credentials.** The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
+- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate` or `test`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
+- A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
+- No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
+- Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
+- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
+
+## Tenant context
+
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
+- `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
+- Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows and every write is rejected (fails closed).
+- Cost: two extra statements per transaction. This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
+- Profile is enforced in the service layer until R1 (ADR-0033).
+
+## FORCE ROW LEVEL SECURITY
+
+FORCE is on for every tenant table, by default and without per-table exceptions. The owner (`presence_migrator`) therefore obeys the policies too, so a data migration must also run inside `tenant_context(..., using="migrator")`. A table that needs an exception needs an ADR.
+
+| Table | RLS | FORCE |
+|---|---|---|
+| `presence_core_rlsfixtureparent` (fixture, R0-003) | on | on |
+| `presence_core_rlsfixturechild` (fixture, R0-003) | on | on |
+
+## Foreign keys and integrity checks
+
+PostgreSQL runs foreign-key checks without row security. A plain `child.parent_id → parent.id` key would accept a child pointing at another tenant's parent, and its error would reveal that the row exists. So:
+
+- the parent gets `UNIQUE (tenant_id, id)`;
+- the child gets the composite key `FOREIGN KEY (tenant_id, parent_id) REFERENCES parent (tenant_id, id)`, added with `RunSQL`; the Django field uses `db_constraint=False`.
+
+Unique constraints have the same property: a unique violation can reveal another tenant's value. Include `tenant_id` in every unique constraint on a tenant table, unless global uniqueness is the point.
+
+The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
+
+## How to add a tenant table
+
+1. Give the model a non-null `tenant_id = models.UUIDField()`.
+2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse. The helper is frozen because applied migrations call it; a new policy shape is a new `protect_tenant_table_v2`.
+3. In the same migration, grant the runtime role only what it needs, for example `GRANT SELECT, INSERT, UPDATE, DELETE ON <table> TO presence_app`. **Append-only tables** (such as the audit log) grant `SELECT, INSERT` only, never `UPDATE` or `DELETE`, and a test asserts `has_table_privilege` is false for both.
+4. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
+5. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
+6. Run all queries inside `tenant_context()`.
+
+`test_every_tenant_table_is_protected` (`unprotected_tenant_tables`) checks every application schema. It fails on any of these:
+
+- a table with a `tenant_id` column that lacks enabled and forced RLS;
+- a table whose policies are not exactly the one permissive `tenant_isolation` policy, with the expected expression, for all commands and roles;
+- any view, materialized view or foreign table with a `tenant_id` column;
+- any SECURITY DEFINER function.
+
+A view that must exist needs `security_invoker` and an ADR.
+
+## Observability
+
+A rejected write raises SQLSTATE 42501. `tenant_context` logs it as `rls_denied` on logger `presence.rls` with `tenant_id` and `sqlstate` (the JSON formatter adds `request_id`), never the row contents. Reads are filtered, not rejected, so they produce no log.
+
+## Caches (E-044)
+
+Any cache shared between requests is keyed by tenant ID (and profile, from R1). A cache key without the tenant is a defect, the same as a missing policy.
 
 ## Tests
 
-Cross-tenant tests cover:
-- SELECT
-- INSERT
-- UPDATE
-- DELETE
-- joins/relationships
+`apps/core/presence_core/tests.py` runs as `presence_app` against real PostgreSQL in CI. Cross-tenant tests cover SELECT, INSERT, UPDATE, DELETE, joins/relationships, missing context, connection reuse and nested contexts, the runtime role's attributes, and detection of an unprotected table. Later modules extend the suite to:
+
 - vector retrieval
 - object metadata
 - browser profiles
@@ -7865,12 +8106,6 @@ Cross-tenant tests cover:
 - exports.
 
 Never rely on an application filter alone.
-
-Review foreign-key/integrity behavior carefully because database integrity operations can behave outside ordinary RLS expectations.
-
-## Context
-
-Set tenant/profile execution context in a transaction-safe manner. Pooling must not leak previous tenant state.
 
 
 ---
@@ -8985,6 +9220,485 @@ Not measured. CI runs on free standard runners (public repository); one run take
 
 ## Docs updated
 `docs/infrastructure/environments.md`, `docs/delivery/testing-strategy.md`, `docs/delivery/worktree-workflow.md`, `docs/delivery/gates.md`, `AGENTS.md`, ADR-0035, `docs/DECISION_REGISTER.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, `apps/core/README.md`, `docs/runbooks/developer-bootstrap.md`, handoff files.
+
+
+---
+
+# FILE: `evidence/R0/R0-003/independent-review.md`
+
+# R0-003 Independent Review
+
+Posted on pull request #4 by an independent Claude Code session on 2026-11-25. It is copied below the line unchanged, except that every heading is one level lower. The fixes are listed in [the report](report.md#review-findings-and-fixes) and [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md).
+
+---
+
+## R0-003 independent security review
+
+- Pull request: #4 (`feat/R0-003-postgres-rls`), head `219e776`
+- Reviewed against: `specs/R0/R0-003-postgres-rls.md`, ADR-0036, `docs/security/database-tenancy-rls.md`, `evidence/R0/R0-003/report.md`
+- Diff: `git diff origin/feat/R0-002-ci-environments...HEAD`, plus the connected code (settings, router, `infra/postgres/roles.sh`, Makefile, compose)
+- Reviewer: an independent Claude Code session (Opus 5.5) that did not write the code. No code was changed. Every mutation below was made in place, tested, then reverted with `git checkout`; the tree is clean.
+- Date: 2026-11-25
+
+### Verdict
+
+**Changes requested. No blocker. One major finding.**
+
+The RLS core is sound. Every tenant table has ENABLE and FORCE. The policy covers all commands with matching USING and WITH CHECK. The tenant context is transaction-scoped, and the code fails closed. The runtime role is not the owner and has no BYPASSRLS. The tests run as the runtime role, and they catch every weakened policy I tried.
+
+The major finding is that the runtime process holds the owner (migrator) credentials. This breaks the spec's rule that the migration role is "never used at runtime". I showed live that one `connections["migrator"]` call in the web process can turn off FORCE and read every tenant's rows. Fix it before merge, or record it as an owner-accepted exception with a deadline, before R0-004 adds request handling. The minor findings can go into follow-up tasks.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `make check` | pass (rc=0) |
+| `make test-integration` | pass (rc=0): 12 tests OK; `makemigrations --check` reports "No changes detected" |
+| `tools/gate_selftest.sh` | pass (rc=0): every gate rejected its seeded violation |
+
+Environment: `.env` built from `.env.example` with `PRESENCE_DB_PORT=15441` and random passwords (`openssl rand -hex 24`); PostgreSQL 18.7 in compose. `.env` is git-ignored and was not committed.
+
+### Mutation testing (do the tests fail when isolation is weakened?)
+
+Each mutation was applied to `apps/core/presence_core/tenancy.py` or `settings.py`, followed by `make test-integration`, then reverted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Policy `USING (true) WITH CHECK (true)` | killed: 11 failures, 3 errors |
+| M2 | `WITH CHECK (true)` only | killed: 5 failures (insert into another tenant, insert with no context, denial logging) |
+| M3 | Fail-open `coalesce(current_tenant, tenant_id)` | killed: 3 failures |
+| M4 | FORCE removed | killed, but only by the detection test and the migration test. The isolation tests still pass because the runtime role is not the owner, as intended. |
+| M5 | RLS not enabled | killed: 14 failures, 3 errors |
+| M6 | `set_config(..., false)` (session scope) | killed: 4 failures (pooled leak, cleared after an error, no context) |
+| M7 | Runtime alias connects as `presence_migrator` | killed by 1 test only (the role-attribute test). FORCE keeps the isolation tests passing even as the owner, so that single test is the only guard. Keep it. |
+
+The suite is effective.
+
+### Live probes (dev database migrated with `--database migrator`)
+
+Good:
+- `presence_app` is NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT. It owns nothing, has no role memberships and has no CREATE on `public`.
+- Both fixture tables have `relrowsecurity = t` and `relforcerowsecurity = t`. `presence_app` has `arwd` only, with no TRUNCATE, REFERENCES or TRIGGER.
+- There are no SECURITY DEFINER functions or views in `public`.
+- `pg_stats` shows `presence_app` 0 rows for the RLS tables, so column statistics do not leak.
+- A malformed tenant value raises a uuid cast error, so it fails closed.
+- `manage.py migrate` without `--database migrator` fails loudly with "permission denied for schema public", so it fails closed.
+- The composite FK `(tenant_id, parent_id)` stops a child row from pointing at another tenant's parent.
+
+Problems (detailed in the findings below):
+- From the runtime Django process, `connections["migrator"]` ran `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` and then `.using("migrator")` read all 51 of tenant B's rows. I rolled this back and confirmed `relforcerowsecurity` is still `t`.
+- A session-level `SET presence.tenant_id = '<B>'` run as `presence_app` outside any transaction persists on the connection: 51 of tenant B's rows were visible with no `tenant_context`.
+- Primary-key existence oracle: tenant A inserting a row with tenant B's UUID gets `duplicate key value violates unique constraint presence_core_rlsfixtureparent_pkey`; a fresh UUID inserts fine.
+- `presence_app` has TEMP on the database and CONNECT to the `postgres` database, both through PUBLIC.
+
+### Findings
+
+#### F1 — MAJOR: the runtime process holds the owner credentials
+
+- **Where:** `apps/core/presence_core/settings.py:35-39`. The `migrator` alias (USER `presence_migrator`, password from `PRESENCE_DB_MIGRATOR_PASSWORD`) is defined in the same settings module the web and worker processes load. Only the router's `allow_migrate` restricts it, and that restricts migrations, not queries.
+- **Spec:** `specs/R0/R0-003-postgres-rls.md` says the migration/owner role is "never used at runtime". ADR-0036 assumes the same split.
+- **Failure scenario:** a stray `.using("migrator")`, a `connections["migrator"]` in a later module, a SQL injection that reaches that alias, or any code-execution bug in the web process gets the schema owner. The owner can run `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, `DROP POLICY`, or simply read every tenant's rows. I demonstrated this live (see the probes above). It also puts the owner password in every runtime environment, its process memory and any crash dump.
+- **Fix:**
+  1. Define the `migrator` alias only for migrate and test jobs. For example, add it only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set, or only in a separate `settings_migrate` module used by `make migrate` and the test runner.
+  2. Never pass `PRESENCE_DB_MIGRATOR_PASSWORD` to the runtime deployment. Say this in `.env.example` and the deployment docs.
+  3. Add a gate that rejects `using("migrator")`, `using('migrator')` and `connections["migrator"]` outside migrations and test helpers.
+  4. Add a startup check that fails when a runtime process (not migrate, not test) has a `migrator` alias configured.
+
+#### F2 — MINOR: a session-level SET leaks across pooled requests
+
+- **Where:** `apps/core/presence_core/tenancy.py:42,52` are correct (`set_config(..., true)`), but nothing stops other code doing the wrong thing. `settings.py:30` sets `CONN_MAX_AGE = 60`, so connections are reused across requests.
+- **Failure scenario:** one raw-SQL `SET presence.tenant_id = ...` or `set_config(..., false)` anywhere in the runtime persists on that connection. Later requests on it with no `tenant_context` see that tenant's rows, so the code fails open instead of closed. I showed live that 51 of tenant B's rows were visible this way.
+- **Fix:** (a) on connection checkout or request start, run `RESET presence.tenant_id`, or assert `current_setting('presence.tenant_id', true)` is empty, for example through middleware or the `connection_created` and request-started signals; (b) add a gate that rejects `SET presence.` and `set_config(` with a non-`true` third argument outside `tenancy.py`; (c) when `tenant_context` is not nested, assert the outer value is empty.
+
+#### F3 — MINOR: the unprotected-table check accepts any policy
+
+- **Where:** `apps/core/presence_core/tenancy.py:84-95` (`unprotected_tenant_tables`), especially line 92 (`nspname = 'public' AND relkind IN ('r','p')`) and line 94 (`EXISTS (SELECT FROM pg_policy ...)`).
+- **Failure scenario:**
+  - A later table with `CREATE POLICY p ON t USING (true)` passes the check.
+  - So does a protected table with an extra PERMISSIVE policy. Permissive policies are ORed, so the extra one widens what each tenant sees.
+  - Tenant data in a materialized view (`m`), a view (`v`), a foreign table (`f`) or another schema is never checked. A materialized view ignores RLS completely.
+- **Fix:**
+  - Compare each table's policies in `pg_policies` (`qual`, `with_check`, `permissive`, `cmd`, `roles`) against the expected `tenant_isolation` expression, and flag any extra policy.
+  - Flag any relkind `m`, `v` or `f`, in any non-system schema, that has a `tenant_id` column.
+  - Also fail on any `prosecdef` function in application schemas.
+
+#### F4 — MINOR: the primary key works as a cross-tenant existence oracle
+
+- **Where:** the fixture models use a globally unique UUID primary key, so the PK constraint is checked against every tenant's rows. `docs/security/database-tenancy-rls.md:45` covers unique constraints but not the primary key.
+- **Failure scenario:** a tenant who can choose IDs on insert (client-supplied UUIDs, imports, sync) can test whether an ID exists in another tenant from the duplicate-key error. This matters once IDs appear in URLs (R0-004 and later).
+- **Fix:** generate IDs on the server only and never accept a client-chosen PK, or map unique violations to a generic error. Add a sentence to the doc next to line 45, or record it as an accepted risk.
+
+#### F5 — MINOR: default privileges are set in an app migration
+
+- **Where:** `apps/core/presence_core/migrations/0001_tenant_rls_fixtures.py:19-23`.
+- **Failure scenarios:**
+  1. Ordering: tables created before this migration runs (`django_migrations`, `django_content_type`) get no runtime grant. The report already lists this as a known gap.
+  2. `migrate presence_core zero` revokes the default grants, so tables created later by other apps silently get none.
+  3. The defaults grant full SELECT/INSERT/UPDATE/DELETE on every future table. That includes append-only tables such as the R0-006 audit log, which must not allow UPDATE or DELETE. Someone has to remember to revoke them each time.
+- **Fix:** set the default privileges in role bootstrap (`infra/postgres/roles.sh`) or in a first migration that every app depends on. Or drop them and grant per table explicitly in the migration that creates each table. Either way, note the append-only exception in the "How to add a tenant table" section of the doc.
+
+#### F6 — MINOR: a historical migration calls the live helper
+
+- **Where:** `0001_tenant_rls_fixtures.py:52-53` call `protect_tenant_table()` from `tenancy.py:62`.
+- **Failure scenario:** a later edit to `protect_tenant_table` (a new policy expression, a FOR clause, a rename) silently changes what migration 0001 does on fresh databases but not on existing ones. Dev, CI and production then drift apart, and `makemigrations --check` cannot detect it.
+- **Fix:** freeze the SQL inside the migration, or treat the helper as versioned (`protect_tenant_table_v1`) and only ever add new versions.
+
+#### F7 — MINOR: RLS denials are only partly observable
+
+- **Where:** `tenancy.py:47`. Only a SQLSTATE 42501 raised inside `tenant_context` is logged as `rls_denied`.
+- **Failure scenario:** denials outside a context are not logged, and nothing counts denials, although the spec's observability section says to "count and log" RLS failures. A read filtered by RLS returns no rows rather than an error, which is expected and cannot be logged.
+- **Fix:** log denials wherever they happen (for example, a database error handler or middleware) and add a counter, or narrow the spec wording in the report.
+
+#### F8 — NIT: PUBLIC grants that the runtime role does not need
+
+- **Where:** role provisioning (`infra/postgres/roles.sh`).
+- **Scenario:** `presence_app` inherits TEMP (it can create temporary tables and `pg_temp` functions) and CONNECT to the `postgres` database from PUBLIC. Neither breaks RLS, but they widen what an attacker who gets SQL access can do.
+- **Fix:** `REVOKE TEMPORARY ON DATABASE presence FROM PUBLIC; REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;` (or the equivalent per database) in provisioning, then grant only what is needed.
+
+#### F9 — NIT: the migrator has CREATEDB in dev and CI
+
+Already listed in the report's known limitations. The test runner needs it. Make sure production provisioning does not copy it.
+
+### Not checked
+
+- Production provisioning and secret delivery, which do not exist yet.
+- Performance of the policy expression on large tables.
+- Behaviour behind a transaction-mode pooler (PgBouncer). Transaction-scoped `set_config` is the right choice for that; it was not tested.
+
+
+---
+
+# FILE: `evidence/R0/R0-003/report.md`
+
+# Implementation Report — R0-003 PostgreSQL Tenancy and Row Level Security
+
+Written 2026-11-25; updated 2026-12-01 after the independent review. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
+
+- Starting commit: `00d2b03` (fix(docs): skip agent worktrees when building the context export), branch based on R0-002; R0-002's worktree secret-scan fix (`f208a1c`) merged in afterwards.
+- Resulting commit: the head of branch `feat/R0-003-postgres-rls`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `5f902b7eebfc43156836b5fd55d7656a67c9f619de1ddb888ae0b3399b099c94` of `specs/R0/R0-003-postgres-rls.md` (revision 2).
+- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, new `apps.py`, `Makefile` (migrator password limited to three targets, new `migrate` target), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
+- Migrations: `presence_core` 0001 — TEMPORARY revoked from PUBLIC, two fixture tables, per-table grants to `presence_app`, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
+- Rollback: revert the branch; locally `docker compose down -v` removes the roles and data.
+
+## What was built
+- Roles `presence_migrator` (owns the schema) and `presence_app` (runtime), created idempotently by `infra/postgres/roles.sh` on `make services-up`.
+- Two Django aliases; `migrator` exists only for migrate and test jobs, a startup check refuses it anywhere else, and a router allows migrations only on it.
+- `tenant_context()`: transaction-scoped `presence.tenant_id`, nested use restores the outer tenant; RLS write denials logged as `rls_denied` with tenant and SQLSTATE only.
+- `protect_tenant_table()`: one migration operation for ENABLE + FORCE + policy, with a reverse.
+- `unprotected_tenant_tables()` and a test that fails on any unprotected tenant table.
+- `TenantIsolationTestCase.assert_crud_isolated()`: reusable SELECT/INSERT/UPDATE/DELETE/no-context checks for later modules.
+
+## Dependencies
+None added.
+
+## Tests
+- After the review fixes (2026-12-01), in this worktree with `PRESENCE_DB_PORT=15451`: `make check` passes; `make test-integration` passes 14 tests; `make scan-secrets` scans 10 commits and finds no leaks; `tools/gate_selftest.sh` reports that all gates reject seeded violations. Mutation check: with the request-start reset disabled, `test_session_level_tenant_is_reset_at_request_start` fails.
+- New tests from the review: the startup check refuses a runtime process with the `migrator` alias and allows migrate and test jobs; the source scan finds no forbidden use in the code and finds each seeded violation; the helper SQL is pinned; the runtime role has no TEMPORARY and cannot connect to `postgres`; a session-level `SET` is reset at request start and refused by `tenant_context`; a wrong policy expression, an extra permissive policy, a view, a materialized view and a SECURITY DEFINER function are each detected.
+- Before the review: `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
+  - role attributes: not superuser, no BYPASSRLS, no CREATEROLE/CREATEDB, owns no relation, not a member of the owner role, no TRUNCATE;
+  - parent and child: cross-tenant SELECT hidden, UPDATE and DELETE affect 0 rows, INSERT into and moving a row to another tenant rejected, other tenant's row unchanged;
+  - no tenant context: zero rows, deletes nothing, insert rejected;
+  - joins and reverse relations show only own rows; a child cannot reference another tenant's parent;
+  - same backend connection used for tenant A then B shows no leak; nested context restores; context cleared after an exception;
+  - every tenant table protected; a seeded table without a policy, and one with a policy but no FORCE, are detected;
+  - migration 0001 reverses and reapplies;
+  - an RLS denial is logged without row contents.
+- `make check` passes (format, lint, mypy strict, unit tests, web build and tests).
+- `python3 tools/ci_run.py`: static, unit, integration, security and protected-paths pass.
+- After merging `f208a1c`, rerun in this worktree: `make check`, `make scan-secrets` (9 commits scanned, no leaks), `make test-integration` (12 tests) and `tools/gate_selftest.sh` (all gates reject seeded violations, including the pre-commit secret scan) all pass.
+- The first commit (`4634b15`) ran the pre-commit hook (no `--no-verify`), but before `f208a1c` the hook's gitleaks scanned nothing in a worktree; its diff was checked for secrets by hand, and `make scan-secrets` now covers it.
+
+## Security checks
+- Isolation is enforced by the database for both roles (FORCE), so the owner role cannot cross tenants by accident either.
+- Foreign-key checks bypass RLS; the composite `(tenant_id, parent_id)` key prevents cross-tenant references and existence probing.
+- Passwords come only from `.env` (generated as the bootstrap runbook says) or per-run generated CI values; none in source, fixtures or logs. `roles.sh` reads them with `\getenv`, not on the command line.
+- PostgreSQL stays bound to 127.0.0.1 (unchanged `compose.yaml`).
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| runtime role is not table owner | yes, tested |
+| runtime role has no BYPASSRLS | yes, tested |
+| tenant A cannot SELECT/INSERT/UPDATE/DELETE tenant B | yes, tested on both tables |
+| pooled connection cannot leak tenant context | yes, same-connection test |
+| missing tenant context fails closed | yes, tested |
+| FORCE RLS used where selected by design | yes, on every tenant table (ADR-0036), tested by detection |
+| RLS helper/test framework reusable | yes, `tenancy.py` and `rls_testing.py`; guide in the design doc |
+| table without a policy detected automatically | yes, tested with a seeded table |
+| isolation holds through joins and relationships | yes, tested |
+
+## Reviewer
+An independent Claude Code session (Opus 5.5) reviewed head `219e776` on 2026-11-25 and requested changes: one major finding, no blocker ([review](independent-review.md)). The fixes below are not yet re-reviewed.
+
+## Review findings and fixes
+| Finding | Fix |
+|---|---|
+| F1 major: runtime holds the owner credentials | The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. `presence_core.apps.check_no_runtime_migrator` refuses to start any other process that has it. `forbidden_db_access` rejects `using("migrator")` / `connections["migrator"]` outside migrations and test helpers. Documented in `.env.example`, the bootstrap runbook and the design doc. |
+| F2: session-level SET leaks | `RESET presence.tenant_id` on open connections at every request start. `tenant_context` refuses a session-level value. The source scan rejects `SET presence.` and `set_config(` outside `tenancy.py`. The reviewer's leak is a test. |
+| F3: any policy accepted | The check requires exactly one permissive `tenant_isolation` policy for all commands and roles with the expected expression. It flags views, materialized views and foreign tables with `tenant_id`, and SECURITY DEFINER functions, in every application schema. |
+| F4: primary key existence oracle | Accepted risk, documented: IDs are generated on the server only; map unique violations to a generic error if client IDs are ever accepted. |
+| F5: default privileges in an app migration | Removed. Grants are per table in the creating migration. Append-only rule in "How to add a tenant table". **R0-006 (PR #6) must grant its audit table explicitly (`SELECT, INSERT` only).** |
+| F6: migration calls the live helper | `protect_tenant_table` declared frozen (v1); `test_protect_tenant_table_is_frozen` pins its SQL. |
+| F7: denials partly observable | Follow-up: log denials outside `tenant_context` and add a counter when metrics infrastructure exists (R0-005 observability). |
+| F8: PUBLIC TEMP and CONNECT | TEMPORARY revoked from PUBLIC in migration 0001; CONNECT on `postgres` limited to the migrator in `roles.sh`. Tested. |
+| F9: CREATEDB in dev/CI | Unchanged; listed below. |
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `presence_migrator` has CREATEDB for test databases; production provisioning must omit it.
+- `django_migrations` and `django_content_type` are not granted to `presence_app`.
+- Migration 0001 changed after first push (before merge): local volumes migrated earlier need `docker compose down -v`.
+- The policy-expression check compares PostgreSQL 18's printed form; a major PostgreSQL upgrade may need the constant updated (the test then fails, it does not pass silently).
+- Foreign tables (`f`) are covered by the check's query but not by a seeded test (needs an FDW extension).
+- `check_no_runtime_migrator` reads `sys.argv`; a future worker entry point must not be named `manage.py test`.
+- F7 observability follow-up above.
+- `.github/workflows/ci.yml` and `Makefile` are protected paths; the pull request needs the owner's label.
+
+## Docs updated
+`docs/security/database-tenancy-rls.md`, ADR-0036, `.env.example`, `evidence/R0/R0-003/independent-review.md`, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/independent-review.md`
+
+# Independent Review — R0-005 Temporal Durable Workflow Foundation (PR #5)
+
+Written 2026-11-25. Reviewer: independent Claude Code session (Claude Opus 5.5, `claude-opus-5-5`); it did not write the change.
+Reviewed head: `b0eade9` on `feat/R0-005-temporal-foundation`, diff against `origin/feat/R0-002-ci-environments`.
+Read: `AGENTS.md`, the R0-005 spec, `evidence/R0/R0-005/report.md`, ADR-0036, the workflow docs, the full diff and all of `apps/worker/presence_worker/`, plus R0-003's `tenancy.py` and ADR on `origin/feat/R0-003-postgres-rls` for the tenant-context hand-off.
+
+## Gates run
+`.env` from `.env.example`, passwords from `openssl rand -hex 24`, `PRESENCE_DB_PORT=15442`, `PRESENCE_TEMPORAL_PORT=15443`.
+
+| Command | Result |
+|---|---|
+| `make check` | pass (worker unit tests: 7, including the replay test) |
+| `make test-integration` | pass (8 worker integration tests, 44 s; Django integration tests pass) |
+| `tools/gate_selftest.sh` | pass, including "scan-staged rejects a seeded credential" in this worktree |
+| `make services-down` | done |
+
+Extra checks:
+- `docker compose ps`: `127.0.0.1:15442->5432`, `127.0.0.1:15443->7233`; nothing else published. The UI is off (`--headless`).
+- The pulled Temporal image's repo digest is `sha256:b228dadf…41225`, matching `compose.yaml`. `temporalio==1.36.1` is pinned in `pyproject.toml` and `uv.lock`. The licences are recorded in ADR-0036 and the report.
+- Every payload in `tests/histories/reference_v1.json` was decoded. All values are synthetic (`tenant-a`, `r50755406`, hashes); none is a secret.
+- `.gitleaksignore` lists exactly the two reviewed `b8cc918` fingerprints, and the file is in `.github/protected-paths`.
+- Replay-test mutation check (each mutation was reverted afterwards):
+
+| Mutation in `workflows.py` | Replay test |
+|---|---|
+| Extra `workflow.sleep(1)` before `prepare_draft` | fails (good) |
+| `datetime.now()` in the workflow | fails (sandbox, good) |
+| Timeout removed from the human wait | **passes** (see M1) |
+| Extra timer in the `timed_out` branch | **passes** (see M1) |
+
+## Findings
+
+### M1 — major — The replay test does not cover the human wait
+`apps/worker/presence_worker/tests/histories/reference_v1.json` (events 1–3) and `tests/test_integration.py:175-188`.
+- **What is wrong:** the only committed history comes from the approve test, which signals right after the start. The signal is recorded before the first workflow task, so `wait_condition` returns at once. No timer is started and none is cancelled.
+- **Failure scenario:** someone edits the wait. They drop or change the timeout, add a timer to the timeout or reject path, or reorder commands after a late signal. `make test` stays green. Workflows already waiting in production (approvals wait up to 7 days) then hit non-determinism errors on the new worker. Two such mutations passed the replay test above. E-081 and the versioning policy rely on this test.
+- **Suggested fix:** record more histories: the signal arriving after the wait has started (timer started, then cancelled), a timeout, a rejection and a cancel during the wait. Replay all of them. Have the test assert that the approve history contains `EVENT_TYPE_TIMER_STARTED`, so the history cannot silently drop back to the shortcut path.
+
+### M2 — major — `tenant_scope` cannot take R0-003's `tenant_context()` as-is
+`apps/worker/presence_worker/activities.py:44-58, 71-95` and `contracts.py:9-21`.
+- **What is wrong:** the report says R0-003 "plugs in the transaction and `set_config` there" and that the interface does not change. But:
+  - Both activities are `async def` and run on the worker's event loop. R0-003's `tenant_context(tenant_id: UUID)` is a synchronous `transaction.atomic` plus a cursor. Django raises `SynchronousOnlyOperation` when the ORM is used from a thread with a running event loop.
+  - `TenantContext.tenant_id` is a free string matching `[A-Za-z0-9._-]{1,64}`, while R0-003 expects a UUID.
+  - The synchronous file I/O in these async activities already blocks the event loop, which Temporal's Python guidance forbids.
+- **Failure scenario:** R0-003 or R1-003 wires `tenant_context` into `tenant_scope` as the shortcut comment says. Every activity then fails at run time. Or a later author works around the error with `sync_to_async` and loses the per-transaction scoping. The current tests cannot catch this, because `tenant_scope` only logs.
+- **Suggested fix:**
+  - Make tenant-scoped activities plain `def` and give the `Worker` an `activity_executor` (a `ThreadPoolExecutor`), so each attempt runs on a thread where Django transactions work.
+  - Type `tenant_id` as `uuid.UUID`, or validate it as a UUID now, to match R0-003.
+  - Update the shortcut comment, the report and `how-to-write-a-workflow.md` to say so.
+
+### M3 — major — The artifact store is shared across tenants, and `read_artifact` checks no tenant
+`apps/worker/presence_worker/activities.py:27-40`; `contracts.py:24-27`.
+- **What is wrong:** blobs live at `var/artifacts/blobs/<sha256>` for every tenant, and `ArtifactRef` carries no tenant. `read_artifact(ref)` returns any blob whose hash is known. Checkpoints and effects are tenant-scoped, but the content is not. The "Checkpoints" and "Payloads" conventions teach later tasks to copy this store.
+- **Failure scenario (indirect resource access, AGENTS.md):** tenant B's workflow or activity input carries an `ArtifactRef` taken from tenant A, through a bug, a replayed input or a crafted start. The activity then reads A's draft under B's context. Deduplication across tenants also tells a caller whether another tenant already stored the same bytes.
+- **Suggested fix:** key blobs by tenant (`blobs/<tenant_id>/<sha256>`) and make `put_artifact` and `read_artifact` take the `TenantContext`. Add a unit test: tenant B reading tenant A's reference fails. When the store moves to the object store or PostgreSQL (R0-009/R1), it keeps the tenant key, under RLS.
+
+### m1 — minor — ADR number clash
+`docs/adrs/ADR-0036-temporal-foundation.md`. `origin/feat/R0-003-postgres-rls` already has `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`. Whichever branch merges second will have two ADR-0036s, and links will be ambiguous. Renumber this one (for example to ADR-0037) and update the report, the workflow docs, `DECISION_REGISTER.md`, `CHANGELOG.md` and the test docstring. Then run `tools/build_docs.py`.
+
+### m2 — minor — `.` and `..` pass the safe-ID check and break path scoping
+`contracts.py:6` and `activities.py:23-24`.
+- **What is wrong:** `[A-Za-z0-9._-]{1,64}` accepts `..`. `_key_path("effects", ctx, k)` then resolves to `var/artifacts/<hash>`, and so does `_key_path("checkpoints", …)`, so checkpoints and effects share a directory.
+- **Failure scenario:** tenant `..` with `request_key="apply"`. The checkpoint key `{wf_id}/apply` equals the effect's idempotency key, so `apply_effect` finds the file already there. It returns `first_time=False` and the effect is silently never applied. The report presents this regex as the path-safety control.
+- **Suggested fix:** require a UUID (this also fixes part of M2), or reject IDs that start with `.`. Add `"."` and `".."` to `test_tenant_context_rejects_unsafe_ids`.
+
+### m3 — minor — Workflow input carries the tenant, and nothing binds it to the caller or the workflow ID
+`client.py:47-60` and `workflows.py:35-58`.
+- **What already works:** the context fails closed when missing. It is a required field, validated, and a decode error fails the task.
+- **What is missing:**
+  - Any process that can reach the Temporal frontend can start a run with any `tenant_id` and signal any run. Temporal has no auth here, and inside the compose network port 7233 listens on all interfaces, so other containers can reach it.
+  - The workflow does not check that `inp.ctx.tenant_id` matches the tenant segment of its own workflow ID.
+  - `Decision.decided_by` is a string the caller claims, yet the guide says "Record who sent it".
+- **Failure scenario:** a later start path builds `TenantContext` from request data instead of the authenticated session. Activities then act for the named tenant with no second check.
+- **Suggested fix:**
+  - In the workflow, assert that `workflow.info().workflow_id` has the form `{kind}/{inp.ctx.tenant_id}/…`.
+  - Document that `start_*` helpers are the trust boundary and must derive `ctx` from the authenticated server-side session.
+  - Say that `decided_by` is unverified until the Action Broker checks it.
+  - Note mTLS or namespace authorization for R0-009.
+
+### m4 — minor — The checkpoint marker is written non-atomically, and retries are unbounded
+`activities.py:76-79` and `workflows.py:37-42`.
+- **What is wrong:** `marker.write_text(...)` can leave truncated JSON if the worker dies mid-write. `prepare_draft` has no `retry_policy`, so the default applies: unlimited attempts.
+- **Failure scenario:** every later attempt fails in `json.loads` and retries forever. The workflow is stuck and the logs fill up.
+- **Suggested fix:**
+  - Write the marker with tmp-plus-`replace`, as `put_artifact` already does.
+  - Give `prepare_draft` an explicit retry policy with `maximum_attempts`, and mark decode errors non-retryable, as the guide's "timeout and a retry policy" rule says.
+
+### m5 — minor — The real activities do not heartbeat, and the cancel test uses a substitute
+`workflows.py:51-57` and `tests/test_integration.py:214-236`.
+- **What is wrong:** `apply_effect` uses `WAIT_CANCELLATION_COMPLETED` but never heartbeats, so a cancel cannot reach it until it finishes. The test proves cancellation only for a heartbeating stand-in. Neither activity sets a `heartbeat_timeout`.
+- **Failure scenario:** once `prepare_draft` becomes a real model call, a worker killed mid-stage is detected only after `start_to_close` (5 min).
+- **Suggested fix:** when an activity can run long, heartbeat in it and set a `heartbeat_timeout`. Say in the guide that the cancel test must use the real activity once it can block.
+
+### m6 — minor — `revalidate()` fails open
+`activities.py:61-63`. It is documented as a shortcut until R1-003, and the reference effect is harmless. But the guide tells later tasks to call it "before any external side effect", and today it allows every action.
+- **Failure scenario:** a workflow added before R1-003 copies the pattern and performs a real side effect with no authority check.
+- **Suggested fix:** allow only `"reference.apply"` and raise for any other action, so copied code fails closed until the Action Broker lands.
+
+### n1 — nit — The recorded history includes the developer's hostname
+`tests/histories/reference_v1.json` holds the worker identity `949532@pop-os` in a public repository. Set `identity="test-worker"` on test workers before re-recording (M1 needs a re-record anyway).
+
+### n2 — nit — The retry test does not change workers
+`tests/test_integration.py:238-253` retries on the same in-process worker. The test is still valid, because the context comes from the input. The report's wording "after a retry on another worker" claims slightly more than the test shows.
+
+## Checklist summary
+| Area | Result |
+|---|---|
+| Determinism | No wall clock, randomness or I/O in workflow code; the sandbox and replay catch obvious changes. Replay coverage of the wait is missing (M1). |
+| Idempotency | Workflow ID policy and the effect record with `O_EXCL` are correct. Edge cases: m2, m4. |
+| Large payloads | 64 KiB codec on client and worker; the history-size test passes; references only. |
+| Tenant context | Typed, required and fails closed when missing. Not bound to the caller (m3), not UUID-compatible with R0-003, and async activities cannot host the DB scope (M2). The artifact store is not tenant-scoped (M3). |
+| Exposure | 127.0.0.1 only; UI off; verified. |
+| Secrets | None in inputs, history or logs (history decoded). |
+| Dependencies and pins | Image pinned by digest (verified), SDK pinned and its cooldown explained, licences recorded. |
+| Tests | Deterministic and passed on first run. Integration tests use real one- or two-second timeouts and take about 45 s; no flakiness seen in one run. |
+| Allowlist | Exactly the two reviewed fingerprints; protected path. |
+
+## Verdict
+**Changes requested.** No blockers. Three major findings (M1 replay coverage of the human wait, M2 async activities incompatible with R0-003's tenant context, M3 cross-tenant artifact store) should be fixed before merge, because later workflows will copy these conventions. All gates pass. The minor findings and nits can be fixed in the same repair pass. m1 (the ADR-0036 clash) must be settled before whichever of R0-003 and R0-005 merges second.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/report.md`
+
+# Implementation Report — R0-005 Temporal Durable Workflow Foundation
+
+Written 2026-11-25. Spec: [R0-005](../../../specs/R0/R0-005-temporal-foundation.md). Decisions: [ADR-0037](../../../docs/adrs/ADR-0037-temporal-foundation.md).
+
+- Starting commit: `1f5d8a4` (docs(R0-002): record public repository and branch protection on main), on branch `feat/R0-002-ci-environments`.
+- Resulting commit: the head of branch `feat/R0-005-temporal-foundation`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; operator away. No controller yet (R0-011).
+- Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
+- Task/spec hash: sha256 `25be7fc4987814afb96b70652643026e0fc26cd628d7cedad88f2eab018ced95` of `specs/R0/R0-005-temporal-foundation.md`.
+- Changed files: `apps/worker/presence_worker/` (new), `apps/worker/README.md`, `compose.yaml`, `Makefile`, `pyproject.toml`, `uv.lock`, `.env.example`, `.gitignore`, docs listed below.
+- Migrations: none. The development server keeps history in memory.
+- Rollback: revert the branch; `docker compose rm -sf temporal`. No business data.
+
+## Versions (checked against official sources on 2026-11-25)
+Sources: PyPI JSON API, GitHub releases of `temporalio/temporal`, `temporalio/cli` and `temporalio/sdk-python`, Docker Hub.
+
+| Item | Pinned | Rule applied |
+|---|---|---|
+| `temporalio` (Python SDK) | 1.36.1 | 1.37.0 released 2026-11-24, under one day old: cooldown (ADR-0034). abi3 wheels work on Python 3.15.2. |
+| Temporal CLI image (dev server) | `temporalio/temporal:1.10.1`, digest `sha256:b228dadf…41225` | newest CLI release (2026-11-13). |
+| Temporal server (production) | not deployed here | newest stable is v1.32.2 (2026-11-02); R0-009 deploys it with PostgreSQL. |
+
+## Dependencies (review)
+`uv audit` reports no known vulnerabilities across 25 packages on 2026-11-25. No duplication: there is no other workflow engine or protobuf library in the repository.
+
+| Dependency | Licence | Maintenance | Why needed / duplication |
+|---|---|---|---|
+| temporalio 1.36.1 | MIT | official Temporal SDK; frequent releases (latest 2026-11-24) | workflow engine client and worker (ADR-0005, ADR-0033) |
+| nexus-rpc 1.5.0 (transitive) | MIT | Temporal project | required by the SDK |
+| protobuf 7.36.2 (transitive) | BSD-3-Clause | Google | wire format used by the SDK |
+| types-protobuf (transitive) | Apache-2.0 | typeshed | type stubs |
+| typing-extensions 4.16.0 (transitive) | PSF-2.0 | Python core developers | typing backports |
+| Temporal CLI container (not a package) | MIT | Temporal project | development and CI server only |
+
+## Tests
+- `make check` passes: format, lint, mypy strict (now includes `apps/worker`), Django and web tests, and 12 worker unit tests: one effect per idempotency key, checkpointed stage not recomputed, tenants do not share effect records, tenant B cannot read tenant A's artifact reference, an unreadable checkpoint fails without retry, `revalidate()` refuses unknown actions, oversized payload rejected, unsafe IDs (including `.`, `..` and a non-UUID tenant) rejected, workflow module does not import activities, **replay of four committed histories** (`tests/histories/reference_v1_{approve,reject,timeout,cancel}.json`), a check that each history entered the timed wait (`EVENT_TYPE_TIMER_STARTED`; approve also has the timer cancelled, timeout has it fired), and a check that the histories carry only the fixed test identities.
+- `make test-integration` passes (9 worker integration tests against the compose server, about 45 s): approve with the signal sent after the wait has started (history under 64 KiB while the draft is above it, history replays), duplicate start returns the same run then a rejection, human-wait timeout, cancel during the human wait (each of these four replays its history and records it with `PRESENCE_RECORD_HISTORY=1`), a workflow whose ID names another tenant fails with `TenantMismatch`, cancel during the activity (activity sees the cancel and cleans up), retry keeps the same tenant context (attempts 1 and 2 on the same worker both see the workflow's tenant; the context comes from the input, so a different worker would see the same), oversized start rejected, worker killed and restarted.
+- **Recovery test for R0-010** (`test_killed_worker_resumes_without_repeating_checkpoint`): a worker process (`python -m presence_worker`) completed `prepare_draft`, then was killed with SIGKILL while the workflow waited for a human decision. A new worker process started, the decision was signalled, and the workflow completed. History shows `prepare_draft` and `apply_effect` each scheduled exactly once. Result: pass, 2026-11-25; again on 2026-12-01 after the review repair.
+- Review repair, 2026-12-01: `make check`, `make test-integration`, `make scan-secrets` and `tools/gate_selftest.sh` pass (ports 15452 and 15453; `make services-down` afterwards). Replay mutation check: removing the wait's timeout, adding a timer on the timeout path, on the reject path, or before the effect each makes the replay test fail. `tools/ci_run.py` was not rerun after the repair.
+- Earlier: `python3 tools/ci_run.py`, `make scan-secrets` and `tools/gate_selftest.sh`: pass, apart from the protected-paths stage, which needs the owner's label. The first run of this task hit a worktree gap: `make scan-staged` scanned 0 commits and exited 0, so the pre-commit hook ran on every commit but checked nothing. The R0-002 fix (f208a1c, mounting the shared `.git` directory) was merged into this branch, and the self-test now rejects a seeded credential here too.
+
+## Security checks
+- Temporal binds only to `127.0.0.1` (`PRESENCE_TEMPORAL_PORT`, default 17233); the web UI is off.
+- Payloads above 64 KiB are rejected by the shared codec; the integration test checks that a larger draft stays out of history.
+- Signals carry no authority: the decision is recorded and `revalidate()` runs before the effect (ADR-0003).
+- `TenantContext.tenant_id` is a `UUID`, matching R0-003's `tenant_context(UUID)`; profile and trace IDs match `[A-Za-z0-9._-]`, 1 to 64 characters, with no leading dot, so `.` and `..` are rejected.
+- Artifact blobs are stored per tenant (`blobs/<tenant_id>/<sha256>`); `put_artifact` and `read_artifact` take the `TenantContext`, so a reference from another tenant finds nothing.
+- The workflow fails (`TenantMismatch`) unless its ID was built for the input tenant. `start_*` helpers are the trust boundary and must build the context from the authenticated session; `Decision.decided_by` is unverified until R1-003; Temporal caller authentication (mTLS or namespace authorization) is for R0-009.
+- No secret in source, history or fixtures. After the R0-002 fix, `make scan-secrets` flagged two `generic-api-key` matches in commit b8cc918, lines 22 and 132 of `tests/histories/reference_v1.json`. Both are base64 Temporal payloads that decode to a synthetic `request_key` (a uuid4 hex the integration test generated), not a credential. c6e7c94 had already re-recorded the history with a short, low-entropy key. Because b8cc918 stays in branch history, `.gitleaksignore` lists exactly those two fingerprints with the reason. The gitleaks rules are unchanged, and `.gitleaksignore` is now in `.github/protected-paths`.
+- The SDK time-skipping server is not used because it downloads an unpinned binary (ADR-0037).
+
+## Acceptance criteria
+| Criterion | Evidence |
+|---|---|
+| workflow/activity packages separated | `workflows.py` calls activities by name; unit test checks it imports no activity code |
+| deterministic workflow test | replay unit test on four committed histories covering the timed human wait; integration tests replay fresh histories |
+| idempotent activity example | `apply_effect` with key `{workflow_id}/apply`; unit test |
+| cancellation | two integration tests (during wait, during activity) |
+| checkpoint/artifact-reference pattern | `prepare_draft` stores the draft by sha256 and returns `ArtifactRef`; unit and restart tests |
+| versioning/deployment policy documented | `docs/architecture/workflows-and-temporal.md` |
+| large payload not stored in history | codec limit, unit and integration tests |
+| worker killed mid-workflow resumes (R0-010) | recovery test above |
+| tenant context matches after retry | integration retry test |
+
+## Cost/resource budget
+Development server baseline on 2026-11-25, idle after the test run: about 134 MiB memory (`docker stats`), image 180 MB, no volume (history in memory). Production with PostgreSQL will need more; R0-009 should measure there.
+
+## Reviewer
+Independent review on 2026-11-25: [independent-review.md](independent-review.md), changes requested (M1–M3, m1–m6, n1–n2). Repaired on 2026-12-01:
+
+| Finding | Fix |
+|---|---|
+| M1 replay misses the wait | four histories (approve after the wait started, reject, timeout, cancel during the wait); unit test asserts `TIMER_STARTED` in each |
+| M2 async activities vs R0-003 | tenant-scoped activities are plain `def` on a `ThreadPoolExecutor` (`build_worker`); `tenant_id` is a `UUID` |
+| M3 shared artifact store | blobs keyed by tenant; `put_artifact`/`read_artifact` take `ctx`; cross-tenant read test |
+| m1 ADR clash | renumbered to ADR-0037 |
+| m2 `.` and `..` | tenant is a UUID; other IDs reject a leading dot; tests added |
+| m3 tenant not bound | workflow checks its ID against the input tenant; trust boundary, `decided_by` and R0-009 auth documented |
+| m4 marker and retries | atomic marker write; `prepare_draft` retry policy with `maximum_attempts=5`; unreadable marker is non-retryable |
+| m5 heartbeats | follow-up (below); rule added to the guide |
+| m6 `revalidate()` fails open | allowlist of `reference.apply` only; anything else is refused, non-retryable |
+| n1 hostname in history | test client and worker use fixed identities; unit test checks |
+| n2 retry wording | wording fixed |
+
+The owner should review the pull request; it touches protected paths (`compose.yaml`, `Makefile`, `.github/protected-paths`, `.gitleaksignore`), which need the owner's label.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage. No paid service used.
+
+## Shortcuts (marked `shortcut:` in code)
+- `tenant_scope()` only logs the tenant. R0-003 is merged (2026-12-01), but wiring `presence_core.tenancy` into the worker is not small: the worker has no Django setup, no activity touches the database yet (the artifact store is files), and the server-free unit tests would then need PostgreSQL. Follow-up for the first activity that uses tenant tables: call `django.setup()` in `presence_worker.__main__`, and in `tenant_scope()` call `reset_tenant_setting()` (requested by the R0-003 reviewer) and wrap the `yield` in `with tenant_context(ctx.tenant_id):`. Activities are already synchronous and on a thread pool, and `tenant_id` is a `UUID`, so the interface does not change.
+- `revalidate()` allows only `reference.apply` until the Action Broker (R1-003).
+- Artifacts and effect records are local files under `var/`; object store and PostgreSQL in R0-009/R1.
+- Worker logs are plain text with the correlation fields; JSON logs and OpenTelemetry in R0-006.
+- Outbox: design only (in the workflows doc); R0-003's row-level security now exists, and the table is built by the first task that needs it.
+
+## Known limitations
+- Metrics from the spec's Observability section (queue backlog, failures and retries, workflow duration) and spans are not built; R0-006 owns telemetry.
+- Follow-up (review m5): the real activities do not heartbeat and set no `heartbeat_timeout`, and the cancel-during-activity test uses a heartbeating stand-in. Add both when an activity can run long (for example a real model call in `prepare_draft`).
+- `temporalio` 1.37.0 was skipped for the cooldown; upgrade in a later change.
+- Integration tests use real one- or two-second timeouts and take about 45 s.
+- Fixed: `make scan-staged` silently passed inside Git worktrees. The R0-002 fix f208a1c is merged here (see Tests).
+
+## Docs updated
+`docs/architecture/workflows-and-temporal.md`, new `docs/architecture/how-to-write-a-workflow.md`, `apps/worker/README.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, ADR-0037; compiled exports rebuilt with `tools/build_docs.py`.
 
 
 ---

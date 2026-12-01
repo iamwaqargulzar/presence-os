@@ -1,10 +1,20 @@
 import json
 import logging
+import os
+import tempfile
+from pathlib import Path
 
-from django.db import connection
-from django.test import SimpleTestCase, TestCase, tag
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management import call_command
+from django.db import DatabaseError, connections, transaction
+from django.test import SimpleTestCase, tag
 
+from presence_core.apps import check_no_runtime_migrator
+from presence_core.models import RlsFixtureChild, RlsFixtureParent
 from presence_core.observability import JsonFormatter
+from presence_core.rls_testing import TENANT_A, TENANT_B, TenantIsolationTestCase, forbidden_db_access
+from presence_core.tenancy import current_tenant_id, protect_tenant_table, tenant_context, unprotected_tenant_tables
 
 
 class HealthTests(SimpleTestCase):
@@ -43,11 +53,228 @@ class RequestIdTests(SimpleTestCase):
         self.assertEqual(json.loads(out)["msg"], "a\nb")
 
 
+class MigratorSeparationTests(SimpleTestCase):
+    """The owner role is for migrate and test jobs only (R0-003 review F1)."""
+
+    def test_runtime_process_with_migrator_alias_refuses_to_start(self) -> None:
+        dbs: dict[str, object] = {"default": {}, "migrator": {}}
+        for argv in (["gunicorn", "presence_core.wsgi"], ["manage.py", "runserver"], ["manage.py", "shell"], []):
+            with self.subTest(argv=argv), self.assertRaises(ImproperlyConfigured):
+                check_no_runtime_migrator(dbs, argv)
+
+    def test_migrate_and_test_jobs_may_hold_the_migrator_alias(self) -> None:
+        for argv in (["manage.py", "migrate"], ["/repo/apps/core/manage.py", "test"], ["manage.py", "makemigrations"]):
+            check_no_runtime_migrator({"default": {}, "migrator": {}}, argv)
+        check_no_runtime_migrator({"default": {}}, ["gunicorn"])
+
+    def test_alias_exists_only_when_the_migrator_password_is_set(self) -> None:
+        # `make test` never receives the password, so there the alias is absent.
+        self.assertEqual("migrator" in settings.DATABASES, bool(os.environ.get("PRESENCE_DB_MIGRATOR_PASSWORD")))
+
+    def test_no_runtime_code_uses_the_migrator_or_sets_the_tenant(self) -> None:
+        self.assertEqual(forbidden_db_access(Path(__file__).resolve().parents[1]), [])
+
+    def test_scan_detects_seeded_violations(self) -> None:
+        bad = {
+            "a.py": 'Model.objects.using("migrator").all()',
+            "b.py": "f(using='migrator')",
+            "c.py": 'connections["migrator"].cursor()',
+            "d.py": 'cursor.execute("SET presence.tenant_id = %s", [x])',
+            "e.py": "cursor.execute(\"SELECT set_config('presence.tenant_id', %s, false)\", [x])",
+        }
+        allowed = {"migrations/0002_x.py": 'connections["migrator"]', "tests.py": 'using("migrator")'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in {**bad, **allowed, "tenancy.py": "set_config(x)"}.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text)
+            self.assertEqual(forbidden_db_access(root), sorted(bad))
+
+
+class ProtectTenantTableTests(SimpleTestCase):
+    def test_protect_tenant_table_is_frozen(self) -> None:
+        # Applied migrations call this helper; a change here would make fresh and existing databases differ (F6).
+        expr = "NULLIF(current_setting('presence.tenant_id', true), '')::uuid"
+        self.assertEqual(
+            protect_tenant_table("t").sql,
+            [
+                "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
+                "ALTER TABLE t FORCE ROW LEVEL SECURITY",
+                f"CREATE POLICY tenant_isolation ON t USING (tenant_id = {expr}) WITH CHECK (tenant_id = {expr})",
+            ],
+        )
+
+
 @tag("integration")
-class DatabaseTests(TestCase):
+class DatabaseTests(SimpleTestCase):
+    databases = {"migrator"}
+
     def test_migrations_ran_from_empty_on_the_test_database(self) -> None:
-        self.assertTrue(connection.settings_dict["NAME"].startswith("test_"))
-        with connection.cursor() as cursor:
+        migrator = connections["migrator"]
+        self.assertTrue(migrator.settings_dict["NAME"].startswith("test_"))
+        with migrator.cursor() as cursor:
             cursor.execute("SELECT count(*) FROM django_migrations WHERE app = 'contenttypes'")
             (applied,) = cursor.fetchone()
         self.assertGreater(applied, 0)
+
+    def test_presence_core_migrations_reverse_and_reapply(self) -> None:
+        call_command("migrate", "presence_core", "zero", database="migrator", verbosity=0)
+        self.assertEqual(unprotected_tenant_tables("migrator"), [])
+        call_command("migrate", "presence_core", database="migrator", verbosity=0)
+        self.assertEqual(unprotected_tenant_tables("migrator"), [])
+
+
+@tag("integration")
+class RuntimeRoleTests(TenantIsolationTestCase):
+    def query(self, sql: str) -> object:
+        with connections["default"].cursor() as cursor:
+            cursor.execute(sql)
+            return cursor.fetchone()[0]
+
+    def test_runtime_role_is_least_privileged(self) -> None:
+        self.assertEqual(self.query("SELECT current_user"), "presence_app")
+        self.assertEqual(
+            self.query(
+                "SELECT (rolsuper, rolbypassrls, rolcreaterole, rolcreatedb) FROM pg_roles WHERE rolname = current_user"
+            ),
+            ("f", "f", "f", "f"),
+        )
+        self.assertEqual(self.query("SELECT count(*) FROM pg_class WHERE relowner = 'presence_app'::regrole"), 0)
+        self.assertFalse(self.query("SELECT pg_has_role('presence_app', 'presence_migrator', 'MEMBER')"))
+        self.assertFalse(self.query("SELECT has_table_privilege('presence_core_rlsfixtureparent', 'TRUNCATE')"))
+        self.assertFalse(self.query("SELECT has_database_privilege(current_database(), 'TEMPORARY')"))
+        self.assertFalse(self.query("SELECT has_database_privilege('postgres', 'CONNECT')"))
+
+    def test_every_tenant_table_is_protected(self) -> None:
+        self.assertEqual(unprotected_tenant_tables(), [])
+
+
+@tag("integration")
+class UnprotectedTableDetectionTests(SimpleTestCase):
+    databases = {"migrator"}
+
+    def run_sql(self, *statements: str) -> None:
+        with connections["migrator"].cursor() as cursor:
+            for sql in statements:
+                cursor.execute(sql)
+
+    def test_seeded_unprotected_table_is_detected(self) -> None:
+        self.run_sql("CREATE TABLE rls_unprotected_probe (id int, tenant_id uuid)")
+        try:
+            self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
+            # Enabled and forced, but the policy is not the tenant policy.
+            self.run_sql(
+                "ALTER TABLE rls_unprotected_probe ENABLE ROW LEVEL SECURITY",
+                "ALTER TABLE rls_unprotected_probe FORCE ROW LEVEL SECURITY",
+                "CREATE POLICY tenant_isolation ON rls_unprotected_probe USING (true)",
+            )
+            self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
+            self.run_sql("DROP POLICY tenant_isolation ON rls_unprotected_probe")
+            self.run_sql(str(protect_tenant_table("rls_unprotected_probe").sql[2]))
+            self.assertEqual(unprotected_tenant_tables("migrator"), [])
+            # An extra permissive policy is ORed with the tenant policy and widens access.
+            self.run_sql("CREATE POLICY extra ON rls_unprotected_probe FOR SELECT USING (true)")
+            self.assertEqual(unprotected_tenant_tables("migrator"), ["rls_unprotected_probe"])
+        finally:
+            self.run_sql("DROP TABLE rls_unprotected_probe")
+
+    def test_views_and_security_definer_functions_are_detected(self) -> None:
+        self.run_sql(
+            "CREATE VIEW rls_probe_view AS SELECT tenant_id FROM presence_core_rlsfixtureparent",
+            "CREATE MATERIALIZED VIEW rls_probe_matview AS SELECT tenant_id FROM presence_core_rlsfixtureparent",
+            "CREATE FUNCTION rls_probe_definer() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+        )
+        try:
+            self.assertEqual(
+                unprotected_tenant_tables("migrator"), ["rls_probe_definer()", "rls_probe_matview", "rls_probe_view"]
+            )
+        finally:
+            self.run_sql(
+                "DROP VIEW rls_probe_view",
+                "DROP MATERIALIZED VIEW rls_probe_matview",
+                "DROP FUNCTION rls_probe_definer()",
+            )
+
+
+@tag("integration")
+class TenantIsolationTests(TenantIsolationTestCase):
+    tenant_tables = ("presence_core_rlsfixturechild", "presence_core_rlsfixtureparent")
+
+    def test_parent_crud_is_isolated(self) -> None:
+        self.assert_crud_isolated(RlsFixtureParent, lambda tenant: {"name": f"p-{tenant}"})
+
+    def test_child_crud_is_isolated(self) -> None:
+        parents = {t: self.seed(t, RlsFixtureParent, name="p") for t in (TENANT_A, TENANT_B)}
+        self.assert_crud_isolated(RlsFixtureChild, lambda tenant: {"parent_id": parents[tenant].pk, "note": "c"})
+
+    def test_joins_show_only_own_rows(self) -> None:
+        own = self.seed(TENANT_A, RlsFixtureParent, name="own")
+        other = self.seed(TENANT_B, RlsFixtureParent, name="other")
+        self.seed(TENANT_A, RlsFixtureChild, parent_id=own.pk, note="own")
+        self.seed(TENANT_B, RlsFixtureChild, parent_id=other.pk, note="other")
+        with tenant_context(TENANT_A):
+            rows = list(RlsFixtureChild.objects.select_related("parent").values_list("note", "parent__name"))
+            self.assertEqual(rows, [("own", "own")])
+            self.assertEqual(list(RlsFixtureParent.objects.filter(rlsfixturechild__note="other")), [])
+            self.assertEqual(RlsFixtureChild.objects.filter(parent_id=other.pk).count(), 0)
+
+    def test_child_cannot_reference_other_tenants_parent(self) -> None:
+        other = self.seed(TENANT_B, RlsFixtureParent, name="other")
+        with self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+            RlsFixtureChild.objects.create(tenant_id=TENANT_A, parent_id=other.pk, note="probe")
+
+    def test_reused_connection_does_not_leak_tenant(self) -> None:
+        self.seed(TENANT_A, RlsFixtureParent, name="a")
+        self.seed(TENANT_B, RlsFixtureParent, name="b")
+        conn = connections["default"]
+        with tenant_context(TENANT_A):
+            pid = self.backend_pid()
+            self.assertEqual(list(RlsFixtureParent.objects.values_list("name", flat=True)), ["a"])
+        self.assertIsNone(current_tenant_id())
+        self.assertEqual(RlsFixtureParent.objects.count(), 0)
+        with tenant_context(TENANT_B):
+            self.assertEqual(self.backend_pid(), pid, "expected the same server connection")
+            self.assertEqual(list(RlsFixtureParent.objects.values_list("name", flat=True)), ["b"])
+            with tenant_context(TENANT_A):  # nested context restores the outer tenant
+                self.assertEqual(current_tenant_id(), TENANT_A)
+            self.assertEqual(current_tenant_id(), TENANT_B)
+        self.assertIsNone(current_tenant_id())
+        self.assertTrue(conn.is_usable())
+
+    def test_context_cleared_after_error(self) -> None:
+        with self.assertRaises(RuntimeError), tenant_context(TENANT_A):
+            raise RuntimeError("boom")
+        self.assertIsNone(current_tenant_id())
+        with transaction.atomic():  # a plain transaction on the same connection has no tenant either
+            self.assertIsNone(current_tenant_id())
+            self.assertEqual(RlsFixtureParent.objects.count(), 0)
+
+    def test_session_level_tenant_is_reset_at_request_start(self) -> None:
+        # The reviewer's leak: a session-level SET outlives its request on a reused connection (F2).
+        self.seed(TENANT_B, RlsFixtureParent, name="b")
+        conn = connections["default"]
+        with conn.cursor() as cursor:
+            cursor.execute(f"SET presence.tenant_id = '{TENANT_B}'")
+        try:
+            self.assertEqual(RlsFixtureParent.objects.count(), 1)  # the leak is real without the reset
+            with self.assertRaises(RuntimeError), tenant_context(TENANT_A):
+                pass  # tenant_context refuses to run on top of a session-level tenant
+            self.assertEqual(self.client.get("/healthz").status_code, 200)
+            self.assertIsNone(current_tenant_id())
+            self.assertEqual(RlsFixtureParent.objects.count(), 0)
+        finally:
+            with conn.cursor() as cursor:
+                cursor.execute("RESET presence.tenant_id")
+
+    def test_rls_denial_is_logged_without_row_data(self) -> None:
+        with self.assertLogs("presence.rls", level="WARNING") as logs, self.assertRaises(DatabaseError):
+            with tenant_context(TENANT_A):
+                RlsFixtureParent.objects.create(tenant_id=TENANT_B, name="secret-row-content")
+        record = logs.records[0]
+        self.assertEqual(record.fields, {"tenant_id": str(TENANT_A), "sqlstate": "42501"})  # type: ignore[attr-defined]
+        self.assertNotIn("secret-row-content", JsonFormatter().format(record))
+
+    def backend_pid(self) -> int:
+        with connections["default"].cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            return int(cursor.fetchone()[0])
