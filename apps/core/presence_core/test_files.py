@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import UUID
 
-from django.db import connections
+from django.db import DatabaseError, connections
 from django.test import SimpleTestCase, tag
 
 from presence_core import files
@@ -236,6 +236,33 @@ class FilePipelineTests(TenantIsolationTestCase):
                 read(TENANT_B, file_id, self.store)
         with self.assertRaises(FileObject.DoesNotExist):
             process(TENANT_B, file_id, self.store, FakeScanner(), ACTOR)
+
+    def test_runtime_role_cannot_forge_file_state(self) -> None:
+        file_id = submit(TENANT_A, "a.txt", "text/plain", b"hello", self.store, ACTOR)
+        objects = FileObject.objects.filter(pk=file_id)
+        forged: dict[str, dict[str, Any]] = {
+            "skip to available": {"state": FileState.AVAILABLE},
+            "skip a step": {"state": FileState.LIMITS_CHECKED},
+            "go back": {"state": FileState.UPLOADED},
+            "reject without reason": {"state": FileState.REJECTED},
+            "validate without type": {"state": FileState.TYPE_VALIDATED},
+            "evidence without step": {"scan_version": "forged"},
+            "change hash": {"sha256": "0" * 64},
+            "change size": {"size": 1},
+            "change name": {"declared_name": "b.txt"},
+            "move tenant": {"tenant_id": TENANT_B},
+        }
+        for case, fields in forged.items():
+            with self.subTest(case), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+                objects.update(**fields)
+        with self.subTest("insert as available"), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+            FileObject.objects.create(
+                tenant_id=TENANT_A, declared_name="a", declared_type="text/plain", size=1, sha256="0", state="available"
+            )
+        self.assertEqual(self.state(file_id), (FileState.QUARANTINED, ""))
+        self.assertEqual(process(TENANT_A, file_id, self.store, FakeScanner(), ACTOR), FileState.AVAILABLE)
+        with self.subTest("leave available"), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+            objects.update(state=FileState.REJECTED, rejection_reason="x")
 
     def test_file_table_isolation(self) -> None:
         self.assert_crud_isolated(

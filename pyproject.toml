@@ -29,9 +29,10 @@ src = ["apps/core"]
 select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests.py" = ["S"]
-"**/tests/*.py" = ["S"]
-"**/test_*.py" = ["S"]
+# Tests keep every security rule except seeded randomness and SQL built from fixed table names (review L5).
+"**/tests.py" = ["S311", "S608"]
+"**/tests/*.py" = ["S311", "S608"]
+"**/test_*.py" = ["S311", "S608"]
 # CI tools run fixed commands from this repository by design.
 "tools/*.py" = ["S603", "S607"]
 # Django declares models, migrations and tests with mutable class attributes by design.

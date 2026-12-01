@@ -34,6 +34,8 @@ Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretref
   - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
   - if OpenBao is unreachable, the resolve fails;
   - error messages never include the value or OpenBao's response body.
+- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
 - Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
 
 ### How to use a secret

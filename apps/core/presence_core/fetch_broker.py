@@ -6,6 +6,7 @@ check and connect (rebinding) cannot reach an internal host. Redirects run the s
 anything it cannot check is denied. The response body is EXTERNAL_UNTRUSTED data, never instructions.
 """
 
+import concurrent.futures
 import http.client
 import ipaddress
 import logging
@@ -48,9 +49,17 @@ _REDIRECTS = {301, 302, 303, 307, 308}
 EXTERNAL_UNTRUSTED = "EXTERNAL_UNTRUSTED"
 
 
-def _configured_deny_networks() -> tuple[IPNetwork, ...]:
-    """Extra blocked ranges from settings: the home's own public address, the LAN, Proxmox, GPU and control VLANs."""
-    raw = getattr(settings, "PRESENCE_FETCH_DENY_NETWORKS", "")
+def _configured_deny_networks() -> tuple[IPNetwork, ...] | None:
+    """Extra blocked ranges from settings: the home's own public address, the LAN, Proxmox, GPU and control VLANs.
+
+    None (unset outside DEBUG) makes every fetch fail closed: an unset list would let a page reach the home's own
+    public address through hairpin NAT. The value `none` says on purpose that there is nothing extra to deny.
+    """
+    raw = getattr(settings, "PRESENCE_FETCH_DENY_NETWORKS", "").strip()
+    if raw.lower() == "none" or (not raw and settings.DEBUG):
+        return ()
+    if not raw:
+        return None
     return tuple(ipaddress.ip_network(n.strip(), strict=False) for n in raw.split(",") if n.strip())
 
 
@@ -75,7 +84,7 @@ class FetchPolicy:
     )
     allowed_ports: frozenset[int] = frozenset({80, 443})
     allowed_hosts: frozenset[str] | None = None  # high-risk callers: exact host names only
-    deny_networks: tuple[IPNetwork, ...] = field(default_factory=_configured_deny_networks)
+    deny_networks: tuple[IPNetwork, ...] | None = field(default_factory=_configured_deny_networks)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,7 +101,7 @@ class FetchResponse:
     status: int
     content_type: str
     body: bytes
-    trust_label: str = EXTERNAL_UNTRUSTED
+    trust_label: str = field(default=EXTERNAL_UNTRUSTED, init=False)  # no caller can mark fetched content trusted
 
 
 class FetchError(Exception):
@@ -156,7 +165,8 @@ def check_url(url: str, policy: FetchPolicy) -> _Target:
     host = (parts.hostname or "").rstrip(".")
     if not host:
         raise FetchDenied("malformed_url")
-    port = port or (443 if parts.scheme == "https" else 80)
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
     if port not in policy.allowed_ports:
         raise FetchDenied("port")
     literal: IPAddress | None = None
@@ -189,6 +199,12 @@ def check_url(url: str, policy: FetchPolicy) -> _Target:
         raise FetchDenied("not_allow_listed")
     path = parts.path or "/"
     return _Target(parts.scheme, host, port, f"{path}?{parts.query}" if parts.query else path, literal)
+
+
+# DNS runs in these threads so the whole-fetch deadline covers it. A lookup cannot be cancelled: one past the
+# deadline keeps its thread until the system resolver gives up (bounded by resolv.conf timeout and attempts).
+# shortcut: 8 hung lookups at once make further fetches wait their turn, until a non-blocking resolver is used.
+_DNS = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fetch-dns")
 
 
 def system_resolver(host: str, port: int) -> list[IPAddress]:
@@ -232,6 +248,7 @@ def fetch(
     resolver: Resolver = system_resolver,
     connector: Connector = direct_connector,
     recorder: Recorder = audit_recorder,
+    tls: ssl.SSLContext | None = None,
 ) -> FetchResponse:
     """GET `request.url` under `policy`. Raises FetchDenied (policy) or FetchError (network); both are recorded."""
     policy = policy or FetchPolicy()
@@ -239,11 +256,16 @@ def fetch(
     decision: dict[str, Any] = {"host": None, "address": None, "address_class": None, "hops": 0, "bytes": 0}
 
     def record(result: str, reason: str, **extra: Any) -> None:
-        decision.update(extra, result=result, reason=reason, duration_ms=round((time.monotonic() - started) * 1000))
+        duration = time.monotonic() - started
+        decision.update(extra, result=result, reason=reason, duration_ms=round(duration * 1000))
+        decision["over_deadline"] = duration > policy.timeout + 0.5  # flags a limit that did not hold
         recorder(request, decision)
 
     try:
-        response = _fetch(request.url, policy, started + policy.timeout, resolver, connector, decision)
+        if policy.deny_networks is None:
+            raise FetchDenied("deny_list_unset")
+        tls = tls or ssl.create_default_context()
+        response = _fetch(request.url, policy, started + policy.timeout, resolver, connector, tls, decision)
     except FetchError as error:
         record(error.result, error.reason)
         raise
@@ -255,21 +277,32 @@ def fetch(
 
 
 def _fetch(
-    url: str, policy: FetchPolicy, deadline: float, resolver: Resolver, connector: Connector, decision: dict[str, Any]
+    url: str,
+    policy: FetchPolicy,
+    deadline: float,
+    resolver: Resolver,
+    connector: Connector,
+    tls: ssl.SSLContext,
+    decision: dict[str, Any],
 ) -> FetchResponse:
     seen = {url}
+    deny = policy.deny_networks or ()
+    previous_scheme = None
     for hop in range(policy.max_redirects + 1):
         decision["hops"] = hop
         target = check_url(url, policy)
         decision["host"] = target.host
-        addresses = [target.literal] if target.literal else list(resolver(target.host, target.port))
+        if previous_scheme == "https" and target.scheme == "http":
+            raise FetchDenied("scheme_downgrade")  # plaintext lets anyone on the path change what an agent reads
+        previous_scheme = target.scheme
+        addresses = [target.literal] if target.literal else _resolve(resolver, target, deadline)
         if not addresses:
             raise FetchError("dns")
         for address in addresses:  # every answer must pass, so a mixed public/private answer is denied
-            decision["address"], decision["address_class"] = str(address), address_class(address, policy.deny_networks)
+            decision["address"], decision["address_class"] = str(address), address_class(address, deny)
             if decision["address_class"] != "global":
                 raise FetchDenied("blocked_address")
-        status, headers, body = _request(target, addresses[0], policy, deadline, connector)
+        status, headers, body = _request(target, addresses[0], deny, policy, deadline, connector, tls)
         if status not in _REDIRECTS:
             content_type = headers.get("content-type", "").split(";")[0].strip().lower()
             decision["bytes"] = len(body)
@@ -284,24 +317,42 @@ def _fetch(
     raise FetchDenied("too_many_redirects")
 
 
+def _resolve(resolver: Resolver, target: _Target, deadline: float) -> list[IPAddress]:
+    future = _DNS.submit(lambda: list(resolver(target.host, target.port)))
+    try:
+        return future.result(timeout=max(deadline - time.monotonic(), 0))
+    except concurrent.futures.TimeoutError:
+        raise FetchError("timeout") from None
+
+
 def _request(
-    target: _Target, address: IPAddress, policy: FetchPolicy, deadline: float, connector: Connector
+    target: _Target,
+    address: IPAddress,
+    deny: tuple[IPNetwork, ...],
+    policy: FetchPolicy,
+    deadline: float,
+    connector: Connector,
+    tls: ssl.SSLContext,
 ) -> tuple[int, dict[str, str], bytes]:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise FetchError("timeout")
-    if address_class(address, policy.deny_networks) != "global":  # checked again at connect time
+    if address_class(address, deny) != "global":  # checked again at connect time
         raise FetchDenied("blocked_address")
     try:
         sock = connector(address, target.port, remaining)
     except OSError:
         raise FetchError("connect") from None
-    # A watchdog closes the socket at the deadline, so a server that trickles bytes cannot hold the fetch open.
-    timer = threading.Timer(remaining, _shutdown, [sock])
+    # A watchdog shuts the current socket at the deadline, so a server that trickles bytes (TLS handshake, headers
+    # or body) cannot hold the fetch open. It holds a list because wrapping for TLS replaces the socket object.
+    current = [sock]
+    timer = threading.Timer(remaining, lambda: _shutdown(current[0]))
     timer.start()
     try:
         if target.scheme == "https":
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=target.host)
+            sock = tls.wrap_socket(sock, server_hostname=target.host, do_handshake_on_connect=False)
+            current[0] = sock  # before the handshake, so a slow handshake is cut off too
+            sock.do_handshake()
         conn = http.client.HTTPConnection(target.host, target.port, timeout=remaining)
         conn.sock = sock  # connected to the checked address; http.client never resolves the name itself
         conn.request("GET", target.path, headers={"User-Agent": "PresenceFetchBroker/1", "Accept-Encoding": "identity"})
@@ -316,7 +367,10 @@ def _request(
         if length.isdigit() and int(length) > policy.max_bytes:
             raise FetchDenied("too_large")
         body = bytearray()
-        while chunk := response.read1(65536):
+        while not response.isclosed():  # http.client closes the socket once the announced length is read
+            sock.settimeout(max(deadline - time.monotonic(), 0.001))  # no single read may outlast the deadline
+            if not (chunk := response.read1(65536)):
+                break
             body += chunk
             if len(body) > policy.max_bytes:
                 raise FetchDenied("too_large")

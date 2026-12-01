@@ -8,8 +8,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
-from django.db import connections
-from django.test import SimpleTestCase, tag
+from django.db import DatabaseError, connections
+from django.test import SimpleTestCase, override_settings, tag
+from django.utils import timezone
 
 from presence_core import fetch_broker
 from presence_core.fetch_broker import FetchRequest, fetch
@@ -39,9 +40,10 @@ class MemoryStore:
         self.fail = False
 
     def write(self, path: str, value: str) -> int:
-        version = 1 + sum(1 for p, _ in self.data if p == path)
-        self.data[(path, version)] = value
-        return version
+        if (path, 1) in self.data:
+            raise SecretUnavailable("check-and-set failed")
+        self.data[(path, 1)] = value
+        return 1
 
     def read(self, path: str, version: int) -> str:
         if self.fail:
@@ -82,6 +84,9 @@ class FakeOpenBao(BaseHTTPRequestHandler):
         if self.fail or self.headers["X-Vault-Token"] != "test-token":
             self.reply(500, {"errors": [f"cannot store {body}"]})  # echoes the value, as some errors do
             return
+        if body.get("options") != {"cas": 0} or self.path in self.stored:
+            self.reply(400, {"errors": ["check-and-set parameter did not match the current version"]})
+            return
         self.stored[self.path] = body["data"]["value"]
         self.reply(200, {"data": {"version": 1}})
 
@@ -114,6 +119,8 @@ class OpenBaoKVTests(SimpleTestCase):
             self.assertEqual(store.write(path, SEEDED), 1)
             self.assertIn(f"/v1/presence/data/{path}", FakeOpenBao.stored)
             self.assertEqual(store.read(path, 1), SEEDED)
+            with self.assertRaises(SecretUnavailable):
+                store.write(path, "racing create")  # cas=0: the second write to a path is refused
             with self.assertRaises(SecretUnavailable) as caught:
                 OpenBaoKV(address, "wrong-token").write(path, SEEDED)
             self.assertNotIn(SEEDED, str(caught.exception))
@@ -212,13 +219,32 @@ class SecretBrokerTests(TenantIsolationTestCase):
         )
         self.assertEqual(json.loads(results), [["failure"], ["denied"]])
 
+    def test_racing_create_leaves_no_second_reference(self) -> None:
+        self.store.write(secret_path(TENANT_A, "", "production", "smtp"), "the other create won")
+        with self.assertRaises(SecretUnavailable):
+            self.make()
+        with tenant_context(TENANT_A):
+            self.assertFalse(SecretReference.objects.exists())
+
     def test_tampered_reference_path_denied(self) -> None:
+        other = self.make(TENANT_B, value="other tenant value")
+        fields = {"environment": "production", "name": "smtp", "backend": self.store.name, "created_by": "t"}
+        # Updates cannot change a path (M2), so the tampered row is inserted by the owner.
+        reference = self.seed(TENANT_A, SecretReference, path=other.path, version=other.version, **fields)
+        with self.assertRaises(SecretNotFound):
+            resolve(TENANT_A, reference.pk, caller="c", purpose="p", store=self.store)
+
+    def test_runtime_role_can_only_revoke_once(self) -> None:
         reference = self.make()
-        self.make(TENANT_B, value="other tenant value")
-        with tenant_context(TENANT_A, using="migrator"):
-            SecretReference.objects.using("migrator").filter(pk=reference.pk).update(
-                path=secret_path(TENANT_B, "", "production", "smtp")
-            )
+        objects = SecretReference.objects.filter(pk=reference.pk)
+        forged = {"version": 2, "path": "p", "backend": "memory2", "name": "other", "created_by": "x"}
+        for column, value in forged.items():
+            with self.subTest(column), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+                objects.update(**{column: value})
+        revoke(TENANT_A, reference.pk, actor="operator:op-1")
+        for value in (None, timezone.now()):
+            with self.subTest(revoked_at=value), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+                objects.update(revoked_at=value)
         with self.assertRaises(SecretNotFound):
             resolve(TENANT_A, reference.pk, caller="c", purpose="p", store=self.store)
 
@@ -247,6 +273,7 @@ class FetchAuditTests(TenantIsolationTestCase):
 
     tenant_tables = ("audit.tenant_event", "audit.platform_event")
 
+    @override_settings(PRESENCE_FETCH_DENY_NETWORKS="none")
     def test_denied_fetch_is_audited(self) -> None:
         for tenant in (TENANT_A, None):
             with self.assertRaises(fetch_broker.FetchDenied):

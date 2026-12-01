@@ -6,6 +6,58 @@ from django.db import migrations, models
 
 from presence_core.tenancy import protect_tenant_table
 
+# Review M2: the runtime role may only walk the documented file states and may only revoke a secret.
+# Triggers bind presence_app because it does not own the tables. They also bind the owner; only a migration
+# changes them. shortcut: a role that runs the steps in order can still walk the valid edges, until the pipeline
+# worker gets its own role (R0-008 follow-up).
+_FILE_GUARD = """
+CREATE FUNCTION presence_core_fileobject_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.state <> 'uploaded' OR NEW.detected_type <> '' OR NEW.scan_version <> '' OR NEW.rejection_reason <> ''
+    THEN RAISE EXCEPTION 'a file starts as uploaded' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF (NEW.id, NEW.tenant_id, NEW.sha256, NEW.size, NEW.declared_name, NEW.declared_type, NEW.created_at)
+     IS DISTINCT FROM
+     (OLD.id, OLD.tenant_id, OLD.sha256, OLD.size, OLD.declared_name, OLD.declared_type, OLD.created_at)
+  THEN RAISE EXCEPTION 'file identity is immutable' USING ERRCODE = '42501';
+  END IF;
+  IF OLD.state IN ('available', 'rejected') THEN
+    RAISE EXCEPTION 'file state % is final', OLD.state USING ERRCODE = '42501';
+  END IF;
+  IF NOT ((OLD.state, NEW.state) IN (('uploaded', 'quarantined'), ('quarantined', 'type_validated'),
+          ('type_validated', 'limits_checked'), ('limits_checked', 'scanned'), ('scanned', 'parsed'),
+          ('parsed', 'available'))
+          OR (NEW.state = 'rejected' AND NEW.rejection_reason <> ''))
+  THEN RAISE EXCEPTION 'file state % -> % not allowed', OLD.state, NEW.state USING ERRCODE = '42501';
+  END IF;
+  IF (NEW.detected_type IS DISTINCT FROM OLD.detected_type AND NEW.state <> 'type_validated')
+     OR (NEW.state = 'type_validated' AND NEW.detected_type = '')
+     OR (NEW.scan_version IS DISTINCT FROM OLD.scan_version AND NEW.state NOT IN ('scanned', 'rejected'))
+     OR (NEW.state = 'scanned' AND NEW.scan_version = '')
+     OR (NEW.rejection_reason IS DISTINCT FROM OLD.rejection_reason AND NEW.state <> 'rejected')
+  THEN RAISE EXCEPTION 'file evidence changes only with its step' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $$
+"""
+_REFERENCE_GUARD = """
+CREATE FUNCTION presence_core_secretreference_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.id, NEW.tenant_id, NEW.property_key, NEW.environment, NEW.name, NEW.backend, NEW.path, NEW.version,
+      NEW.created_by, NEW.created_at)
+     IS DISTINCT FROM
+     (OLD.id, OLD.tenant_id, OLD.property_key, OLD.environment, OLD.name, OLD.backend, OLD.path, OLD.version,
+      OLD.created_by, OLD.created_at)
+     OR OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL
+  THEN RAISE EXCEPTION 'a secret reference can only be revoked, once' USING ERRCODE = '42501';
+  END IF;
+  RETURN NEW;
+END $$
+"""
+
 
 class Migration(migrations.Migration):
     dependencies = [
@@ -76,5 +128,21 @@ class Migration(migrations.Migration):
             "GRANT SELECT, INSERT, UPDATE, DELETE ON presence_core_fileobject, presence_core_secretreference "
             "TO presence_app",
             reverse_sql="REVOKE ALL ON presence_core_fileobject, presence_core_secretreference FROM presence_app",
+        ),
+        migrations.RunSQL(
+            [
+                _FILE_GUARD,
+                "CREATE TRIGGER fileobject_guard BEFORE INSERT OR UPDATE ON presence_core_fileobject "
+                "FOR EACH ROW EXECUTE FUNCTION presence_core_fileobject_guard()",
+                _REFERENCE_GUARD,
+                "CREATE TRIGGER secretreference_guard BEFORE UPDATE ON presence_core_secretreference "
+                "FOR EACH ROW EXECUTE FUNCTION presence_core_secretreference_guard()",
+            ],
+            reverse_sql=[
+                "DROP TRIGGER secretreference_guard ON presence_core_secretreference",
+                "DROP FUNCTION presence_core_secretreference_guard()",
+                "DROP TRIGGER fileobject_guard ON presence_core_fileobject",
+                "DROP FUNCTION presence_core_fileobject_guard()",
+            ],
         ),
     ]

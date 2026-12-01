@@ -40,7 +40,7 @@ class SecretStore(Protocol):
     name: str
 
     def write(self, path: str, value: str) -> int:
-        """Store a new version and return its number."""
+        """Store version 1 of a new path and return 1; fail if the path already exists."""
         ...
 
     def read(self, path: str, version: int) -> str: ...
@@ -103,7 +103,9 @@ class OpenBaoKV:
             raise SecretUnavailable("openbao unreachable") from None
 
     def write(self, path: str, value: str) -> int:
-        return int(self._call("POST", path, {"data": {"value": value}})["data"]["version"])
+        # cas=0: OpenBao refuses the write if the path exists, so two racing creates cannot both succeed (L3).
+        body = {"options": {"cas": 0}, "data": {"value": value}}
+        return int(self._call("POST", path, body)["data"]["version"])
 
     def read(self, path: str, version: int) -> str:
         return str(self._call("GET", f"{path}?version={version}")["data"]["data"]["value"])

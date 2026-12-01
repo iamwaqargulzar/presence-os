@@ -4,12 +4,16 @@ checked public address to a local test server. The negative suite's result is ev
 import ipaddress
 import random
 import socket
+import ssl
+import subprocess
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, ClassVar
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 
 from presence_core.fetch_broker import (
     EXTERNAL_UNTRUSTED,
@@ -17,6 +21,7 @@ from presence_core.fetch_broker import (
     FetchError,
     FetchPolicy,
     FetchRequest,
+    FetchResponse,
     IPAddress,
     address_class,
     check_url,
@@ -52,6 +57,7 @@ class Handler(BaseHTTPRequestHandler):
         "/chain-3": "/chain-4",
         "/chain-4": "/ok",
         "/no-location": "",
+        "/to-plain": "http://public.example/ok",
     }
 
     def do_GET(self) -> None:
@@ -74,6 +80,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
             self.wfile.write(b"x" * 2000)
+        elif path == "/lying-length":  # announces more than the limit, sends less: the header alone must deny it
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2000")
+            self.end_headers()
+            self.wfile.write(b"x" * 10)
         elif path == "/slow":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -128,17 +140,19 @@ class FetchBrokerTestCase(SimpleTestCase):
         self.resolved.append(host)
         return [ipaddress.ip_address(a) for a in DNS.get(host, [])]
 
-    def connect(self, address: IPAddress, port: int, timeout: float) -> socket.socket:
+    def connect(self, address: IPAddress, port: int, timeout: float, server: Any = None) -> socket.socket:
         self.connected.append(address)
-        return socket.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=timeout)
+        local_port = (server or self.server).server_address[1]
+        return socket.create_connection(("127.0.0.1", local_port), timeout=timeout)
 
     def fetch(self, url: str, policy: FetchPolicy | None = None, **kwargs: Any) -> Any:
         return fetch(
             FetchRequest(url=url, caller="service:tests", purpose="test"),
             policy or FetchPolicy(deny_networks=()),
             resolver=kwargs.get("resolver", self.resolve),
-            connector=self.connect,
+            connector=kwargs.get("connector", self.connect),
             recorder=lambda request, decision: self.decisions.append(dict(decision)),
+            tls=kwargs.get("tls"),
         )
 
     def assert_denied(self, url: str, reason: str, policy: FetchPolicy | None = None, connects: int = 0) -> None:
@@ -170,7 +184,7 @@ class FetchNegativeSuite(FetchBrokerTestCase):
             "[fc00::1]",
             "[fd12:3456::1]",
             "100.64.0.1",
-            "0.0.0.0",
+            "0.0.0.0",  # noqa: S104 (a URL the broker must deny, not a bind)
             "[::]",
         ):
             self.assert_denied(f"http://{host}/", "blocked_address")
@@ -292,6 +306,39 @@ class FetchNegativeSuite(FetchBrokerTestCase):
         self.assertEqual(caught.exception.reason, "timeout")
         self.assertLess(time.monotonic() - started, 2)
         self.assertEqual(self.decisions[-1]["result"], "failure")
+        self.assertFalse(self.decisions[-1]["over_deadline"])
+
+    def test_slow_dns_hits_the_whole_fetch_deadline(self) -> None:
+        def slow(host: str, port: int) -> list[IPAddress]:
+            time.sleep(3)
+            return [PUBLIC]
+
+        started = time.monotonic()
+        with self.assertRaises(FetchError) as caught:
+            self.fetch("http://public.example/ok", FetchPolicy(timeout=0.5, deny_networks=()), resolver=slow)
+        self.assertEqual((caught.exception.reason, self.connected), ("timeout", []))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_announced_length_over_limit_denied_before_reading(self) -> None:
+        self.assert_denied(
+            "http://public.example/lying-length", "too_large", FetchPolicy(max_bytes=1000, deny_networks=()), connects=1
+        )
+
+    def test_port_zero_is_not_the_default_port(self) -> None:
+        self.assert_denied("http://public.example:0/", "port")
+
+    def test_unset_deny_list_fails_closed_outside_debug(self) -> None:
+        with override_settings(DEBUG=False, PRESENCE_FETCH_DENY_NETWORKS=""):
+            self.assertIsNone(FetchPolicy().deny_networks)
+            with self.assertRaises(FetchDenied) as caught:
+                self.fetch("http://public.example/ok", FetchPolicy())
+            self.assertEqual((caught.exception.reason, self.connected), ("deny_list_unset", []))
+        with override_settings(DEBUG=False, PRESENCE_FETCH_DENY_NETWORKS="none"):
+            self.assertEqual(self.fetch("http://public.example/ok", FetchPolicy()).status, 200)
+        with override_settings(DEBUG=True, PRESENCE_FETCH_DENY_NETWORKS=""):
+            self.assertEqual(FetchPolicy().deny_networks, ())
+        with override_settings(DEBUG=False, PRESENCE_FETCH_DENY_NETWORKS="203.0.114.0/24, 2001:db9::/32"):
+            self.assertEqual(len(FetchPolicy().deny_networks or ()), 2)
 
     def test_content_type_not_allowed(self) -> None:
         self.assert_denied("http://public.example/exe", "content_type", connects=1)
@@ -307,6 +354,103 @@ class FetchNegativeSuite(FetchBrokerTestCase):
         with self.assertRaises(FetchError) as caught:
             self.fetch("http://empty.example/")
         self.assertEqual((caught.exception.reason, self.connected), ("dns", []))
+
+
+class TlsServer(Server):
+    """The same handler over TLS, with a throwaway certificate made per test run (no key is stored in the repo)."""
+
+    def __init__(self, cert: Path, key: Path) -> None:
+        super().__init__(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+
+
+class FetchTlsTests(FetchBrokerTestCase):
+    """HTTPS through the broker against a local TLS server: certificate and name checked, and the deadline holds."""
+
+    tls_server: ClassVar[TlsServer]
+    tls_client: ClassVar[ssl.SSLContext]
+    tmp: ClassVar[tempfile.TemporaryDirectory[str]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.tmp = tempfile.TemporaryDirectory()
+        cert, key = Path(cls.tmp.name, "cert.pem"), Path(cls.tmp.name, "key.pem")
+        subprocess.run(  # noqa: S603 (fixed arguments, a test-only certificate)
+            [  # noqa: S607 (openssl from PATH; the CI image has it)
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                "-days", "1", "-subj", "/CN=public.example", "-addext", "subjectAltName=DNS:public.example",
+                "-keyout", str(key), "-out", str(cert),
+            ],
+            check=True,
+            capture_output=True,
+        )  # fmt: skip
+        cls.tls_server = TlsServer(cert, key)
+        threading.Thread(target=cls.tls_server.serve_forever, daemon=True).start()
+        cls.tls_client = ssl.create_default_context(cafile=str(cert))
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tls_server.shutdown()
+        cls.tls_server.server_close()
+        cls.tmp.cleanup()
+        super().tearDownClass()
+
+    def https(self, url: str, policy: FetchPolicy | None = None, **kwargs: Any) -> Any:
+        connector = lambda address, port, timeout: self.connect(address, port, timeout, self.tls_server)  # noqa: E731
+        return self.fetch(url, policy, connector=connector, tls=self.tls_client, **kwargs)
+
+    def test_https_succeeds_with_a_trusted_certificate(self) -> None:
+        response = self.https("https://public.example/ok")
+        self.assertEqual((response.status, response.body), (200, b"hello"))
+
+    def test_https_trickle_hits_the_whole_fetch_deadline(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(FetchError) as caught:
+            self.https("https://public.example/slow", FetchPolicy(timeout=1.0, deny_networks=()))
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(time.monotonic() - started, 2.5, "the 100 x 0.1 s trickle must be cut at about 1 s")
+        self.assertFalse(self.decisions[-1]["over_deadline"])
+
+    def test_https_trickled_handshake_hits_the_deadline(self) -> None:
+        """Regression check: CPython bounds the whole handshake by the socket timeout, and the watchdog backs it."""
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def trickle() -> None:
+            conn, _ = listener.accept()
+            with conn:
+                conn.sendall(b"\x16\x03\x03\x40\x00")  # a TLS record header announcing 16 KiB, then 1 byte at a time
+                for _ in range(80):
+                    try:
+                        conn.sendall(b"\x00")
+                    except OSError:
+                        return
+                    time.sleep(0.1)
+
+        threading.Thread(target=trickle, daemon=True).start()
+        port = listener.getsockname()[1]
+        started = time.monotonic()
+        with listener, self.assertRaises(FetchError) as caught:
+            self.fetch(
+                "https://public.example/ok",
+                FetchPolicy(timeout=1.0, deny_networks=()),
+                connector=lambda address, p, timeout: socket.create_connection(("127.0.0.1", port), timeout=timeout),
+                tls=self.tls_client,
+            )
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(time.monotonic() - started, 2.5)
+
+    def test_wrong_certificate_name_fails(self) -> None:
+        with self.assertRaises(FetchError) as caught:
+            self.https("https://api.example/ok")  # the certificate names public.example only
+        self.assertEqual(caught.exception.reason, "protocol")
+
+    def test_https_to_http_redirect_denied(self) -> None:
+        with self.assertRaises(FetchDenied) as caught:
+            self.https("https://public.example/to-plain")
+        self.assertEqual(caught.exception.reason, "scheme_downgrade")
 
 
 class FetchPositiveTests(FetchBrokerTestCase):
@@ -340,6 +484,8 @@ class FetchPositiveTests(FetchBrokerTestCase):
         response = self.fetch("http://public.example/injection")
         self.assertEqual(response.trust_label, EXTERNAL_UNTRUSTED)
         self.assertIsInstance(response.body, bytes)
+        with self.assertRaises(TypeError):
+            FetchResponse("http://x/", 200, "text/plain", b"", trust_label="TRUSTED")  # type: ignore[call-arg]
 
 
 class FetchParserFuzzTests(SimpleTestCase):

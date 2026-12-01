@@ -330,6 +330,7 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
 - Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
 - Migration `0003_brokers`. No new dependencies.
+- Review fixes: the 15 s limit now covers DNS and HTTPS (the watchdog shuts the TLS socket); empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG` (`none` opts out); https→http redirects denied; database triggers restrict file-state edges and make secret references revoke-only; OpenBao writes use check-and-set; `trust_label` cannot be overridden; tests keep every ruff security rule except S311 and S608.
 
 ## 2026-11-25 — R0-006 audit and observability
 
@@ -741,11 +742,12 @@ Recorded on 2026-12-01 while the owner was away; each can be changed. Details in
 - Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
 - OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
 - ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
-- Fetch Broker: GET only; HTTPS is built (certificate and host name checked against the original name) but not tested with a local TLS server; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
+- Fetch Broker: GET only; HTTPS is tested against a local TLS server with a certificate made per test run, not against real sites; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
 - Parsers: only plain text and zip, parsed in-process with the standard library; risky formats (PDF, Office, images) wait for the ADR-0016 sandbox.
 - File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 - Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
 - Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); DELETE stays granted on both broker tables; the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
 
 ## Later
 
@@ -8022,7 +8024,7 @@ Tenant-supplied URLs are not inherently trusted.
 
 Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
 
-Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (every hop), at most 3 redirects, ports 80 and 443, GET only. Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
 
 Denied before connecting:
 - any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
@@ -8030,11 +8032,13 @@ Denied before connecting:
 - internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
 - a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
 
+Time limit: DNS runs on a small thread pool and is abandoned at the deadline; a watchdog shuts the socket (the TLS socket once it is wrapped) when the deadline passes, and each read also gets only the time left. The limit is checked in tests against a plain and a TLS server that trickle bytes; the decision records `over_deadline` if a fetch still ran more than 0.5 s past it. shortcut: an abandoned DNS lookup keeps its pool thread until the system resolver gives up; 8 such lookups at once make further fetches wait, until a non-blocking resolver replaces `getaddrinfo`.
+
 DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
 
 Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
 
-`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. Worker egress rules (R0-009) still apply: the broker is not the only control.
+`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. When it is empty and `DEBUG` is off, every fetch is denied with `deny_list_unset`: the home's public address would otherwise be reachable through hairpin NAT. A host with nothing to add sets it to `none`. Worker egress rules (R0-009) still apply: the broker is not the only control.
 
 ### How to fetch a URL
 
@@ -8080,6 +8084,8 @@ Rules:
 Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
 
 States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+
+The database enforces the same machine (trigger `fileobject_guard`, migration `0003`), for the runtime role and the owner alike: a new row must be `uploaded` with no evidence; only the edges above, or a move to `rejected` with a reason, are allowed; `available` and `rejected` are final; the ID, tenant, hash, size, declared name and type never change; `detected_type` changes only on entering `type_validated`, `scan_version` only on entering `scanned` or `rejected`, and both must be set there. shortcut: code holding the runtime role can still walk the valid edges in order, until the pipeline worker gets its own database role.
 
 Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
 
@@ -8247,6 +8253,8 @@ Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretref
   - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
   - if OpenBao is unreachable, the resolve fails;
   - error messages never include the value or OpenBao's response body.
+- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
 - Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
 
 ### How to use a secret
@@ -9603,6 +9611,140 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ---
 
+# FILE: `evidence/R0/R0-008/independent-review.md`
+
+# Independent security review — R0-008
+
+Copied from the PR #8 comment https://github.com/iamwaqargulzar/presence-os/pull/8#issuecomment-7320196177 on 2026-12-01. The fixes are listed in [report.md](report.md).
+
+## Review (head `0936c30`)
+
+Scope: `git diff origin/feat/R0-006-audit-observability...origin/feat/R0-008-security-brokers`. This is the independent review the spec's definition of done asks for.
+
+**Verdict: changes requested.** The SSRF checks held against every bypass I tried, and RLS isolation on the broker tables holds when tested live. Four Medium findings must be fixed before merge: the HTTPS time limit does not work, the runtime role can forge file and secret state, the home deny list is empty by default, and the evidence overstates both. None of them is a direct SSRF bypass.
+
+### How it was tested
+- PostgreSQL 18.7 on port 15481. `make test-integration`: 41 tests OK. `make check`: all green (51 unit tests OK).
+- About 55 URL forms through `check_url` and `address_class`, and 15 end-to-end fetches. The fetches used a local HTTP server and a local TLS server, a fake resolver and a routing connector. **No real network was used**, and none was used by the PR's own tests either (they inject a resolver and connector; `ClamdScanner` and `OpenBaoKV` run against local fakes).
+- psql as `presence_app` against `presence_core_fileobject` and `presence_core_secretreference`.
+- 13 code mutations. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Fetch Broker: what held ✅
+- **Redirects** to `10.0.0.1`, to `[::ffff:169.254.169.254]`, to a name that resolves private, to a name with one public and one private answer, to a name that resolves to IPv4-mapped IPv6, and scheme-relative `//10.0.0.1/x`: all `blocked_address`. A redirect to `file:` was denied `scheme`, to `:8080` was denied `port`. A 4th redirect was denied `too_many_redirects`, and a loop was denied `redirect_loop`.
+- **Rebinding:** the checked address is the one connected to (`conn.sock` is set; `http.client` never resolves again). The mutation that checks only the first DNS answer is caught.
+- **Encoded addresses:** `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`, `0x7f.1`, `0`, `123`, `1.2.3.4.5`, and `2130706433.` (trailing dot) were all denied `encoded_address`.
+  - Full-width digits (`①②⑦.0.0.1`) and ideographic dots (`127。0。0。1`) are folded to `127.0.0.1` by IDNA. They are then denied as loopback, so this is safe.
+- **IPv6:** these were all denied by `address_class`:
+  - `[::1]`, `[::]` and `0.0.0.0`;
+  - IPv4-mapped forms (`::ffff:7f00:1`, `0:0:0:0:0:ffff:169.254.169.254`);
+  - IPv4-compatible (`::127.0.0.1`) and IPv4-translated (`::ffff:0:7f00:1`);
+  - NAT64 `64:ff9b::a9fe:a9fe` (metadata) and local-use NAT64 `64:ff9b:1::/48`;
+  - 6to4 `2002:7f00:1::`, Teredo, `fd00:ec2::254`, ULA, multicast and documentation ranges;
+  - a zone ID (`%25eth0`), denied as malformed.
+- **Names:** `localhost.`, `LOCALHOST`, `foo.localhost`, `metadata.google.internal.` and `ⓛocalhost` were denied `internal_name`.
+- **Userinfo** (`user@`, `user:pw@`, `example.com%2F@10.0.0.1`), non-http schemes and ports other than 80/443 were all denied.
+- **Plain-HTTP trickle:** an 8 s trickle against a 3 s limit stopped at 3.0 s. The watchdog works for HTTP.
+- The audit row records the host, the address class and the reason, never the path or query, so secrets in query strings stay out of the ledger.
+
+### Broker tables: what held ✅
+I tested these live as `presence_app`:
+- With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. Moving a row to another tenant (`UPDATE … SET tenant_id`) also fails `WITH CHECK`.
+- Tenant B sees 0 of tenant A's rows. B's UPDATE and DELETE on A's rows affect 0 rows.
+- `TRUNCATE`, `REFERENCES` and `TRIGGER` are all false. The ACL is `presence_app=arwd`, and both tables use FORCE RLS.
+- `resolve()` re-derives the path from the namespace and refuses a reference whose stored `path` or `backend` was changed. A forged path cannot reach another tenant's secret.
+
+---
+
+### Medium
+
+**M1. The 15 s limit does not hold for HTTPS. A trickling TLS server keeps the fetch open as long as it likes.**
+`ssl.SSLContext.wrap_socket()` *detaches* the raw socket. After that, the `threading.Timer` holds a socket object whose file descriptor is gone. `_shutdown` raises `OSError`, which is swallowed, so nothing is shut down.
+
+Each `recv` then gets the full `remaining` as its timeout, and the deadline is checked only after the read loop. The result is that a server sending one byte just under every `remaining` seconds is never stopped.
+- **Measured:** an HTTPS server sending 1 byte per second for 8 s, with `timeout=3.0`, returned at **8.0 s**. The same server over plain HTTP returned at 3.0 s.
+- **Impact:** a Worker slot can be held without limit. Any page an agent fetches can do this, since most fetches are HTTPS.
+
+*Fix:*
+- Let the watchdog shut down whatever socket is current. For example, `holder = [sock]`, the timer calls `_shutdown(holder[0])`, and after the wrap set `holder[0] = sock`. `SSLSocket.shutdown` works for this.
+- Alternatively, set `sock.settimeout(deadline - time.monotonic())` before every read, and check the deadline inside the read loop.
+- Add a deterministic test: a local TLS server with a throwaway self-signed certificate passed in as a `cafile` (inject the SSL context), trickling past a short `timeout`. This also closes the report's own gap: "HTTPS … not tested against a local TLS server".
+
+**M2. The runtime role can forge file state and undo a secret revocation. These are the security decisions of the two brokers.**
+Tested live as `presence_app`, inside the correct tenant context:
+- `UPDATE presence_core_fileobject SET state='available', scan_version='forged'` on a `quarantined` file succeeded. `read_text` and `read_original` check only `state = 'available'`, so an unscanned upload becomes readable.
+- `UPDATE presence_core_secretreference SET revoked_at = NULL, version = 1` on a revoked reference succeeded. The revocation is undone, and the reference is rolled back to an older credential version.
+
+The state machine and revocation are enforced only in Python (`_transition`, `revoke`). One SQL injection, a mistaken ORM `update()`, or a future endpoint is enough to bypass them. This is the same class of issue as R0-006 M1, which was fixed with triggers.
+
+*Fix:*
+- `fileobject`: add a `BEFORE UPDATE` trigger that allows only the documented edges. Those are QUARANTINED→TYPE_VALIDATED→LIMITS_CHECKED→SCANNED→PARSED→AVAILABLE, plus any non-terminal state → REJECTED. It should also reject changes to `id`, `tenant_id`, `sha256`, `size`, `declared_*` and `created_at`.
+- `secretreference`: `REVOKE UPDATE` and `GRANT UPDATE (revoked_at)` only. Add a trigger that refuses `revoked_at` going from non-NULL back to NULL. Consider revoking `DELETE` too, so that a revoked reference cannot be deleted and recreated.
+- Add tests that run the bad UPDATEs as the runtime role and expect them to fail, in the style of the R0-006 append-only tests.
+
+**M3. The home deny list is empty by default, so the broker does not fail closed for the home network.**
+`PRESENCE_FETCH_DENY_NETWORKS` defaults to `""`. RFC 1918 and the other special ranges are blocked regardless, but the home's own **public** address is not. Through hairpin NAT, a page can then redirect the broker to the router's or a forwarded service's WAN address, or to any public block the operator owns.
+- The spec (line 35) requires the Proxmox/control/GPU/home LAN ranges to be blocked.
+- `fetch-broker.md` says to "set it on every host that runs the broker". Nothing enforces that.
+
+*Fix:*
+- When `DEBUG` is false, refuse to start (raise `ImproperlyConfigured` at app ready) if `PRESENCE_FETCH_DENY_NETWORKS` is empty. Or deny every fetch with reason `deny_list_unset`.
+- Alternatively, require an explicit sentinel value such as `none` to accept an empty list on purpose.
+- Add a test for both cases.
+
+**M4. The evidence overstates what is enforced.**
+- `report.md` says the limit is "15 s for the whole fetch (enforced by a watchdog that shuts the socket)". That is false for HTTPS (M1), and also false for DNS (L1).
+- It says "every broker fails closed". That does not hold with the default deny list (M3).
+- The spec asks for "Fetch: … duration". A recorded `duration_ms` above the limit would not be flagged anywhere.
+
+*Fix:* correct `evidence/R0/R0-008/report.md` and `docs/security/fetch-broker.md` once M1–M3 are fixed. Rerun the negative suite and store the result with the new TLS test included (it is R0-010's input).
+
+### Low
+
+**L1. DNS resolution is outside the deadline.** `system_resolver` calls `socket.getaddrinfo` with no timeout. With a resolver that sleeps 4 s and `timeout=2.0`, the fetch returned at **4.0 s**. A slow or black-holed authoritative server (attempts × timeout × search domains) can exceed 15 s.
+*Fix:* resolve in a worker thread and wait for it with `future.result(timeout=deadline - now)`. Or use a resolver with a timeout setting and give it the remaining time. Also set `options timeout:2 attempts:2` in the Worker's `resolv.conf`.
+
+**L2. HTTPS → HTTP downgrade on redirect is allowed.** `https://public.example/r-down` → `http://public.example/plain` returned 200. An allow-listed host (`allowed_hosts`) can be served over plaintext, where anyone on the path can inject the content an agent reads.
+*Fix:* deny `https`→`http` redirects (reason `scheme_downgrade`). Possibly allow it only when the policy opts in.
+
+**L3. Secret `create` is not atomic.** It does exists-check → `store.write` → DB insert in three steps. Two concurrent creates both write to OpenBao. One insert then fails on the unique constraint, and the loser's value is left as the newest orphaned version under the same path. A failed insert after a successful write also leaves a stored secret with no reference.
+*Fix:* write with KV v2 check-and-set (`{"options": {"cas": 0}, "data": …}`), so only the first writer of a new path succeeds. Alternatively, insert the reference first and set the version after the write, inside one transaction holding a lock.
+
+**L4. The trust label can be set by the caller.** `FetchResponse(..., trust_label=...)` and `UntrustedText(..., trust_label=...)` accept any value, so code that builds them can mark external content as trusted.
+*Fix:* `trust_label: str = field(default=EXTERNAL_UNTRUSTED, init=False)`. Add a one-line test that passing it raises `TypeError`.
+
+**L5. `ruff` turns off every `S` (bandit) rule in tests.** The rule `"**/test_*.py" = ["S"]` also silences S105/S106 (hard-coded passwords), and AGENTS.md says "no secrets in … fixtures".
+*Fix:* ignore only what tests need, for example `S101` and `S311`, and any socket-binding rule the local servers trigger.
+
+### Nits
+- `http://example.com:0/` is treated as the default port, because `port or default` treats 0 as false. Use `if parts.port is None`, so that `:0` is denied `port`.
+- The `(tenant_id, property_key, environment, name)` unique constraint also covers revoked rows, so a revoked secret's name can never be reused. Rotation then needs a new name. Make the constraint partial (`WHERE revoked_at IS NULL`), or document this.
+- Both broker tables have a global primary key that the app supplies. Tenant B inserting A's file ID gets `duplicate key`, which tells B the ID exists. Server-side UUIDv4 IDs make guessing impractical, so this is noted only for consistency with R0-006 M3.
+- `create(value: str)` holds the plaintext in a local variable. Wrap it in `SecretValue` at the boundary, or mark the views that call it with `@sensitive_variables("value")`, so that Django error reports cannot show it.
+- `detect_type` labels any UTF-8 file, including HTML, SVG and JS, as `text/plain`. That is safe only while every server of `read_original` sets `Content-Disposition: attachment` and `nosniff`, as the docstring says. Add a test, or a helper that returns those headers, once something serves the files.
+- Surviving mutations:
+  - removing the Content-Length precheck survives, because the read loop still caps the body. Add a test with an oversized `Content-Length` header and a short body, to prove the early deny;
+  - removing the connect-time recheck survives. That mutation is equivalent today (same addresses), so nothing to fix;
+  - removing the 6to4 unwrap survives. Python already classes `2002::/16` as private, so that is equivalent too.
+
+### What is good
+- One `fetch()` entry point. A pinned address, every DNS answer checked, and each redirect checked again with the same function.
+- Unexpected exceptions are recorded and become `FetchError("internal_error")`, so nothing passes by accident.
+- Encoded-IPv4 handling is strict: it accepts only canonical dotted-quad.
+- Archive limits count the bytes actually expanded. Encrypted and nested archives are refused, and extraction never touches the disk.
+- The object store uses a strict key pattern, writes with `O_EXCL` and mode `0600`, and the hash is checked again before processing.
+- `SecretValue` hides the value in `repr`/`str`/`format`/pickle and JSON. Every `resolve` attempt is audited, successes and denials alike.
+- **Dependency review: no new dependencies.** `uv.lock` is unchanged. The only `pyproject.toml` change is the ruff per-file ignore (L5).
+- These mutations are all caught by the tests:
+  - checking only the first address;
+  - dropping the userinfo or encoded-address check;
+  - a no-op watchdog;
+  - `_available` ignoring state;
+  - dropping the hash check;
+  - dropping the nested-archive check.
+
+
+---
+
 # FILE: `evidence/R0/R0-008/report.md`
 
 # Implementation Report — R0-008 Security Brokers
@@ -9611,7 +9753,8 @@ Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md)
 
 - Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
 - Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
-- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` (its review fix, which includes the R0-003 review fix `15237b2`) was merged in as `3b222fa`; the merge was clean.
+- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` was merged in as `3b222fa`; after the review, the branch again (now including `main`) as `40fae5e`. Both merges were clean.
+- Review repair: the independent review of head `0936c30` (`evidence/R0/R0-008/independent-review.md`) requested changes; the fixes are in the commit after `40fae5e`. See Review findings.
 - Execution profile: a side session started by the operator's coordinating session and run unattended overnight; no controller exists yet (R0-011).
 - Harness: Claude Code, desktop app.
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
@@ -9619,9 +9762,9 @@ Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md)
 - Task/spec hash: sha256 `951f8909305884c44cde8989790a879665323fb1a16e22b09cb5d2ba7b071421` of `specs/R0/R0-008-security-brokers.md`.
 - Changed files: see `git diff --stat 2d0b5d1..feat/R0-008-security-brokers`.
   - New: `apps/core/presence_core/fetch_broker.py`, `files.py`, `secret_broker.py`, their tests `test_fetch_broker.py`, `test_files.py`, `test_secret_broker.py`, migration `0003_brokers.py`, `contracts/schemas/file-object.schema.json`, `contracts/schemas/secret-reference.schema.json`, `evidence/R0/R0-008/`.
-  - Changed: `rls_testing.py` (`TenantIsolationTestCase` cleanup lifts the append-only triggers, inside one transaction, only for the `audit.*` tables a test lists), `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files may use `assert`-style security rules), `.env.example`, the docs listed below.
+  - Changed: `rls_testing.py` (`TenantIsolationTestCase` cleanup lifts the append-only triggers, inside one transaction, only for the `audit.*` tables a test lists), `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files keep every ruff security rule except S311 seeded randomness and S608 SQL from fixed table names), `.env.example`, the docs listed below.
   - `docs/security/audit-ledger.md` (from R0-006) was only reformatted: ruff's markdown code-block check failed on it.
-- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()` and an explicit `SELECT, INSERT, UPDATE, DELETE` grant to `presence_app` (grants are per table since the R0-003 fix; there are no default privileges). Reverse: see Tests.
+- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()` and an explicit `SELECT, INSERT, UPDATE, DELETE` grant to `presence_app` (grants are per table since the R0-003 fix; there are no default privileges), plus the guard triggers `fileobject_guard` and `secretreference_guard` (review M2). Reverse: see Tests.
 - Rollback: revert the branch, and migrate back with `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
 
 ## Dependencies (review)
@@ -9634,12 +9777,15 @@ None added. Everything uses the Python standard library: `ipaddress`, `socket`, 
 - the connector checks the connected peer too;
 - unwraps IPv4-mapped, NAT64 and 6to4 addresses, and denies Teredo;
 - denies non-canonical numeric hosts as `encoded_address`;
-- limits: 10 MB, 15 s for the whole fetch (enforced by a watchdog that shuts the socket), 3 redirects plus a loop check, and a content-type allow-list;
+- limits: 10 MB, 15 s for the whole fetch, 3 redirects plus a loop check, and a content-type allow-list. The deadline covers DNS (a thread pool, abandoned at the deadline), connect, the TLS handshake and the body: a watchdog shuts the socket, re-pointed at the TLS socket once it is wrapped, and each read gets only the time left. A run more than 0.5 s over is flagged `over_deadline` in the decision;
+- an empty deny list outside `DEBUG` denies every fetch (`deny_list_unset`); `none` opts out;
+- an `https` page may not redirect to `http` (`scheme_downgrade`);
 - logs every decision and writes it to the audit ledger as `fetch.decision`.
 
 **File quarantine pipeline**:
 - states `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available | rejected`;
 - each step is its own transaction, a guarded state update and an audit event;
+- a database trigger allows only the documented edges, makes `available` and `rejected` final, and keeps the file's identity columns fixed;
 - the type is detected from the content, and the extension and MIME type must agree with it;
 - zip limits (entries, encryption, nesting, real expanded bytes);
 - ClamAV INSTREAM client that fails closed;
@@ -9652,34 +9798,41 @@ None added. Everything uses the Python standard library: `ipaddress`, `socket`, 
 - namespace `tenants/<tenant>/<property or _tenant>/<environment>/<name>` (E-022);
 - `SecretValue` never shows its value in str, repr, format, pickle or JSON; only `reveal()` returns it;
 - create, resolve (success, denied, failure) and revoke are audited with caller and purpose;
-- a reference whose path was changed to point outside its own namespace is denied.
+- a reference whose path points outside its own namespace is denied;
+- a database trigger allows a reference to change only from not revoked to revoked;
+- OpenBao writes use check-and-set 0, so a path is written once.
 
 ## Tests
-Gates, run locally on 2026-12-01 after merging `d80f78e`, with the grant fix, on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
+Gates, run locally on 2026-12-01 after the review repair and the merge `40fae5e`, on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
 
 | Gate | Result |
 |---|---|
-| `make check` | passed: format, lint, mypy strict, 51 core unit tests, contracts, tools, web build and 3 web smoke tests |
-| `make test-integration` | passed: 41 tests, plus `makemigrations --check` |
+| `make check` | passed: format, lint, mypy strict, 60 core unit tests, contracts, tools, web build and 3 web smoke tests |
+| `make test-integration` | passed: 44 tests, plus `makemigrations --check` |
 | `make scan-secrets` | passed, no leaks found |
 | `tools/gate_selftest.sh` | passed, every gate rejects its seeded violation |
 
+What each claim rests on. "Tested" below means a test asserts it; nothing here was tested against real sites, a real OpenBao or a real ClamAV.
 
-- Fetch negative suite (`evidence/R0/R0-008/fetch-negative-suite.txt`, for R0-010), 22 tests, deterministic: a local `ThreadingHTTPServer` plus a fake resolver and connector; no real network. It covers:
+- Fetch negative suite (`evidence/R0/R0-008/fetch-negative-suite.txt`, for R0-010), 31 tests, deterministic. It uses a local `ThreadingHTTPServer`, a local TLS server whose certificate is made per run with `openssl`, and a fake resolver and connector; no real network. It covers:
   - loopback; each private range; link-local; metadata (AWS, GCP, Azure, Alibaba, ECS, IPv6);
   - IPv6 equivalents (mapped, NAT64, 6to4, Teredo, unique-local);
-  - decimal, octal, hex, short and percent-encoded hosts;
+  - decimal, octal, hex, short and percent-encoded hosts; port 0 is not read as the default port;
   - disallowed schemes and confusing URLs; the configured deny list; a name with one private answer among public ones;
-  - a redirect to a private address; a redirect loop and redirect count;
+  - an unset deny list denies every fetch with `DEBUG` off (`deny_list_unset`);
+  - a redirect to a private address; a redirect loop and redirect count; an https→http redirect (`scheme_downgrade`);
   - DNS rebinding directly and on a redirect: the second answer is private, and the test asserts the connection went to the pinned address and the name was resolved once per hop;
-  - an oversized body, both announced and unannounced; a slow response hitting the whole-fetch deadline;
+  - an oversized body: announced (denied before reading), unannounced, and a length header that lies;
+  - time limit, each with a 1 s limit, measured: a plain-HTTP trickle, an HTTPS body trickle, a slow DNS answer. Each must end within the limit plus a margin and not be flagged `over_deadline`. With the M1 fix removed, the HTTPS trickle ran 9.9 s. A trickled TLS handshake is also tested, as a regression check only: CPython already bounds the handshake by the socket timeout, so it passed without the fix too. The 15 s default itself is not timed;
+  - HTTPS: a successful fetch, and a certificate for the wrong name fails;
   - content type; the allow-list; an unresolvable name;
   - positive cases: a public endpoint, public IP literals, and a safe redirect;
-  - injected instructions in a body stay labelled untrusted data;
+  - injected instructions in a body stay labelled untrusted data, and `trust_label` cannot be set by the caller;
   - seeded fuzz of `check_url` and `address_class`.
 - Files:
   - the whole pipeline from quarantined to available, with one audit row per step;
   - read before available is denied;
+  - the runtime role cannot forge state: skipping to `available`, skipping a step, going back, rejecting without a reason, validating without a type, setting evidence without its step, changing the hash, size, name or tenant, inserting a row as `available`, or leaving `available`. With the triggers removed, every case but the tenant move (RLS) succeeded;
   - text extraction from a zip;
   - mismatches rejected: a zip named `.txt`, a wrong MIME type, HTML, and an executable;
   - archive limits, including declared sizes that lie;
@@ -9695,19 +9848,21 @@ Gates, run locally on 2026-12-01 after merging `d80f78e`, with the grant fix, on
   - cross-tenant resolve is denied and audited;
   - names in different tenants and properties do not collide;
   - revoked references and an unavailable store fail closed;
-  - a tampered path is denied; invalid names are rejected;
+  - the runtime role cannot change a reference's version, path, backend, name or creator, cannot un-revoke it and cannot revoke it twice. With the trigger removed, every case succeeded;
+  - a racing create (the path already written) fails and leaves no reference; the fake OpenBao refuses a second write without check-and-set;
+  - a reference row whose path points into another tenant is denied; invalid names are rejected;
   - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_secretreference`;
   - a fake OpenBao server whose error responses echo the value.
 - Fetch audit: a denied fetch is recorded in the tenant ledger with a tenant, and in the platform ledger without one.
-- Reverse migration: `migrate presence_core` to 0003, back to 0002 (both tables dropped), then forward to 0003 again, all OK on a local database created from empty; at 0002 neither table exists.
+- Reverse migration: on a volume created from empty, `migrate` to 0003 (2 tables, 2 guard triggers, 2 guard functions), back to 0002 (none of them), then forward to 0003 again (all back); every step OK.
 
 ## Acceptance criteria
 | Criterion | Result |
 |---|---|
 | Rejects localhost/private/link-local/metadata and unsafe schemes | yes, negative suite |
 | Redirect revalidation tests | yes, redirect to private and rebinding on redirect |
-| Size/time limits | yes, 10 MB and 15 s for the whole fetch, tested |
-| File state machine QUARANTINE → AVAILABLE | yes, audited per step |
+| Size/time limits | yes: 10 MB tested; the whole-fetch deadline tested at 1 s for plain HTTP, HTTPS and DNS (the 15 s default is configuration, not timed) |
+| File state machine QUARANTINE → AVAILABLE | yes, audited per step, and enforced by a database trigger |
 | Tenant-scoped object access | yes, RLS plus cross-tenant read tests |
 | Secret references, not raw credentials, in business modules | yes, `SecretReference` holds no value; checked by dumping the table |
 | No secrets passed to model prompts in tests | yes, a captured prompt is checked |
@@ -9716,12 +9871,30 @@ Gates, run locally on 2026-12-01 after merging `d80f78e`, with the grant fix, on
 
 ## Security checks
 - Untrusted content: fetched bodies and extracted text carry `EXTERNAL_UNTRUSTED`; nothing in the brokers reads content as instructions.
-- Every broker fails closed: errors in policy evaluation, DNS, the scanner or OpenBao deny.
+- Fail closed, as tested: a policy denial, an unresolvable or slow name, an unset deny list, a scanner outage and an unreachable OpenBao each deny or fail without returning content or a value. Not every possible error path has its own test.
 - Production code never uses the `migrator` database alias or sets the tenant itself (checked against the rule in the R0-003 review fix).
-- Independent security review: **pending**. A security-critical task needs one before merge.
+- Independent security review: changes requested → fixed, re-review pending.
 
-## Reviewer
-No independent review yet (pending, see above).
+## Review findings
+The independent review of head `0936c30` is saved in `evidence/R0/R0-008/independent-review.md`.
+
+| Finding | Status |
+|---|---|
+| M1 HTTPS watchdog shut the detached plain socket | fixed: the watchdog follows the TLS socket and each read gets the time left; HTTPS trickle test (9.9 s before, ~1 s after) |
+| M2 runtime role could forge file state and un-revoke secrets | fixed with triggers `fileobject_guard` and `secretreference_guard`; tests run the forged writes as `presence_app` and fail without the triggers. Not column grants: they would make the shared isolation test's zero-row UPDATE/DELETE raise. Follow-up: a pipeline-worker role, since the runtime role can still walk valid edges in order |
+| M3 empty home deny list by default | fixed: `deny_list_unset` outside `DEBUG`, `none` to opt out; tested |
+| M4 evidence overclaimed | fixed: Tests now says what each claim rests on |
+| L1 DNS outside the deadline | fixed: thread pool abandoned at the deadline; slow-DNS test. Limit: 8 hung lookups exhaust the pool (`shortcut:` in code) |
+| L2 https→http redirect allowed | fixed: `scheme_downgrade`; tested |
+| L3 secret create not atomic | fixed: OpenBao check-and-set 0; racing-create test |
+| L4 `trust_label` overridable | fixed: not an init field; tested |
+| L5 ruff ignored every S rule in tests | fixed: only S311 and S608 ignored; one S104 `noqa` with its reason |
+| Nit: port `:0` read as default | fixed; tested |
+| Nit: name unique even after revoke | follow-up: reuse needs versioned OpenBao writes, which check-and-set 0 now forbids |
+| Nit: `create()` takes a plain `str` value | follow-up: accept `SecretValue` and add `sensitive_variables` when an endpoint calls it |
+| Nit: `Content-Disposition` | already a recorded rule for the first file endpoint |
+| R0-006 hint: test cleanup can lift the audit triggers as owner | for the R0-006 re-review: the real fix is ownership by a NOLOGIN role |
+| DELETE still granted on both broker tables | follow-up: a retention role, with the isolation test adapted |
 
 ## Cost/tokens/cache
 Not measured.
@@ -9730,7 +9903,8 @@ Not measured.
 - `LocalObjectStore` stands in for Garage until the S3 adapter exists (marked `shortcut:` in code).
 - OpenBao is not deployed. The client is tested against a fake server; policy and token setup belong to infrastructure work.
 - ClamAV is not running here. Its CPU and memory cost on the Worker VM was **not measured**, which the spec's budget section asks for; measure it when the service is deployed.
-- HTTPS through the broker (certificate and host name checked against the original name) is built but not tested against a local TLS server.
+- HTTPS is tested against a local TLS server with a per-run certificate, not against real sites.
+- `PRESENCE_FETCH_DENY_NETWORKS` empty outside `DEBUG` denies every fetch; `none` is the explicit opt-out for a host with nothing to add.
 - Fetch is GET only. The decision log is the audit ledger (`fetch.decision`), not a separate table.
 - Parsers run in-process for plain text and zip only (marked `shortcut:`); risky formats wait for the ADR-0016 sandbox.
 - No endpoint serves files yet; the first must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
@@ -9739,7 +9913,7 @@ Not measured.
 
 ## Known limitations
 - The first CI run on the PR failed: the new tables had no grant, and local tests had passed only because the old local volume still held the default privileges that R0-003 removed. Fixed by the explicit grant and checked on a fresh volume.
-- The web smoke test leaves its `next start` server running after it ends (the `pnpm exec` child outlives the kill). This predates R0-008; a stale server on the smoke port makes the next run test old code.
+- The web smoke test leaves its `next start` server running after it ends (the `pnpm exec` child outlives the kill). This predates R0-008; a stale server on the smoke port makes the next run test old code. One was still on port 3471 during the repair run; the web code did not change in the repair, so that run's 3 smoke tests are not fresh evidence for it.
 - The web smoke test's default port 3199 was taken by another worktree's server; the gates ran with `PRESENCE_SMOKE_PORT=3471`.
 
 ## Docs updated

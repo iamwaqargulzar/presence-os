@@ -1492,7 +1492,7 @@ Tenant-supplied URLs are not inherently trusted.
 
 Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
 
-Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (every hop), at most 3 redirects, ports 80 and 443, GET only. Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
 
 Denied before connecting:
 - any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
@@ -1500,11 +1500,13 @@ Denied before connecting:
 - internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
 - a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
 
+Time limit: DNS runs on a small thread pool and is abandoned at the deadline; a watchdog shuts the socket (the TLS socket once it is wrapped) when the deadline passes, and each read also gets only the time left. The limit is checked in tests against a plain and a TLS server that trickle bytes; the decision records `over_deadline` if a fetch still ran more than 0.5 s past it. shortcut: an abandoned DNS lookup keeps its pool thread until the system resolver gives up; 8 such lookups at once make further fetches wait, until a non-blocking resolver replaces `getaddrinfo`.
+
 DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
 
 Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
 
-`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. Worker egress rules (R0-009) still apply: the broker is not the only control.
+`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. When it is empty and `DEBUG` is off, every fetch is denied with `deny_list_unset`: the home's public address would otherwise be reachable through hairpin NAT. A host with nothing to add sets it to `none`. Worker egress rules (R0-009) still apply: the broker is not the only control.
 
 ### How to fetch a URL
 
@@ -1550,6 +1552,8 @@ Rules:
 Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
 
 States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+
+The database enforces the same machine (trigger `fileobject_guard`, migration `0003`), for the runtime role and the owner alike: a new row must be `uploaded` with no evidence; only the edges above, or a move to `rejected` with a reason, are allowed; `available` and `rejected` are final; the ID, tenant, hash, size, declared name and type never change; `detected_type` changes only on entering `type_validated`, `scan_version` only on entering `scanned` or `rejected`, and both must be set there. shortcut: code holding the runtime role can still walk the valid edges in order, until the pipeline worker gets its own database role.
 
 Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
 
@@ -1612,6 +1616,8 @@ Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretref
   - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
   - if OpenBao is unreachable, the resolve fails;
   - error messages never include the value or OpenBao's response body.
+- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
 - Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
 
 ### How to use a secret

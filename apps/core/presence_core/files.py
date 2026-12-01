@@ -15,7 +15,7 @@ import socket
 import struct
 import zipfile
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID
@@ -128,7 +128,7 @@ class UntrustedText:
 
     text: str
     source: str
-    trust_label: str = EXTERNAL_UNTRUSTED
+    trust_label: str = field(default=EXTERNAL_UNTRUSTED, init=False)  # no caller can mark it trusted
 
 
 def _key(file: FileObject, suffix: str = "") -> str:
