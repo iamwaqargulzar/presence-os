@@ -12,12 +12,17 @@ policy_out: ACCEPT
 [IPSET inference] # private inference host (optional; may be powered off)
 192.0.2.50 # REPLACE: inference host LAN address
 
-[IPSET private] # everything not on the public Internet
+[IPSET private] # everything not on the public Internet (IPv4 special ranges and IPv6 unique-local)
+0.0.0.0/8
 10.0.0.0/8
+127.0.0.0/8
 172.16.0.0/12
 192.168.0.0/16
 100.64.0.0/10
 169.254.0.0/16
+224.0.0.0/4
+240.0.0.0/4
+fc00::/7
 
 [RULES]
 # Host: web UI and SSH from the management set only. Nothing is published through the tunnel.

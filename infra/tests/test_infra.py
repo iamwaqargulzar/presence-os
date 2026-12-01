@@ -1,6 +1,9 @@
 """Offline checks of the R0-009 infrastructure files: the exposure rules hold before anything is applied."""
 
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -44,7 +47,18 @@ class FirewallTests(unittest.TestCase):
         self.assertEqual(options["policy_in"], "DROP")
         self.assertEqual(
             set(ipsets["private"]),
-            {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"},
+            {
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "127.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+                "169.254.0.0/16",
+                "224.0.0.0/4",
+                "240.0.0.0/4",
+                "fc00::/7",
+            },
         )
         for rule in rules:
             self.assertTrue(rule.startswith("IN"), rule)
@@ -103,6 +117,18 @@ class ProvisioningTests(unittest.TestCase):
         for vmid in VMS:
             self.assertRegex(script, rf"\ncreate {vmid} ")
 
+    def test_backup_job_does_not_prune(self):
+        # Host A may only add backups; retention runs on the backup server (review M5).
+        script = (INFRA / "proxmox" / "vms.sh").read_text()
+        self.assertNotRegex(script, r"(?m)^\s*--prune-backups")
+
+    def test_lan_cannot_open_connections_into_the_vm_bridges(self):
+        interfaces = (INFRA / "proxmox" / "interfaces.presence").read_text()
+        for bridge in ("vmbr1", "vmbr2"):
+            block = interfaces.split(f"iface {bridge}", 1)[1].split("\niface ", 1)[0]
+            self.assertIn("net.ipv4.ip_forward=1", block, bridge)
+            self.assertIn("-i vmbr0 -o vmbr+ -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP", block, bridge)
+
     def test_inference_host_drops_by_default(self):
         nft = (INFRA / "proxmox" / "inference-host.nft").read_text()
         self.assertIn("hook input priority filter; policy drop;", nft)
@@ -117,6 +143,11 @@ class EdgeTests(unittest.TestCase):
         for image in re.findall(r"image: (\S+)", compose):
             self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
 
+    def test_cloudflared_runs_as_its_image_user_with_local_metrics(self):
+        compose = (INFRA / "compose" / "edge.compose.yaml").read_text()
+        self.assertIn('user: "65532:65532"', compose)
+        self.assertIn("--metrics 127.0.0.1:20241", compose)
+
     def test_caddy_binds_locally_without_admin_api(self):
         caddyfile = (INFRA / "compose" / "Caddyfile").read_text()
         self.assertIn("admin off", caddyfile)
@@ -125,8 +156,51 @@ class EdgeTests(unittest.TestCase):
 
     def test_tunnel_sends_everything_to_caddy(self):
         config = (INFRA / "cloudflare" / "cloudflared.yml").read_text()
-        services = re.findall(r"service: (\S+)", config)
-        self.assertEqual(services, ["http://127.0.0.1:8080"])
+        self.assertEqual(set(re.findall(r"service: (\S+)", config)), {"http://127.0.0.1:8080"})
+        self.assertRegex(config, r"\n  - service: http://127\.0\.0\.1:8080\n$")  # catch-all last
+
+    def test_console_requires_an_access_token_at_the_tunnel(self):
+        config = (INFRA / "cloudflare" / "cloudflared.yml").read_text()
+        config = re.sub(r"\s*#.*", "", config)
+        rule = config.split("hostname: console.", 1)[1].split("\n  - ", 1)[0]
+        self.assertRegex(rule, r"access:\s+required: true\s+teamName: \S+\s+audTag: \[\S+\]")
+
+
+class PgBackupTests(unittest.TestCase):
+    """Run pg-backup.sh against stub sudo/psql/pg_dump binaries."""
+
+    def run_backup(self, databases):
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp, "bin")
+            stubs.mkdir()
+            listing = "".join(f"{db}\\n" for db in databases)
+            for name, body in {
+                "sudo": 'shift 2; exec "$@"',  # drop "-u postgres"
+                "psql": f'printf "{listing}"',
+                "pg_dumpall": "echo globals",
+                "pg_dump": 'echo "dump $3"',
+                "logger": 'echo "$@" >> "$DEST/syslog"',
+            }.items():
+                path = stubs / name
+                path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                path.chmod(0o755)
+            dest = Path(tmp, "dest")
+            env = {**os.environ, "PATH": f"{stubs}:{os.environ['PATH']}", "DEST": str(dest)}
+            script = INFRA / "proxmox" / "scripts" / "pg-backup.sh"
+            result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
+            files = sorted(re.sub(r"-\d{8}T\d{6}Z", "", f.name) for f in dest.iterdir())
+            return result.returncode, files, (dest / "syslog").read_text() if "syslog" in files else ""
+
+    def test_dumps_every_database(self):
+        code, files, _ = self.run_backup(["postgres", "presence"])
+        self.assertEqual(code, 0)
+        self.assertEqual(files, ["globals.sql", "postgres.dump", "presence.dump"])
+
+    def test_empty_database_list_fails_and_logs(self):
+        code, files, syslog = self.run_backup([])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(files, ["syslog"])  # no dumps
+        self.assertIn("-p user.err", syslog)
 
 
 if __name__ == "__main__":

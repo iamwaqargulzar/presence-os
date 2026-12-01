@@ -30,7 +30,7 @@ R0 should define internal recovery objectives, then validate them with drills be
 ## R0 strategy and internal objectives (R0-009)
 
 - PostgreSQL: nightly `pg_dump -Fc` per database plus globals at 01:30 on the Data VM (`infra/proxmox/scripts/pg-backup.sh`), kept 7 days on the VM.
-- VMs: nightly Proxmox Backup Server snapshot of all four VMs at 02:30, with the guest agent freezing file systems; keep 7 daily, 4 weekly, 6 monthly. PBS client-side encryption is on; the key is kept offline by the operator, not on host A or C.
+- VMs: nightly Proxmox Backup Server snapshot of all four VMs at 02:30, with the guest agent freezing file systems; keep 7 daily, 4 weekly, 6 monthly, enforced by prune, verify and garbage-collection jobs on host C; host A's backup user can only add backups, so a compromised host A cannot delete them. PBS client-side encryption is on; the key is kept offline by the operator, not on host A or C.
 - Second copy: PBS sync to the encrypted USB drive (interim, not offsite; see the Decision Register). Replaced by the cloud target before the first client's production data.
 - Object storage is inside the Data VM snapshot until R0-011 sets a separate policy.
 

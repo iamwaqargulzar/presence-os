@@ -7,7 +7,7 @@ set -euo pipefail
 STORAGE=${STORAGE:-local-zfs}           # VM disk storage
 PBS_STORAGE=${PBS_STORAGE:-pbs}         # storage ID given to `pvesm add pbs`
 SSH_KEYS=${SSH_KEYS:?path to the operator public key file}
-IMAGE=${IMAGE:-/var/lib/vz/template/debian-13-genericcloud-amd64.qcow2}   # checksum-verified Debian 13 cloud image
+IMAGE=${IMAGE:-/var/lib/vz/template/debian-13-genericcloud-amd64-20261123-2671.qcow2}   # checksum-verified (runbook section 3)
 GW_SERVICES=10.77.10.1
 GW_WORKER=10.77.20.1
 
@@ -32,9 +32,10 @@ create 130 data   4  8192 200 vmbr1 10.77.10.30 "$GW_SERVICES"
 create 140 worker 8 16384 200 vmbr2 10.77.20.10 "$GW_WORKER"
 
 # Nightly snapshot backup of all four VMs to Proxmox Backup Server, after the 01:30 database dump.
+# No --prune-backups: host A's PBS user has DatastoreBackup only and cannot delete backups;
+# retention (7/4/6), verify and GC run as jobs on host C (runbook section 2).
 pvesh create /cluster/backup --id presence-nightly --vmid 110,120,130,140 \
   --storage "$PBS_STORAGE" --schedule '02:30' --mode snapshot --enabled 1 \
-  --prune-backups 'keep-daily=7,keep-weekly=4,keep-monthly=6' \
   --notes-template '{{guestname}}'
 
 echo "Created VMs 110-140 and job presence-nightly. Start them with: for id in 110 120 130 140; do qm start \$id; done"

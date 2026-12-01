@@ -34,7 +34,7 @@ No package dependency added. Two container images are used on the Edge VM only.
 Both run with host networking because Caddy must reach `core.presence.internal` and cloudflared must reach Caddy on 127.0.0.1; neither publishes a port or mounts the Docker socket. Caddy's admin API is off.
 
 ## Tests
-- `make check` passes, including 12 new offline tests in `infra/tests/test_infra.py`: default-drop policies on every VM and the cluster, every inbound accept names a source, SSH only from the Proxmox host, private ranges dropped before general egress, the Worker's first outbound rule drops all private ranges, only Core reaches Data and the inference host, every VM NIC has the firewall on, the inference host drops by default and never opens the raw model ports, the edge publishes no ports and pins images by digest, Caddy binds to 127.0.0.1 with the admin API off and a 404 catch-all, the tunnel sends everything to Caddy.
+- `make check` passes, including the offline tests (18 after the review repair) in `infra/tests/test_infra.py`: default-drop policies on every VM and the cluster, every inbound accept names a source, SSH only from the Proxmox host, private ranges dropped before general egress, the Worker's first outbound rule drops all private ranges, only Core reaches Data and the inference host, every VM NIC has the firewall on, the inference host drops by default and never opens the raw model ports, the edge publishes no ports and pins images by digest, Caddy binds to 127.0.0.1 with the admin API off and a 404 catch-all, the tunnel sends everything to Caddy.
 - Validated with the real tools: `docker compose config -q` (edge compose), `caddy validate` 2.11.9 (Caddyfile), `cloudflared tunnel ingress validate` and `ingress rule` 2026.11.2, `nft -c` in an unprivileged namespace (inference host rules), `bash -n` on all scripts. Not wired into `make`: they need Docker and the images; the offline tests guard the exposure rules.
 - `python3 tools/build_docs.py`: `links: ok`.
 
@@ -49,7 +49,7 @@ Both run with host networking because Caddy must reach `core.presence.internal` 
 ## Acceptance criteria
 | Criterion | Result |
 |---|---|
-| Worker cannot reach management, Proxmox, Data database port, inference raw ports | rules written and tested offline; `verify.sh worker` on hardware: **owner** |
+| Worker cannot reach management, Proxmox, Data database port, inference raw ports | rules written and tested offline; `verify.sh worker` and `verify.sh edge` on hardware: **owner** |
 | Core resolves and reaches the inference hostname | rules and hosts file written; `verify.sh core`: **owner** |
 | From the Internet only the test hostname answers; console gives only the sign-in redirect | edge config validated; Access set-up in `infra/cloudflare/README.md`; `verify.sh internet`: **owner** |
 | One restore drill recorded | template `restore-drill.md`; drill: **owner** |
@@ -62,13 +62,41 @@ Both run with host networking because Caddy must reach `core.presence.internal` 
 1. Fill the placeholders and apply runbook steps 1–6 on hosts A, B (optional) and C.
 2. Store the PBS encryption key offline.
 3. Create the tunnel, DNS records and the Cloudflare Access application.
-4. Run `verify.sh worker`, `core` (inference on and off) and `internet`; paste redacted output here.
+4. Run `verify.sh worker`, `edge`, `core` (inference on and off) and `internet`; paste redacted output here.
 5. Run one restore drill and fill `restore-drill.md`; compare with the objectives.
 6. Pull mains power once to test the UPS shutdown.
 7. Confirm or correct the assumptions in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md` (R0-009 section), especially the VM sizes and address ranges.
+8. Record VM allocations and the remaining CPU, RAM and disk headroom on host A (spec: Cost; review L8).
 
 ## Reviewer
-No independent review yet. This change defines the network boundary, so the owner should review the firewall files and the topology table before applying them.
+Independent review on PR #3 at head `0d05cc6`: changes requested, 2 high, 5 medium, 8 low ([independent-review.md](independent-review.md)). The owner should still review the firewall files and the topology table before applying them.
+
+## Review repair (2026-12-01)
+Starting point: `origin/main` merged in (R0-002 merged; the PR now targets `main`).
+
+| Finding | Repair |
+|---|---|
+| H1 cloudflared cannot read root-only credentials | Checked: the pinned image's user is `65532:65532`. The compose file sets `user: "65532:65532"`; the README installs the credentials with owner 65532 and mode 0400. Test added. |
+| H2 firewall enabled before placeholders replaced | Runbook section 1: stage in `/root/presence-fw/` with `enable: 0`, check that no placeholder is left, copy, `pve-firewall compile`, arm a 10-minute `systemd-run` dead-man switch, enable, check from the LAN and the VPN, cancel. "Before enabling" wording removed. |
+| M1 Data VM never passes `verify.sh core` | Runbook 3.4: PGDG `postgresql-18` and `postgresql-18-pgvector`, `listen_addresses`, a single `hostssl … 10.77.10.20/32 scram-sha-256` line. Object storage is deferred to R0-008 with `OBJECT_STORE_OFF=1` in `verify.sh`. Runbook 3.5 gives the Core bind rule. |
+| M2 restore drill unsafe and vague | Runbook section 8: `qmrestore … 930 --unique 1`, then `link_down=1` and `onboot 0` before the first boot. A logical restore into `scratch_restore`, a row-count check and an RLS check, and a guarded `qm destroy 930 --purge`. The drill template has separate PBS snapshot and dump-file fields. |
+| M3 destructive rollback, no snapshots | Runbook: `qm snapshot <id> pre-<change>` before each VM change, and a copy of `/etc/network/interfaces` first. The rollback backs up VM 130 first, confirms each VM name before `qm destroy`, stops the VMs before restoring the interfaces, and turns the firewall off last. |
+| M4 console protected only by a dashboard setting | `cloudflared.yml` has a console rule with `originRequest.access.required: true` (team and AUD tag are `REPLACE-` placeholders filled on the VM). Validated with `cloudflared tunnel ingress validate` and `ingress rule`. Test added. |
+| M5 PBS prune rights | `--prune-backups` removed from the PVE job. Runbook section 2 adds prune, GC and verify jobs on host C (7/4/6) and sets host A's storage to "keep all". Backup doc and Decision Register updated. Test added. |
+| L1 stale compiled docs | `build_docs.py` rerun and committed. |
+| L2 metrics on 0.0.0.0 | Checked in the pinned image's help. Added `--metrics 127.0.0.1:20241`; the runbook's `ss` check lists it. |
+| L3 `verify.sh` gaps | `resolves` check before closed probes; Worker probes its gateway, Edge and the site's public IP (hairpin); new `edge` role; optional `WAN_IP6` in `internet`. |
+| L4 IPv6 and special ranges | Added `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` and `fc00::/7` to `private`; IPv6 disabled on `vmbr1`/`vmbr2`; Worker hairpin check. Not added: `fe80::/10`, because it could break neighbour discovery (assumption recorded). |
+| L5 host forwarding | Each bridge drops new LAN-to-bridge connections in `FORWARD`, sets `rp_filter=1` and `ip_forward`, and adds the conntrack-zone rule if it is missing, so neither bridge depends on the other. The iptables-backend assumption is noted in the file and in the assumptions. |
+| L6 pinning | Debian image pinned to the dated build `20261123-2671`, with its SHA-512 (from the official `SHA512SUMS`) in the runbook. Docker from Docker's apt repository, with `apt-mark hold`; the exact version is recorded at install. Tunnel login runs through the pinned image. |
+| L7 `pg-backup.sh` | Reads the database list first and fails if it is empty; also dumps `postgres`. Prunes old `.partial` files. A failure logs `user.err` (tag `pg-backup`). Two stub-based tests added. |
+| L8 resource headroom | Left to the owner (item 8 below). |
+
+Follow-ups, not fixed: Docker is held at whatever version is current at install rather than a version written in the repository; `fe80::/10` is left out of the egress drop; the review's PBS and `qmrestore` steps are unverified until the first drill.
+
+Checks after the repair:
+- These pass: `make check` (18 infra tests), `make scan-secrets`, `tools/gate_selftest.sh` and `python3 tools/build_docs.py` (`links: ok`).
+- These also pass: `docker compose config -q`, `caddy validate` 2.11.9, `cloudflared tunnel ingress validate` and `ingress rule` 2026.11.2, `nft -c`, `bash -n` on all scripts, and `ruff check infra`.
 
 ## Cost/tokens/cache
 Not measured; the desktop session does not expose usage to the worker. No paid service used.
