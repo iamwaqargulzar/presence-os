@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, connections, models, transaction
 from django.test import SimpleTestCase
 
 from presence_core.tenancy import tenant_context
@@ -43,8 +43,14 @@ class TenantIsolationTestCase(SimpleTestCase):
 
     def tearDown(self) -> None:
         if self.tenant_tables:
-            with connections["migrator"].cursor() as cursor:
+            audit = [table for table in self.tenant_tables if table.startswith("audit.")]
+            with transaction.atomic(using="migrator"), connections["migrator"].cursor() as cursor:
+                # The append-only triggers block TRUNCATE even for the owner; only a test cleanup lifts them.
+                for table in audit:
+                    cursor.execute(f"ALTER TABLE {table} DISABLE TRIGGER USER")
                 cursor.execute(f"TRUNCATE {', '.join(self.tenant_tables)} CASCADE")
+                for table in audit:
+                    cursor.execute(f"ALTER TABLE {table} ENABLE TRIGGER USER")
         super().tearDown()
 
     @classmethod

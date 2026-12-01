@@ -9611,6 +9611,7 @@ Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md)
 
 - Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
 - Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
+- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` (its review fix, which includes the R0-003 review fix `15237b2`) was merged in as `3b222fa`; the merge was clean.
 - Execution profile: a side session started by the operator's coordinating session and run unattended overnight; no controller exists yet (R0-011).
 - Harness: Claude Code, desktop app.
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
@@ -9618,9 +9619,9 @@ Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md)
 - Task/spec hash: sha256 `951f8909305884c44cde8989790a879665323fb1a16e22b09cb5d2ba7b071421` of `specs/R0/R0-008-security-brokers.md`.
 - Changed files: see `git diff --stat 2d0b5d1..feat/R0-008-security-brokers`.
   - New: `apps/core/presence_core/fetch_broker.py`, `files.py`, `secret_broker.py`, their tests `test_fetch_broker.py`, `test_files.py`, `test_secret_broker.py`, migration `0003_brokers.py`, `contracts/schemas/file-object.schema.json`, `contracts/schemas/secret-reference.schema.json`, `evidence/R0/R0-008/`.
-  - Changed: `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files may use `assert`-style security rules), `.env.example`, the docs listed below.
+  - Changed: `rls_testing.py` (`TenantIsolationTestCase` cleanup lifts the append-only triggers, inside one transaction, only for the `audit.*` tables a test lists), `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files may use `assert`-style security rules), `.env.example`, the docs listed below.
   - `docs/security/audit-ledger.md` (from R0-006) was only reformatted: ruff's markdown code-block check failed on it.
-- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()`. Reverse: see Tests.
+- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()` and an explicit `SELECT, INSERT, UPDATE, DELETE` grant to `presence_app` (grants are per table since the R0-003 fix; there are no default privileges). Reverse: see Tests.
 - Rollback: revert the branch, and migrate back with `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
 
 ## Dependencies (review)
@@ -9654,12 +9655,12 @@ None added. Everything uses the Python standard library: `ipaddress`, `socket`, 
 - a reference whose path was changed to point outside its own namespace is denied.
 
 ## Tests
-Gates, run locally on 2026-12-01 at commit `8ec49f6` plus this report, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
+Gates, run locally on 2026-12-01 after merging `d80f78e`, with the grant fix, on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
 
 | Gate | Result |
 |---|---|
-| `make check` | passed: format, lint, mypy strict, 42 core unit tests, contracts, tools, web build and 3 web smoke tests |
-| `make test-integration` | passed: 36 tests, plus `makemigrations --check` |
+| `make check` | passed: format, lint, mypy strict, 51 core unit tests, contracts, tools, web build and 3 web smoke tests |
+| `make test-integration` | passed: 41 tests, plus `makemigrations --check` |
 | `make scan-secrets` | passed, no leaks found |
 | `tools/gate_selftest.sh` | passed, every gate rejects its seeded violation |
 
@@ -9698,7 +9699,7 @@ Gates, run locally on 2026-12-01 at commit `8ec49f6` plus this report, with `PRE
   - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_secretreference`;
   - a fake OpenBao server whose error responses echo the value.
 - Fetch audit: a denied fetch is recorded in the tenant ledger with a tenant, and in the platform ledger without one.
-- Reverse migration: `migrate presence_core` to 0003, back to 0002 (both tables dropped), then forward to 0003 again, all OK on the local database.
+- Reverse migration: `migrate presence_core` to 0003, back to 0002 (both tables dropped), then forward to 0003 again, all OK on a local database created from empty; at 0002 neither table exists.
 
 ## Acceptance criteria
 | Criterion | Result |
@@ -9737,7 +9738,8 @@ Not measured.
 - Defaults: allowed content types are HTML, plain text, XML, JSON, PDF, RSS and Atom; archives are limited to 1000 entries, 100 MB expanded and 100 times their own size.
 
 ## Known limitations
-- The R0-003 review fix (`15237b2`) is not yet in `feat/R0-006-audit-observability`, so it is not in this branch either. A trial merge conflicts in `tenancy.py` and `tests.py` (R0-006 code); that merge belongs to R0-006. This branch's production code already follows the fix's rule.
+- The first CI run on the PR failed: the new tables had no grant, and local tests had passed only because the old local volume still held the default privileges that R0-003 removed. Fixed by the explicit grant and checked on a fresh volume.
+- The web smoke test leaves its `next start` server running after it ends (the `pnpm exec` child outlives the kill). This predates R0-008; a stale server on the smoke port makes the next run test old code.
 - The web smoke test's default port 3199 was taken by another worktree's server; the gates ran with `PRESENCE_SMOKE_PORT=3471`.
 
 ## Docs updated

@@ -71,4 +71,10 @@ class Migration(migrations.Migration):
         ),
         protect_tenant_table("presence_core_fileobject"),
         protect_tenant_table("presence_core_secretreference"),
+        # Grants are per table, never default privileges (0001).
+        migrations.RunSQL(
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON presence_core_fileobject, presence_core_secretreference "
+            "TO presence_app",
+            reverse_sql="REVOKE ALL ON presence_core_fileobject, presence_core_secretreference FROM presence_app",
+        ),
     ]

@@ -1,5 +1,5 @@
 # R0-008 Fetch Broker negative suite (for R0-010). Deterministic: local test server and fake resolver, no real network.
-# base commit 2d0b5d1; run 2026-12-01T16:22Z
+# branch head 3b222fa (base origin/feat/R0-006-audit-observability d80f78e merged); run 2026-12-01T17:47Z
 test_allow_list_for_high_risk_callers (presence_core.test_fetch_broker.FetchNegativeSuite.test_allow_list_for_high_risk_callers) ... ok
 test_any_blocked_answer_denies_the_name (presence_core.test_fetch_broker.FetchNegativeSuite.test_any_blocked_answer_denies_the_name) ... ok
 test_configured_deny_list (presence_core.test_fetch_broker.FetchNegativeSuite.test_configured_deny_list) ... ok
@@ -24,9 +24,9 @@ test_public_endpoint_succeeds_and_is_recorded (presence_core.test_fetch_broker.F
 test_public_literals_and_ipv6_and_safe_redirect (presence_core.test_fetch_broker.FetchPositiveTests.test_public_literals_and_ipv6_and_safe_redirect) ... ok
 
 ----------------------------------------------------------------------
-Ran 22 tests in 1.445s
+Ran 22 tests in 1.940s
 
 OK
 Found 22 test(s).
-Skipping setup of unused database(s): default, migrator.
+Skipping setup of unused database(s): default.
 System check identified no issues (0 silenced).
