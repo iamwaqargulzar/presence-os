@@ -14,4 +14,7 @@ ALTER ROLE presence_migrator LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOBYPASSRLS
 -- Runtime role: owns nothing and never bypasses row-level security.
 ALTER ROLE presence_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT PASSWORD :'app_pw';
 ALTER DATABASE :"DBNAME" OWNER TO presence_migrator;
+-- Only the migration role (Django creates test databases from it) may connect to the maintenance database.
+REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;
+GRANT CONNECT ON DATABASE postgres TO presence_migrator;
 SQL

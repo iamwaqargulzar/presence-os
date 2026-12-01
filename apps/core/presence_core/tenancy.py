@@ -18,6 +18,8 @@ from presence_core.observability import correlate
 
 TENANT_SETTING = "presence.tenant_id"
 _CURRENT_TENANT = f"NULLIF(current_setting('{TENANT_SETTING}', true), '')::uuid"
+# How PostgreSQL 18 prints the policy expression above (pg_get_expr); unprotected_tenant_tables() compares to it.
+_POLICY_EXPR = "(tenant_id = (NULLIF(current_setting('presence.tenant_id'::text, true), ''::text))::uuid)"
 _TABLE_NAME = re.compile(r"^([a-z_][a-z0-9_]{0,62}\.)?[a-z_][a-z0-9_]{0,62}$")  # optional schema
 _INSUFFICIENT_PRIVILEGE = "42501"  # SQLSTATE for an RLS write rejection or a missing grant
 
@@ -37,10 +39,14 @@ def tenant_context(tenant_id: UUID, using: str = DEFAULT_DB_ALIAS) -> Iterator[N
 
     Nested use restores the outer tenant on exit; on error the rollback restores it.
     """
+    nested = connections[using].in_atomic_block
     with transaction.atomic(using=using), correlate(tenant_id=tenant_id):
         with connections[using].cursor() as cursor:
             cursor.execute("SELECT coalesce(current_setting(%s, true), '')", [TENANT_SETTING])
             (previous,) = cursor.fetchone()
+            if previous and not nested:
+                # Only a session-level SET can leave a value outside a transaction; it would leak to later requests.
+                raise RuntimeError(f"{TENANT_SETTING} was set at session level outside tenant_context")
             cursor.execute("SELECT set_config(%s, %s, true)", [TENANT_SETTING, str(tenant_id)])
         try:
             yield
@@ -54,6 +60,14 @@ def tenant_context(tenant_id: UUID, using: str = DEFAULT_DB_ALIAS) -> Iterator[N
             cursor.execute("SELECT set_config(%s, %s, true)", [TENANT_SETTING, previous])
 
 
+def reset_tenant_setting(**_: Any) -> None:
+    """request_started handler: drop any session-level tenant left on a reused connection (review F2)."""
+    for connection in connections.all(initialized_only=True):
+        if connection.connection is not None:
+            with connection.cursor() as cursor:
+                cursor.execute(f"RESET {TENANT_SETTING}")
+
+
 def current_tenant_id(using: str = DEFAULT_DB_ALIAS) -> UUID | None:
     with connections[using].cursor() as cursor:
         cursor.execute("SELECT nullif(current_setting(%s, true), '')", [TENANT_SETTING])
@@ -65,6 +79,8 @@ def protect_tenant_table(table: str) -> migrations.RunSQL:
     """Migration operation: enable and FORCE row-level security on `table` with the tenant policy.
 
     Put it in the same migration that creates the table. FORCE makes the owner obey the policy too.
+    Frozen (v1): applied migrations call it, so changing its SQL would make new and old databases differ.
+    Never edit it; add protect_tenant_table_v2 instead. test_protect_tenant_table_is_frozen guards this.
     """
     if not _TABLE_NAME.match(table):
         raise ValueError(f"unexpected table name: {table!r}")
@@ -84,18 +100,40 @@ def protect_tenant_table(table: str) -> migrations.RunSQL:
 
 
 def unprotected_tenant_tables(using: str = DEFAULT_DB_ALIAS) -> list[str]:
-    """Tables (any schema) with a tenant_id column that lack enabled and forced RLS or any policy."""
+    """Database objects that could expose tenant rows across tenants. Empty means every tenant table is protected.
+
+    Flags, in every application schema:
+    - a table with a tenant_id column without enabled and forced RLS, or whose only policy is not exactly the
+      permissive tenant_isolation policy for all commands and roles (an extra permissive policy widens access);
+    - any view, materialized view or foreign table with a tenant_id column (they do not apply the table's RLS);
+    - any SECURITY DEFINER function (it runs as its owner, who owns the tables).
+    """
     with connections[using].cursor() as cursor:
         cursor.execute(
             """
+            WITH app_ns AS (
+                SELECT oid FROM pg_namespace
+                WHERE nspname NOT IN ('pg_catalog', 'information_schema') AND nspname NOT LIKE 'pg\\_%%'
+            )
             SELECT c.oid::regclass::text FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id' AND NOT a.attisdropped
-            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'
-              AND c.relkind IN ('r', 'p')
-              AND NOT (c.relrowsecurity AND c.relforcerowsecurity
-                       AND EXISTS (SELECT FROM pg_policy p WHERE p.polrelid = c.oid))
+            WHERE c.relnamespace IN (SELECT oid FROM app_ns) AND (
+                c.relkind IN ('v', 'm', 'f')
+                OR c.relkind IN ('r', 'p') AND NOT (
+                    c.relrowsecurity AND c.relforcerowsecurity
+                    AND (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid) = 1
+                    AND EXISTS (
+                        SELECT FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'tenant_isolation'
+                        AND p.polpermissive AND p.polcmd = '*' AND p.polroles = '{0}'
+                        AND pg_get_expr(p.polqual, p.polrelid) = %s AND pg_get_expr(p.polwithcheck, p.polrelid) = %s
+                    )
+                )
+            )
+            UNION ALL
+            SELECT p.oid::regprocedure::text FROM pg_proc p
+            WHERE p.prosecdef AND p.pronamespace IN (SELECT oid FROM app_ns)
             ORDER BY 1
-            """
+            """,
+            [_POLICY_EXPR, _POLICY_EXPR],
         )
         return [name for (name,) in cursor.fetchall()]
