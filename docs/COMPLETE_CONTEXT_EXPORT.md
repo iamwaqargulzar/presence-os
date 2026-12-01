@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-11-25 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-01 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -329,6 +329,7 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
 - `presence_core.tenancy`: `tenant_context()`, `protect_tenant_table()`, unprotected-table check, `rls_denied` log. `presence_core.rls_testing`: reusable isolation test case.
 - Fixture tables with forced RLS and a composite foreign key; isolation tests run as the runtime role. ADR-0036.
+- Review fixes: the migrator alias exists only for migrate and test jobs (`make migrate`; startup check and source scan); tenant setting reset at request start; stricter unprotected-object check; per-table grants instead of default privileges; no TEMP for PUBLIC.
 
 ## 2026-11-25 — R0-002 CI and environments
 
@@ -2243,29 +2244,38 @@ Revert the commit. The local PostgreSQL volume can be removed with `docker compo
 # FILE: `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`
 
 # ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
-Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review of the role and policy migrations is pending.
+Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-11-25 ([review](../../evidence/R0/R0-003/independent-review.md)) requested changes; decisions 7–10 and the amended 1, 2 and 5 are the fixes (2026-12-01).
 
 ## Context
 R0-003 must separate the migration and runtime roles, set tenant context so a reused connection cannot leak it, decide where FORCE ROW LEVEL SECURITY applies, and stop foreign-key checks from crossing tenants. ADR-0004 and ADR-0033 fix the baseline: shared database, `tenant_id`, RLS, transaction-scoped context, no external pooler at the start.
 
 ## Decision
-1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`.
-2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing.
+1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`. The `migrator` alias exists only when the migrator password is set, and only migrate and test jobs get it (F1).
+2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing. Every request start runs `RESET presence.tenant_id` on open connections, and `tenant_context` refuses a session-level value (F2).
 3. **FORCE on every tenant table.** No per-table exceptions without a new ADR. Data migrations therefore set a tenant context too.
 4. **Composite foreign keys.** Tenant tables reference each other through `(tenant_id, id)`, because foreign-key checks ignore RLS.
-5. **Detection.** A test lists every public table with a `tenant_id` column that lacks enabled and forced RLS or a policy.
+5. **Detection.** A test lists, in every application schema: tenant tables without enabled and forced RLS or without exactly the expected `tenant_isolation` policy; views, materialized views and foreign tables with `tenant_id`; and SECURITY DEFINER functions (F3).
 6. **Tests commit real rows** (`SimpleTestCase`, not `TestCase`), so each tenant context is a real transaction, as in production.
+7. **No owner credentials at runtime (F1).** `check_no_runtime_migrator` refuses to start any process except `manage.py migrate|makemigrations|showmigrations|sqlmigrate|test` when the `migrator` alias exists. A source scan rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers, and any tenant `SET`/`set_config` outside `tenancy.py`.
+8. **Per-table grants, no default privileges (F5).** Each table's migration grants `presence_app` what it needs. Append-only tables grant SELECT and INSERT only. Default privileges were rejected: they are per database (Django's test databases would lack them), they grant UPDATE and DELETE to every future table, and reversing an app migration silently removed them.
+9. **Frozen helper (F6).** `protect_tenant_table` is v1 and never changes; a test pins its SQL. A new policy shape is a new versioned helper.
+10. **Fewer PUBLIC rights (F8).** Migration 0001 revokes TEMPORARY on the database from PUBLIC; `roles.sh` limits CONNECT on the `postgres` database to the migrator.
 
 ## Alternatives considered
 - Session-scoped `SET presence.tenant_id`: leaks through pooled connections. Rejected by ADR-0033.
 - FORCE only on selected tables: the owner role runs migrations and could silently read or write across tenants. Uniform FORCE is simpler to check.
 - A trigger that checks parent tenant: more code than a composite key, and the plain foreign key would still leak existence.
 - Policies generated by a third-party library: a dependency for three SQL statements.
+- Separate settings module for migrate jobs (F1): two settings files to keep in step; an alias that exists only when its password is set, plus a startup check, needs no second file.
+- Default privileges set in `roles.sh` (F5): do not reach test databases, and still grant UPDATE and DELETE to append-only tables.
 
 ## Consequences
 - Every query on a tenant table needs `tenant_context()`; forgetting it returns nothing rather than leaking.
 - `presence_migrator` has CREATEDB in development and CI only; production provisioning (R0-007/R0-008) must create it without CREATEDB.
-- Tables created before migration 0001 are not granted to `presence_app`.
+- Tables Django creates itself (`django_migrations`, `django_content_type`) are not granted to `presence_app`.
+- A globally unique primary key lets a caller who chooses IDs learn that an ID exists; IDs are generated on the server only (F4, accepted risk).
+- `rls_denied` is logged only inside `tenant_context` and not counted; a counter and logging outside the context wait for metrics infrastructure (F7, follow-up).
+- Developers with an older local volume reset it (`docker compose down -v`), because migration 0001 changed before merge.
 
 ## Security impact
 Isolation is enforced by the database for both roles. The runtime role cannot change policies, truncate, or bypass RLS.
@@ -7196,7 +7206,7 @@ uv run python -c "import secrets; print(secrets.token_urlsafe(50))"
 ```
 `.env` is ignored by Git. Never commit it.
 
-Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role: `uv run python apps/core/manage.py migrate --database migrator`. If your PostgreSQL volume predates R0-003, run `make services-up` once more, or reset it with `docker compose down -v`.
+Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role with `make migrate`. The Makefile passes `PRESENCE_DB_MIGRATOR_PASSWORD` only to `services-up`, `migrate` and `test-integration`; `make dev-core` and any other running process never get it, and Django refuses to start a runtime process that has it. If your PostgreSQL volume predates R0-003, or was migrated before the R0-003 review fixes, reset it with `docker compose down -v` and run `make migrate` again.
 
 ## 3. Check everything
 ```bash
@@ -7694,16 +7704,20 @@ Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-ten
 | Role | Used by | Attributes |
 |---|---|---|
 | bootstrap superuser (`POSTGRES_USER`) | `infra/postgres/roles.sh` only | creates the two roles below; Django never connects as it |
-| `presence_migrator` | Django alias `migrator`: `manage.py migrate --database migrator` | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
-| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; SELECT/INSERT/UPDATE/DELETE on tables (no TRUNCATE) through default privileges |
+| `presence_migrator` | Django alias `migrator`, defined only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set: `make migrate` and the test runner | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
+| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; only the privileges each table's migration grants it (no TRUNCATE); no TEMP on the database; no CONNECT to the `postgres` database |
 
+- **The runtime never holds the owner's credentials.** The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
+- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate` or `test`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
 - A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
-- Default privileges are granted in `presence_core` migration 0001, so they cover tables created after it. Tables created earlier (`django_migrations`, `django_content_type`) are not readable by `presence_app`; a later task that needs them grants them in a migration.
+- No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
 - Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
 - `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
 
 ## Tenant context
 
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
 - `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
 - Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows and every write is rejected (fails closed).
 - Cost: two extra statements per transaction. This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
@@ -7727,15 +7741,25 @@ PostgreSQL runs foreign-key checks without row security. A plain `child.parent_i
 
 Unique constraints have the same property: a unique violation can reveal another tenant's value. Include `tenant_id` in every unique constraint on a tenant table, unless global uniqueness is the point.
 
+The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
+
 ## How to add a tenant table
 
 1. Give the model a non-null `tenant_id = models.UUIDField()`.
-2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse.
-3. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
-4. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
-5. Run all queries inside `tenant_context()`.
+2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse. The helper is frozen because applied migrations call it; a new policy shape is a new `protect_tenant_table_v2`.
+3. In the same migration, grant the runtime role only what it needs, for example `GRANT SELECT, INSERT, UPDATE, DELETE ON <table> TO presence_app`. **Append-only tables** (such as the audit log) grant `SELECT, INSERT` only, never `UPDATE` or `DELETE`, and a test asserts `has_table_privilege` is false for both.
+4. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
+5. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
+6. Run all queries inside `tenant_context()`.
 
-`test_every_tenant_table_is_protected` fails if any table with a `tenant_id` column lacks enabled and forced RLS or a policy.
+`test_every_tenant_table_is_protected` (`unprotected_tenant_tables`) checks every application schema. It fails on any of these:
+
+- a table with a `tenant_id` column that lacks enabled and forced RLS;
+- a table whose policies are not exactly the one permissive `tenant_isolation` policy, with the expected expression, for all commands and roles;
+- any view, materialized view or foreign table with a `tenant_id` column;
+- any SECURITY DEFINER function.
+
+A view that must exist needs `security_invoker` and an ADR.
 
 ## Observability
 
@@ -8863,6 +8887,10 @@ No independent review. The owner reviews the protected files before adding the l
 ## Cost/tokens/cache
 Not measured. CI runs on free standard runners (public repository); one run takes about 2 minutes.
 
+## Fixed after the first parallel runs
+- `make scan-secrets` scanned every fetched branch, so one pull request failed on another branch's commit. It now scans only `HEAD`'s history.
+- The gitleaks container could not read a git worktree's `.git` file, so the pre-commit hook and the self-test failed inside worktrees. The shared `.git` directory is now mounted as well. Checked: a seeded credential in a worktree is rejected.
+
 ## Known limitations
 - `uv audit` is experimental.
 - The licence-check gate has no owning task.
@@ -8874,26 +8902,170 @@ Not measured. CI runs on free standard runners (public repository); one run take
 
 ---
 
+# FILE: `evidence/R0/R0-003/independent-review.md`
+
+# R0-003 Independent Review
+
+Posted on pull request #4 by an independent Claude Code session on 2026-11-25. It is copied below the line unchanged, except that every heading is one level lower. The fixes are listed in [the report](report.md#review-findings-and-fixes) and [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md).
+
+---
+
+## R0-003 independent security review
+
+- Pull request: #4 (`feat/R0-003-postgres-rls`), head `219e776`
+- Reviewed against: `specs/R0/R0-003-postgres-rls.md`, ADR-0036, `docs/security/database-tenancy-rls.md`, `evidence/R0/R0-003/report.md`
+- Diff: `git diff origin/feat/R0-002-ci-environments...HEAD`, plus the connected code (settings, router, `infra/postgres/roles.sh`, Makefile, compose)
+- Reviewer: an independent Claude Code session (Opus 5.5) that did not write the code. No code was changed. Every mutation below was made in place, tested, then reverted with `git checkout`; the tree is clean.
+- Date: 2026-11-25
+
+### Verdict
+
+**Changes requested. No blocker. One major finding.**
+
+The RLS core is sound. Every tenant table has ENABLE and FORCE. The policy covers all commands with matching USING and WITH CHECK. The tenant context is transaction-scoped, and the code fails closed. The runtime role is not the owner and has no BYPASSRLS. The tests run as the runtime role, and they catch every weakened policy I tried.
+
+The major finding is that the runtime process holds the owner (migrator) credentials. This breaks the spec's rule that the migration role is "never used at runtime". I showed live that one `connections["migrator"]` call in the web process can turn off FORCE and read every tenant's rows. Fix it before merge, or record it as an owner-accepted exception with a deadline, before R0-004 adds request handling. The minor findings can go into follow-up tasks.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `make check` | pass (rc=0) |
+| `make test-integration` | pass (rc=0): 12 tests OK; `makemigrations --check` reports "No changes detected" |
+| `tools/gate_selftest.sh` | pass (rc=0): every gate rejected its seeded violation |
+
+Environment: `.env` built from `.env.example` with `PRESENCE_DB_PORT=15441` and random passwords (`openssl rand -hex 24`); PostgreSQL 18.7 in compose. `.env` is git-ignored and was not committed.
+
+### Mutation testing (do the tests fail when isolation is weakened?)
+
+Each mutation was applied to `apps/core/presence_core/tenancy.py` or `settings.py`, followed by `make test-integration`, then reverted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Policy `USING (true) WITH CHECK (true)` | killed: 11 failures, 3 errors |
+| M2 | `WITH CHECK (true)` only | killed: 5 failures (insert into another tenant, insert with no context, denial logging) |
+| M3 | Fail-open `coalesce(current_tenant, tenant_id)` | killed: 3 failures |
+| M4 | FORCE removed | killed, but only by the detection test and the migration test. The isolation tests still pass because the runtime role is not the owner, as intended. |
+| M5 | RLS not enabled | killed: 14 failures, 3 errors |
+| M6 | `set_config(..., false)` (session scope) | killed: 4 failures (pooled leak, cleared after an error, no context) |
+| M7 | Runtime alias connects as `presence_migrator` | killed by 1 test only (the role-attribute test). FORCE keeps the isolation tests passing even as the owner, so that single test is the only guard. Keep it. |
+
+The suite is effective.
+
+### Live probes (dev database migrated with `--database migrator`)
+
+Good:
+- `presence_app` is NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT. It owns nothing, has no role memberships and has no CREATE on `public`.
+- Both fixture tables have `relrowsecurity = t` and `relforcerowsecurity = t`. `presence_app` has `arwd` only, with no TRUNCATE, REFERENCES or TRIGGER.
+- There are no SECURITY DEFINER functions or views in `public`.
+- `pg_stats` shows `presence_app` 0 rows for the RLS tables, so column statistics do not leak.
+- A malformed tenant value raises a uuid cast error, so it fails closed.
+- `manage.py migrate` without `--database migrator` fails loudly with "permission denied for schema public", so it fails closed.
+- The composite FK `(tenant_id, parent_id)` stops a child row from pointing at another tenant's parent.
+
+Problems (detailed in the findings below):
+- From the runtime Django process, `connections["migrator"]` ran `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` and then `.using("migrator")` read all 51 of tenant B's rows. I rolled this back and confirmed `relforcerowsecurity` is still `t`.
+- A session-level `SET presence.tenant_id = '<B>'` run as `presence_app` outside any transaction persists on the connection: 51 of tenant B's rows were visible with no `tenant_context`.
+- Primary-key existence oracle: tenant A inserting a row with tenant B's UUID gets `duplicate key value violates unique constraint presence_core_rlsfixtureparent_pkey`; a fresh UUID inserts fine.
+- `presence_app` has TEMP on the database and CONNECT to the `postgres` database, both through PUBLIC.
+
+### Findings
+
+#### F1 — MAJOR: the runtime process holds the owner credentials
+
+- **Where:** `apps/core/presence_core/settings.py:35-39`. The `migrator` alias (USER `presence_migrator`, password from `PRESENCE_DB_MIGRATOR_PASSWORD`) is defined in the same settings module the web and worker processes load. Only the router's `allow_migrate` restricts it, and that restricts migrations, not queries.
+- **Spec:** `specs/R0/R0-003-postgres-rls.md` says the migration/owner role is "never used at runtime". ADR-0036 assumes the same split.
+- **Failure scenario:** a stray `.using("migrator")`, a `connections["migrator"]` in a later module, a SQL injection that reaches that alias, or any code-execution bug in the web process gets the schema owner. The owner can run `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, `DROP POLICY`, or simply read every tenant's rows. I demonstrated this live (see the probes above). It also puts the owner password in every runtime environment, its process memory and any crash dump.
+- **Fix:**
+  1. Define the `migrator` alias only for migrate and test jobs. For example, add it only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set, or only in a separate `settings_migrate` module used by `make migrate` and the test runner.
+  2. Never pass `PRESENCE_DB_MIGRATOR_PASSWORD` to the runtime deployment. Say this in `.env.example` and the deployment docs.
+  3. Add a gate that rejects `using("migrator")`, `using('migrator')` and `connections["migrator"]` outside migrations and test helpers.
+  4. Add a startup check that fails when a runtime process (not migrate, not test) has a `migrator` alias configured.
+
+#### F2 — MINOR: a session-level SET leaks across pooled requests
+
+- **Where:** `apps/core/presence_core/tenancy.py:42,52` are correct (`set_config(..., true)`), but nothing stops other code doing the wrong thing. `settings.py:30` sets `CONN_MAX_AGE = 60`, so connections are reused across requests.
+- **Failure scenario:** one raw-SQL `SET presence.tenant_id = ...` or `set_config(..., false)` anywhere in the runtime persists on that connection. Later requests on it with no `tenant_context` see that tenant's rows, so the code fails open instead of closed. I showed live that 51 of tenant B's rows were visible this way.
+- **Fix:** (a) on connection checkout or request start, run `RESET presence.tenant_id`, or assert `current_setting('presence.tenant_id', true)` is empty, for example through middleware or the `connection_created` and request-started signals; (b) add a gate that rejects `SET presence.` and `set_config(` with a non-`true` third argument outside `tenancy.py`; (c) when `tenant_context` is not nested, assert the outer value is empty.
+
+#### F3 — MINOR: the unprotected-table check accepts any policy
+
+- **Where:** `apps/core/presence_core/tenancy.py:84-95` (`unprotected_tenant_tables`), especially line 92 (`nspname = 'public' AND relkind IN ('r','p')`) and line 94 (`EXISTS (SELECT FROM pg_policy ...)`).
+- **Failure scenario:**
+  - A later table with `CREATE POLICY p ON t USING (true)` passes the check.
+  - So does a protected table with an extra PERMISSIVE policy. Permissive policies are ORed, so the extra one widens what each tenant sees.
+  - Tenant data in a materialized view (`m`), a view (`v`), a foreign table (`f`) or another schema is never checked. A materialized view ignores RLS completely.
+- **Fix:**
+  - Compare each table's policies in `pg_policies` (`qual`, `with_check`, `permissive`, `cmd`, `roles`) against the expected `tenant_isolation` expression, and flag any extra policy.
+  - Flag any relkind `m`, `v` or `f`, in any non-system schema, that has a `tenant_id` column.
+  - Also fail on any `prosecdef` function in application schemas.
+
+#### F4 — MINOR: the primary key works as a cross-tenant existence oracle
+
+- **Where:** the fixture models use a globally unique UUID primary key, so the PK constraint is checked against every tenant's rows. `docs/security/database-tenancy-rls.md:45` covers unique constraints but not the primary key.
+- **Failure scenario:** a tenant who can choose IDs on insert (client-supplied UUIDs, imports, sync) can test whether an ID exists in another tenant from the duplicate-key error. This matters once IDs appear in URLs (R0-004 and later).
+- **Fix:** generate IDs on the server only and never accept a client-chosen PK, or map unique violations to a generic error. Add a sentence to the doc next to line 45, or record it as an accepted risk.
+
+#### F5 — MINOR: default privileges are set in an app migration
+
+- **Where:** `apps/core/presence_core/migrations/0001_tenant_rls_fixtures.py:19-23`.
+- **Failure scenarios:**
+  1. Ordering: tables created before this migration runs (`django_migrations`, `django_content_type`) get no runtime grant. The report already lists this as a known gap.
+  2. `migrate presence_core zero` revokes the default grants, so tables created later by other apps silently get none.
+  3. The defaults grant full SELECT/INSERT/UPDATE/DELETE on every future table. That includes append-only tables such as the R0-006 audit log, which must not allow UPDATE or DELETE. Someone has to remember to revoke them each time.
+- **Fix:** set the default privileges in role bootstrap (`infra/postgres/roles.sh`) or in a first migration that every app depends on. Or drop them and grant per table explicitly in the migration that creates each table. Either way, note the append-only exception in the "How to add a tenant table" section of the doc.
+
+#### F6 — MINOR: a historical migration calls the live helper
+
+- **Where:** `0001_tenant_rls_fixtures.py:52-53` call `protect_tenant_table()` from `tenancy.py:62`.
+- **Failure scenario:** a later edit to `protect_tenant_table` (a new policy expression, a FOR clause, a rename) silently changes what migration 0001 does on fresh databases but not on existing ones. Dev, CI and production then drift apart, and `makemigrations --check` cannot detect it.
+- **Fix:** freeze the SQL inside the migration, or treat the helper as versioned (`protect_tenant_table_v1`) and only ever add new versions.
+
+#### F7 — MINOR: RLS denials are only partly observable
+
+- **Where:** `tenancy.py:47`. Only a SQLSTATE 42501 raised inside `tenant_context` is logged as `rls_denied`.
+- **Failure scenario:** denials outside a context are not logged, and nothing counts denials, although the spec's observability section says to "count and log" RLS failures. A read filtered by RLS returns no rows rather than an error, which is expected and cannot be logged.
+- **Fix:** log denials wherever they happen (for example, a database error handler or middleware) and add a counter, or narrow the spec wording in the report.
+
+#### F8 — NIT: PUBLIC grants that the runtime role does not need
+
+- **Where:** role provisioning (`infra/postgres/roles.sh`).
+- **Scenario:** `presence_app` inherits TEMP (it can create temporary tables and `pg_temp` functions) and CONNECT to the `postgres` database from PUBLIC. Neither breaks RLS, but they widen what an attacker who gets SQL access can do.
+- **Fix:** `REVOKE TEMPORARY ON DATABASE presence FROM PUBLIC; REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;` (or the equivalent per database) in provisioning, then grant only what is needed.
+
+#### F9 — NIT: the migrator has CREATEDB in dev and CI
+
+Already listed in the report's known limitations. The test runner needs it. Make sure production provisioning does not copy it.
+
+### Not checked
+
+- Production provisioning and secret delivery, which do not exist yet.
+- Performance of the policy expression on large tables.
+- Behaviour behind a transaction-mode pooler (PgBouncer). Transaction-scoped `set_config` is the right choice for that; it was not tested.
+
+
+---
+
 # FILE: `evidence/R0/R0-003/report.md`
 
 # Implementation Report — R0-003 PostgreSQL Tenancy and Row Level Security
 
-Written 2026-11-25. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
+Written 2026-11-25; updated 2026-12-01 after the independent review. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
 
-- Starting commit: `00d2b03` (fix(docs): skip agent worktrees when building the context export), branch based on R0-002.
+- Starting commit: `00d2b03` (fix(docs): skip agent worktrees when building the context export), branch based on R0-002; R0-002's worktree secret-scan fix (`f208a1c`) merged in afterwards.
 - Resulting commit: the head of branch `feat/R0-003-postgres-rls`. It contains this report, so it cannot name its own hash.
 - Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
 - Harness: Claude Code, desktop app.
 - Model: Claude Opus 5.5 (`claude-opus-5-5`).
 - Reasoning: default for the session.
 - Task/spec hash: sha256 `5f902b7eebfc43156836b5fd55d7656a67c9f619de1ddb888ae0b3399b099c94` of `specs/R0/R0-003-postgres-rls.md` (revision 2).
-- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, `Makefile` (one line), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
-- Migrations: `presence_core` 0001 — default privileges for `presence_app`, two fixture tables, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
+- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, new `apps.py`, `Makefile` (migrator password limited to three targets, new `migrate` target), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
+- Migrations: `presence_core` 0001 — TEMPORARY revoked from PUBLIC, two fixture tables, per-table grants to `presence_app`, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
 - Rollback: revert the branch; locally `docker compose down -v` removes the roles and data.
 
 ## What was built
 - Roles `presence_migrator` (owns the schema) and `presence_app` (runtime), created idempotently by `infra/postgres/roles.sh` on `make services-up`.
-- Two Django aliases; a router allows migrations only on `migrator`.
+- Two Django aliases; `migrator` exists only for migrate and test jobs, a startup check refuses it anywhere else, and a router allows migrations only on it.
 - `tenant_context()`: transaction-scoped `presence.tenant_id`, nested use restores the outer tenant; RLS write denials logged as `rls_denied` with tenant and SQLSTATE only.
 - `protect_tenant_table()`: one migration operation for ENABLE + FORCE + policy, with a reverse.
 - `unprotected_tenant_tables()` and a test that fails on any unprotected tenant table.
@@ -8903,7 +9075,9 @@ Written 2026-11-25. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). De
 None added.
 
 ## Tests
-- `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
+- After the review fixes (2026-12-01), in this worktree with `PRESENCE_DB_PORT=15451`: `make check` passes; `make test-integration` passes 14 tests; `make scan-secrets` scans 10 commits and finds no leaks; `tools/gate_selftest.sh` reports that all gates reject seeded violations. Mutation check: with the request-start reset disabled, `test_session_level_tenant_is_reset_at_request_start` fails.
+- New tests from the review: the startup check refuses a runtime process with the `migrator` alias and allows migrate and test jobs; the source scan finds no forbidden use in the code and finds each seeded violation; the helper SQL is pinned; the runtime role has no TEMPORARY and cannot connect to `postgres`; a session-level `SET` is reset at request start and refused by `tenant_context`; a wrong policy expression, an extra permissive policy, a view, a materialized view and a SECURITY DEFINER function are each detected.
+- Before the review: `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
   - role attributes: not superuser, no BYPASSRLS, no CREATEROLE/CREATEDB, owns no relation, not a member of the owner role, no TRUNCATE;
   - parent and child: cross-tenant SELECT hidden, UPDATE and DELETE affect 0 rows, INSERT into and moving a row to another tenant rejected, other tenant's row unchanged;
   - no tenant context: zero rows, deletes nothing, insert rejected;
@@ -8913,7 +9087,9 @@ None added.
   - migration 0001 reverses and reapplies;
   - an RLS denial is logged without row contents.
 - `make check` passes (format, lint, mypy strict, unit tests, web build and tests).
-- `python3 tools/ci_run.py`: static, unit, integration, security and protected-paths pass. `gate-selftest` fails locally on one check: the dockerized gitleaks cannot read the main `.git` from inside a Git worktree, scans 0 commits and exits 0. This is the worktree environment, not this change; it does not occur in CI's normal checkout. See known limitations.
+- `python3 tools/ci_run.py`: static, unit, integration, security and protected-paths pass.
+- After merging `f208a1c`, rerun in this worktree: `make check`, `make scan-secrets` (9 commits scanned, no leaks), `make test-integration` (12 tests) and `tools/gate_selftest.sh` (all gates reject seeded violations, including the pre-commit secret scan) all pass.
+- The first commit (`4634b15`) ran the pre-commit hook (no `--no-verify`), but before `f208a1c` the hook's gitleaks scanned nothing in a worktree; its diff was checked for secrets by hand, and `make scan-secrets` now covers it.
 
 ## Security checks
 - Isolation is enforced by the database for both roles (FORCE), so the owner role cannot cross tenants by accident either.
@@ -8935,19 +9111,36 @@ None added.
 | isolation holds through joins and relationships | yes, tested |
 
 ## Reviewer
-**Independent review of the role and policy migrations is still pending.** The spec's definition of done requires it for this security-sensitive task. Items for the reviewer: `infra/postgres/roles.sh`, migration `0001_tenant_rls_fixtures.py`, `tenancy.py`.
+An independent Claude Code session (Opus 5.5) reviewed head `219e776` on 2026-11-25 and requested changes: one major finding, no blocker ([review](independent-review.md)). The fixes below are not yet re-reviewed.
+
+## Review findings and fixes
+| Finding | Fix |
+|---|---|
+| F1 major: runtime holds the owner credentials | The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. `presence_core.apps.check_no_runtime_migrator` refuses to start any other process that has it. `forbidden_db_access` rejects `using("migrator")` / `connections["migrator"]` outside migrations and test helpers. Documented in `.env.example`, the bootstrap runbook and the design doc. |
+| F2: session-level SET leaks | `RESET presence.tenant_id` on open connections at every request start. `tenant_context` refuses a session-level value. The source scan rejects `SET presence.` and `set_config(` outside `tenancy.py`. The reviewer's leak is a test. |
+| F3: any policy accepted | The check requires exactly one permissive `tenant_isolation` policy for all commands and roles with the expected expression. It flags views, materialized views and foreign tables with `tenant_id`, and SECURITY DEFINER functions, in every application schema. |
+| F4: primary key existence oracle | Accepted risk, documented: IDs are generated on the server only; map unique violations to a generic error if client IDs are ever accepted. |
+| F5: default privileges in an app migration | Removed. Grants are per table in the creating migration. Append-only rule in "How to add a tenant table". **R0-006 (PR #6) must grant its audit table explicitly (`SELECT, INSERT` only).** |
+| F6: migration calls the live helper | `protect_tenant_table` declared frozen (v1); `test_protect_tenant_table_is_frozen` pins its SQL. |
+| F7: denials partly observable | Follow-up: log denials outside `tenant_context` and add a counter when metrics infrastructure exists (R0-005 observability). |
+| F8: PUBLIC TEMP and CONNECT | TEMPORARY revoked from PUBLIC in migration 0001; CONNECT on `postgres` limited to the migrator in `roles.sh`. Tested. |
+| F9: CREATEDB in dev/CI | Unchanged; listed below. |
 
 ## Cost/tokens/cache
 Not measured; the desktop session does not expose usage to the worker. No paid service used.
 
 ## Known limitations
 - `presence_migrator` has CREATEDB for test databases; production provisioning must omit it.
-- `django_migrations` and `django_content_type` were created before the default privileges and are not granted to `presence_app`.
-- `tools/gate_selftest.sh` secret-scan check fails inside a Git worktree (dockerized gitleaks sees no repository and passes). The scan fails open on a git error there; worth a follow-up so it fails closed.
+- `django_migrations` and `django_content_type` are not granted to `presence_app`.
+- Migration 0001 changed after first push (before merge): local volumes migrated earlier need `docker compose down -v`.
+- The policy-expression check compares PostgreSQL 18's printed form; a major PostgreSQL upgrade may need the constant updated (the test then fails, it does not pass silently).
+- Foreign tables (`f`) are covered by the check's query but not by a seeded test (needs an FDW extension).
+- `check_no_runtime_migrator` reads `sys.argv`; a future worker entry point must not be named `manage.py test`.
+- F7 observability follow-up above.
 - `.github/workflows/ci.yml` and `Makefile` are protected paths; the pull request needs the owner's label.
 
 ## Docs updated
-`docs/security/database-tenancy-rls.md`, ADR-0036, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+`docs/security/database-tenancy-rls.md`, ADR-0036, `.env.example`, `evidence/R0/R0-003/independent-review.md`, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
 
 
 ---
