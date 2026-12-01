@@ -19,6 +19,13 @@
 - Workflow conventions, versioning and worker deployment policy, outbox design: `docs/architecture/workflows-and-temporal.md`; new guide `docs/architecture/how-to-write-a-workflow.md`. ADR-0037.
 - Review repair (2026-12-01): tenant-scoped activities are synchronous on a worker thread pool; `TenantContext.tenant_id` is a UUID; artifact blobs are keyed by tenant; the workflow checks its ID against the input tenant; `revalidate()` refuses unknown actions; atomic checkpoint marker and bounded retries; four replay histories cover the human wait. ADR renumbered from 0036 to 0037.
 
+## 2026-11-25 — R0-006 audit and observability
+
+- Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.
+- Redaction of secrets and personal data in every log line and audit row, with a `redactions` count; correlation IDs via `observability.correlate()`; W3C `traceparent` continued from the web proxy to the core.
+- Event catalogue and emit guide in `docs/security/audit-ledger.md`; `PRESENCE_SMOKE_PORT` overrides the web smoke-test port.
+- Review fixes: triggers make audit rows append-only for every role, the owner included; the database sets `occurred_at`; per-column grants after `REVOKE ALL`; NOLOGIN role `presence_audit_reader` for platform events; wider redaction and an `audit_redacted` warning; reserved log keys protected; the public web edge starts its own trace (`linked_trace_id`).
+
 ## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
 
 - Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.

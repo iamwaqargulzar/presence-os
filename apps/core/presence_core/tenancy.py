@@ -14,11 +14,13 @@ from uuid import UUID
 
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, migrations, transaction
 
+from presence_core.observability import correlate
+
 TENANT_SETTING = "presence.tenant_id"
 _CURRENT_TENANT = f"NULLIF(current_setting('{TENANT_SETTING}', true), '')::uuid"
 # How PostgreSQL 18 prints the policy expression above (pg_get_expr); unprotected_tenant_tables() compares to it.
 _POLICY_EXPR = "(tenant_id = (NULLIF(current_setting('presence.tenant_id'::text, true), ''::text))::uuid)"
-_TABLE_NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_TABLE_NAME = re.compile(r"^([a-z_][a-z0-9_]{0,62}\.)?[a-z_][a-z0-9_]{0,62}$")  # optional schema
 _INSUFFICIENT_PRIVILEGE = "42501"  # SQLSTATE for an RLS write rejection or a missing grant
 
 logger = logging.getLogger("presence.rls")
@@ -38,7 +40,7 @@ def tenant_context(tenant_id: UUID, using: str = DEFAULT_DB_ALIAS) -> Iterator[N
     Nested use restores the outer tenant on exit; on error the rollback restores it.
     """
     nested = connections[using].in_atomic_block
-    with transaction.atomic(using=using):
+    with transaction.atomic(using=using), correlate(tenant_id=tenant_id):
         with connections[using].cursor() as cursor:
             cursor.execute("SELECT coalesce(current_setting(%s, true), '')", [TENANT_SETTING])
             (previous,) = cursor.fetchone()
