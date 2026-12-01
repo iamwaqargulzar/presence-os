@@ -9716,12 +9716,12 @@ None added. `jsonschema` was already a dev dependency and the import-boundary te
   - re-syncing an unchanged seed changes nothing;
   - the runtime role stores a bench run.
 
-Gate results, run locally on 2026-12-01:
+Gate results, run locally on 2026-12-01 after merging the base again (`d80f78e`):
 
 | Gate | Result |
 |---|---|
 | `make check` (fmt-check, lint, typecheck, unit tests, web) | passed |
-| `make test-integration` (makemigrations --check, 26 integration tests across the app) | passed |
+| `make test-integration` (makemigrations --check, 29 integration tests across the app) | passed |
 | `make scan-secrets` | passed |
 | `tools/gate_selftest.sh` | passed |
 | `python3 tools/build_docs.py` | `links: ok` |
@@ -9775,6 +9775,7 @@ Not measured for the session. Tests and the seed run use the fake adapter and sp
 - The verifier is in the repository, so it is readable by a worker with repository access. Hiding it waits for R0-012.
 - The low-cost profile's `public`-only data class for new tenants is R1-012.
 - The registry seed has no operator UI; edits are reviewed like code.
+- Found in the base, not fixed here: the web smoke test (`apps/web/test/smoke.test.js`) leaves its `next-server` running after `make test`. The next run then tests the stale server, and after a code change it fails. Stop the leftover process before rerunning.
 
 ## Docs updated
 `docs/ai/capability-gateway.md`, `docs/ai/model-harness-registry.md`, `docs/ai/presencebench.md`, `benchmarks/presencebench/README.md`, `evals/README.md`, `docs/security/audit-ledger.md`, `docs/delivery/gates.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
