@@ -5,6 +5,7 @@ credentials. Each test builds a throwaway git repository with a broken calc.py f
 """
 
 import dataclasses
+import json
 import shutil
 import sys
 import tempfile
@@ -17,6 +18,7 @@ from typing import Any
 from django.db import DatabaseError, connections, transaction
 from django.test import SimpleTestCase, tag
 from django.utils import timezone
+from jsonschema import Draft202012Validator, FormatChecker
 
 from presence_core.ai.gateway import CredentialClass
 from presence_core.ai.models import ExecutionProfile, Harness, RunApproval
@@ -38,6 +40,7 @@ from presence_core.devctl.models import DevelopmentEvent, DevelopmentRun, TaskLe
 from presence_core.devctl.taskgraph import depends_on, read_task_graph
 
 OWNER = "migrator"
+SCHEMA = json.loads((Path(__file__).resolve().parents[4] / "contracts/schemas/development-run.schema.json").read_text())
 CLAUDE = "frontier-claude-code-subscription"
 PRIME = "lowcost-prime-deepseek-api"
 FIXTURE_ENV = {
@@ -343,6 +346,9 @@ class ControllerTests(FixtureMixin):
                 self.assertFalse((self.config.work_root / str(run.id) / "workspace").exists())
                 self.assertEqual(run.pins["harness_version"], "2.1.331" if profile == CLAUDE else "0.7.1")
                 self.assertTrue(run.spec_sha256 and run.start_commit and run.authority_revision["adrs_tree"])
+                report = dc.run_report(run)
+                Draft202012Validator(SCHEMA, format_checker=FormatChecker()).validate(report)
+                self.assertEqual(report["usage"]["controller"][0]["usage"]["model_calls"]["value"], 0)
                 types = list(DevelopmentEvent.objects.filter(run=run).values_list("type", flat=True))
                 self.assertIn(EventType.RUN_FINISHED, types)
 

@@ -26,6 +26,13 @@ class Command(BaseCommand):
         a = sub.add_parser("approve")
         a.add_argument("run", type=UUID)
         a.add_argument("--operator", required=True)
+        c = sub.add_parser("cancel", help="ask the controller to stop a run and its process tree")
+        c.add_argument("run", type=UUID)
+        c.add_argument("--operator", required=True)
+        q = sub.add_parser("requeue", help="resume a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run")
+        q.add_argument("run", type=UUID)
+        q.add_argument("--operator", required=True)
+        q.add_argument("--profile", help="reroute to another execution profile (starts a fresh session)")
         r = sub.add_parser("run", help="step one run until it settles")
         r.add_argument("run", type=UUID)
         sub.add_parser("tick", help="step every unsettled run once; recover runs whose controller is gone")
@@ -50,6 +57,11 @@ class Command(BaseCommand):
                 self.stdout.write(str(run.id))
             elif action == "approve":
                 self.stdout.write(str(dc.approve(options["run"], f"operator:{options['operator']}").approval_id))
+            elif action == "cancel":
+                self.stdout.write(str(dc.request_cancel(options["run"], f"operator:{options['operator']}").id))
+            elif action == "requeue":
+                run = dc.requeue(options["run"], f"operator:{options['operator']}", options["profile"])
+                self.stdout.write(f"{run.id} {run.state}")
             elif action == "run":
                 self.stdout.write(ctl.run_until_settled(options["run"]))
             elif action == "tick":
