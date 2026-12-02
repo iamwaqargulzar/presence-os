@@ -8,6 +8,21 @@
 - `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Approvals are bound to run and profile and written only by the owner at a terminal with the owner's database role; the runtime role stays read-only on `RunApproval`. Migration 0005 adds the run tables, column-limited UPDATE grants and a state-machine trigger.
 - Claude Code workers start with no user/project settings, hooks or project MCP servers; harness and gate configuration files are protected and a resume is refused if the workspace touched them; gates get a fresh `HOME`. ADR-0040 is Proposed.
 - Command `manage.py devctl`; endpoints under `/api/dev/runs` answer 403 until R0-004. Audit events `devctl.*`. `development-run.schema.json` now describes the run report. Runbook `docs/operations/development-controller.md`.
+## 2026-12-01 — R0-004 identity, profile and tenant kernel
+
+- `presence_core.identity`: Person, Tenant, Profile, Membership, Invitation, with RLS on every tenant table and composite profile keys; tenant lifecycle states, R0 reaches PROVISIONING → ACTIVE.
+- Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
+- Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
+- `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+- Review fixes: account linking refused and unused allauth routes removed; invitations expire (7 days, 1 for operator; migration 0003); the last owner cannot be removed; provider error text kept out of audit; sign-up rolled back if the invitation is gone.
+
+## 2026-12-01 — R0-008 security brokers
+
+- Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.
+- File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
+- Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
+- Migration `0003_brokers`. No new dependencies.
+- Review fixes: the 15 s limit now covers DNS and HTTPS (the watchdog shuts the TLS socket); empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG` (`none` opts out); https→http redirects denied; database triggers restrict file-state edges and make secret references revoke-only; OpenBao writes use check-and-set; `trust_label` cannot be overridden; tests keep every ruff security rule except S311 and S608.
 
 ## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
 

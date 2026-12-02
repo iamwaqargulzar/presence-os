@@ -126,6 +126,8 @@ Independent review done by the operator's review session on 2026-12-02; findings
 - **n1.** `submit` without `--allowed-path` is refused (`no_allowed_paths`).
 - **n2.** The reverse migration is not exercised in CI (adding it touches the protected Makefile/CI); checked by hand, see Migration above.
 
+After the fixes, `origin/main` (R0-004 identity and R0-008 brokers) was merged in, with an empty merge migration `0006_merge_devctl_brokers`; `makemigrations --check` is clean and `make check` (99 core tests) and `make test-integration` (98 + 9) pass. The `/api/dev/runs` endpoints still answer 403: wiring them to R0-004's operator identity is a follow-up, and approvals stay terminal-only until an approver role exists.
+
 Limits: gates run as the controller's Unix user until R0-012; `CONTROLLER_PROTECTED` should move into `.github/protected-paths` (owner-only); a terminal plus the owner's password proves presence, not identity (R0-004 sign-in plus an approver role should replace it); `--setting-sources=` and `--strict-mcp-config` are not yet checked against the real CLI; Prime may still read workspace configuration; gates with an empty `HOME` may need a warm uv cache on the Worker VM.
 
 ## Cost/tokens/cache

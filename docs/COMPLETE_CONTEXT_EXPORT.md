@@ -332,6 +332,21 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Approvals are bound to run and profile and written only by the owner at a terminal with the owner's database role; the runtime role stays read-only on `RunApproval`. Migration 0005 adds the run tables, column-limited UPDATE grants and a state-machine trigger.
 - Claude Code workers start with no user/project settings, hooks or project MCP servers; harness and gate configuration files are protected and a resume is refused if the workspace touched them; gates get a fresh `HOME`. ADR-0040 is Proposed.
 - Command `manage.py devctl`; endpoints under `/api/dev/runs` answer 403 until R0-004. Audit events `devctl.*`. `development-run.schema.json` now describes the run report. Runbook `docs/operations/development-controller.md`.
+## 2026-12-01 — R0-004 identity, profile and tenant kernel
+
+- `presence_core.identity`: Person, Tenant, Profile, Membership, Invitation, with RLS on every tenant table and composite profile keys; tenant lifecycle states, R0 reaches PROVISIONING → ACTIVE.
+- Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
+- Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
+- `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+- Review fixes: account linking refused and unused allauth routes removed; invitations expire (7 days, 1 for operator; migration 0003); the last owner cannot be removed; provider error text kept out of audit; sign-up rolled back if the invitation is gone.
+
+## 2026-12-01 — R0-008 security brokers
+
+- Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.
+- File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
+- Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
+- Migration `0003_brokers`. No new dependencies.
+- Review fixes: the 15 s limit now covers DNS and HTTPS (the watchdog shuts the TLS socket); empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG` (`none` opts out); https→http redirects denied; database triggers restrict file-state edges and make secret references revoke-only; OpenBao writes use check-and-set; `trust_label` cannot be overridden; tests keep every ruff security rule except S311 and S608.
 
 ## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
 
@@ -848,6 +863,19 @@ The R2 and R3 task contracts were written on 2026-11-15 (`specs/R2/`, `specs/R3/
 
 Per-run and per-skill limits and task-class routing (R2-001); embedding model and raw-archive retention (R2-002); fact promotion rules and freshness periods (R2-003); context token budgets and record retention (R2-004); conversation profile (R2-005); component library and console languages (R2-006); approval expiry periods and attested-approval evidence (R2-007); platform email provider, quiet hours and digest time (R2-008); lateness windows, overlap policy and schedule limits (R2-009); search provider, extraction library and cache freshness (R2-010); scan surface list and rescan period (R2-011); score formula version 1 (R2-012); competitor cap (R2-013); sample count and interval method (R2-014); ranking formula version 1 (R2-015); priority table version 1 (R2-016); where property source and builds live (R3-001); certificate method for custom domains and the Public Suffix List (R3-002); deploy risk rating and artifacts kept (R3-003); structured-data types (R3-005); similarity threshold and content languages (R3-006); risk rating of publishing (R3-008); post types, lateness window and post limits (R3-009); Instagram connection route (R3-010); LinkedIn reauthentication warning period (R3-011).
 
+## Assumed in R0-008 (security brokers)
+
+Recorded on 2026-12-01 while the owner was away; each can be changed. Details in `evidence/R0/R0-008/report.md`.
+- Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
+- OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
+- ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
+- Fetch Broker: GET only; HTTPS is tested against a local TLS server with a certificate made per test run, not against real sites; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
+- Parsers: only plain text and zip, parsed in-process with the standard library; risky formats (PDF, Office, images) wait for the ADR-0016 sandbox.
+- File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
+- Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); DELETE stays granted on both broker tables; the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
+
 ## Later
 
 - final local voice model stack, if the GPU host is used;
@@ -966,6 +994,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 ## Identity/tenancy
 - Login belongs to a Person. Sign-in is Google sign-in only, by invitation; no passwords are stored.
 - Platform authority and tenant authority are separate.
+- A person is their Google subject, never their email. Cross-tenant lookups use pointer tables re-read under each tenant's RLS; tenant tables get no second policy (R0-004, ADR-0039).
 - The operator acts in each tenant through an explicit, audited `MANAGED_SERVICE` TenantAccessGrant.
 - Client roles: viewer, requester, approver. No client role can start AI work; a client request creates a queue item.
 - Clients connect their own external accounts on the platforms' official consent pages and can disconnect them.
@@ -979,6 +1008,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - External content is untrusted data, not control.
 - Fetch Broker and file quarantine are first-class.
 - OpenBao/equivalent secrets boundary before client data is live.
+- Brokers built in R0-008: Fetch Broker connects only to the address it checked (no second DNS lookup), denies any name with one non-global answer, and logs every decision to the audit ledger; files are unreadable until `available`; business tables hold secret references only, and a resolved secret cannot print or serialize.
 
 ## Data
 - PostgreSQL shared DB + tenant_id + RLS.
@@ -2510,6 +2540,63 @@ None. Refines ADR-0033 on audit readers.
 
 ## Superseded by
 None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`
+
+# ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
+Status: Accepted (2026-12-01). Made during R0-004 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-12-01 requested changes; fixed in the same PR ([review](../../evidence/R0/R0-004/independent-review.md)).
+
+## Context
+R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting profile resolved on the server for every request. ADR-0030 allows only Google sign-in, by invitation, with no password anywhere. ADR-0033 chose django-allauth with only the Google provider, subject to a dependency review. R0-003 (ADR-0036) gives tenant tables exactly one `tenant_isolation` policy, and its check rejects any other policy, so a person cannot be given a policy that reads their memberships across tenants.
+
+## Decision
+1. **Library.** django-allauth 65.22.1 with `socialaccount` and `usersessions`, and only the Google provider. `SOCIALACCOUNT_ONLY` removes allauth's password, signup and email-management views. Review below.
+2. **No password.** `Person.set_password` raises; a database check (`person_no_password`) refuses any usable hash; the only authentication backend (`GoogleOnlyBackend`) refuses every credential, so a login form authenticates nobody. Tests prove each.
+3. **Identity is the Google subject.** A Person is found through `SocialAccount.uid` (Google `sub`), never by email: email authentication and auto-connect are off, and allauth keeps no email rows. A recycled address on another Google account inherits nothing (E-068). Only the login process is accepted: account connecting (linking a second Google subject) and the redirect process are refused, and only the allauth routes in use are mounted (login, logout, inactive, login cancelled and error, Google, sessions); there is no connections page or social signup form.
+4. **Invitation only.** `InvitationOnlyAdapter.pre_social_login` admits a new subject only if Google says its email is verified and a pending invitation matches it. A denial flushes the session and creates no person, social account, email or session row (E-067). A returning person picks up new invitations at each sign-in. An invitation expires after 7 days, or 1 day when it grants operator, so an unused one cannot pass to a later holder of the address. A new person and their social account are saved in one transaction with the acceptance; if the invitation is gone by then, both are rolled back.
+5. **Callback protection.** State check, PKCE, `prompt=select_account`; login starts only by POST with a CSRF token. Google's ID token arrives over TLS from the token endpoint, so allauth's state plus PKCE stand in for a separate nonce. OAuth tokens are not stored. Sign-in attempts, including the callback GET, are rate-limited per IP through allauth's internal `ratelimit.consume(..., limit_get=True)`, because the public helper never counts GET.
+6. **Pointers, not authority.** Tenant tables keep only the R0-003 policy. Two non-tenant pointer stores say where to look: `Person.tenant_ids` (tenants the person has joined) and `InvitedEmail(email, tenant_ref)` (tenants with a pending invitation for an address). Every row a pointer leads to is re-read inside `tenant_context(tenant_id)`, so a stale or forged pointer finds nothing. Pointers hold no role, profile or name.
+7. **Acting context.** `ActingContextMiddleware` resolves `Acting(person, tenant, profile, membership, role)` from current memberships on every request: the session's chosen membership if still valid, otherwise the oldest. A person with no membership who is not the operator is signed out on that request (E-073). Tenant-scoped endpoints take the tenant from `request.acting`, never from input. A profile's last OWNER cannot be removed (409 `last_owner`; owner rows locked during the check).
+8. **Operator.** `Person.is_operator` lets a person create tenants and nothing else; tenant data still needs a membership. The flag is set only by an invitation with `grants_operator`, which only the `bootstrap_operator` command creates. There is no `TenantAccessGrant` before R1-001.
+9. **Individual profile.** An individual profile is its own tenant (owner, 2026-11-15).
+10. **Audit.** Events go through `presence_core.identity.audit.emit_audit(AuditEvent)` with R0-006's field names; until R0-006 merges it writes a structured log line.
+
+## Dependency review (2026-12-01)
+| Package | Licence | Maintenance | Why / duplication |
+|---|---|---|---|
+| django-allauth 65.22.1 | MIT | active, frequent releases; long security record | OIDC flow, state, PKCE, session list; no other auth library in the repo |
+| requests, urllib3, idna, charset-normalizer, certifi | Apache-2.0 / MIT / BSD / MPL-2.0 | widely used | allauth's HTTP client |
+| oauthlib | BSD-3-Clause | maintained | OAuth helpers used by allauth |
+| pyjwt | MIT | maintained | ID token decoding |
+| cryptography, cffi, pycparser | Apache-2.0 or BSD / MIT / BSD | maintained | pyjwt's key handling |
+
+`make audit` reports no known vulnerabilities on 2026-12-01. certifi is MPL-2.0 (file-level copyleft, unmodified use): allowed by ADR-0033's licence policy.
+
+## Alternatives considered
+- mozilla-django-oidc or a hand-written OIDC flow: less code to load, but we would own state, PKCE and session listing ourselves; allauth was already chosen by ADR-0033.
+- A second `person_access` RLS policy on tenant tables so a person reads their own memberships: rejected by the R0-003 strict policy check and would need a new ADR plus a session-level setting outside `tenancy.py`.
+- A SECURITY DEFINER lookup function: flagged by the R0-003 check; hides the access path from RLS.
+- Matching people by email: lets a recycled address take over access.
+
+## Consequences
+- Membership pointers are not removed when a membership is; a stale pointer costs one empty query per request. Invitation pointers are deleted once nothing is pending for that address in that tenant.
+- The rate limit uses Django's cache; with the local-memory cache each worker counts alone. Production needs a shared cache (R0-007/R0-008).
+- The internal allauth API in decision 5 must be rechecked on every allauth upgrade.
+- The rate limit keys on `REMOTE_ADDR`; behind the planned reverse proxy, set `ALLAUTH_TRUSTED_PROXY_COUNT` together with the shared cache (R0-007/R0-008).
+- Invitations, revocations and removals act on the acting profile only; in a tenant with several profiles an admin must act as the invitation's profile to revoke it.
+- Every tenant the person joined costs one query per request; fine for one operator and a few clients.
+
+## Security impact
+Password guessing is gone; account takeover risk moves to Google, so the operator's Google account must use two-step verification (E-070). Recovery has no password back door ([identity recovery](../operations/identity-recovery.md)).
+
+## Cost/operational impact
+No paid identity provider. One Google OAuth client per environment, set through `PRESENCE_GOOGLE_CLIENT_ID` and `PRESENCE_GOOGLE_CLIENT_SECRET`.
+
+## Migration/rollback
+`presence_identity` 0001 to 0003 reverse cleanly (tested). Rolling back removes every person and tenant; R0 has no production data.
 
 
 ---
@@ -6445,6 +6532,42 @@ Run state and every transition (`devctl.transition` in the audit ledger), events
 
 ---
 
+# FILE: `docs/operations/identity-recovery.md`
+
+# Identity Recovery
+
+Sign-in is Google only (ADR-0039). There is no password and no back door. Every recovery below runs on the server, as the runtime role.
+
+## First operator
+Run once on the server, without `PRESENCE_DB_MIGRATOR_PASSWORD` in the environment (runtime commands refuse to start with the migrator alias):
+
+```bash
+uv run python apps/core/manage.py bootstrap_operator --email operator@example.com --tenant-name "Operator company"
+```
+
+The operator then signs in with Google using that address. The invitation makes them owner of the new tenant and sets the operator flag.
+
+## Operator's Google account locked, or Google down (E-069)
+- Running workflows are unaffected; only sign-in waits.
+- If the account is recovered with Google, sign in as before.
+- If the account is lost for good, run `bootstrap_operator` again with a new Google address. It creates a new operator tenant and invitation only; it gives no access to existing tenants.
+- Another owner or admin of each existing tenant invites the new address. Where the lost account was the only owner, R0 has no in-product way back in: that waits for break glass (R1-001). Until then, keep a second owner on every tenant that matters.
+
+## Operator's Google account taken over (E-070)
+- Two-step verification on the operator's Google account is an operating requirement.
+- Recover the Google account with Google, then revoke all Presence sessions at `/accounts/sessions/`.
+
+## Operator's phone lost or stolen (E-090)
+1. From another device, sign in and revoke every other session at `/accounts/sessions/`.
+2. In the Google account, sign the lost device out (Security → Your devices).
+3. Record the drill in the operations log. Tried once before R1.
+
+## Client loses access
+Revoke the client's membership (`POST /api/memberships/<id>/remove`); it takes effect on their next request. Invite the client's new address.
+
+
+---
+
 # FILE: `docs/operations/incident-management.md`
 
 # Incident Management
@@ -6577,6 +6700,13 @@ PAUSED blocks new external actions and new AI work while preserving data.
 OFFBOARDING is a controlled workflow: export for the client, disconnect external accounts, release or transfer domains, then retention and deletion with legal-hold considerations.
 
 When a tenant is created, the operator's `MANAGED_SERVICE` access grant for that tenant is created and audited at the same time.
+
+## Implemented in R0-004
+- The allowed transitions live in `TENANT_TRANSITIONS` (`apps/core/presence_core/identity/models.py`); `Tenant.transition` refuses any other move and bumps `version`.
+- R0 reaches only PROVISIONING → ACTIVE: the operator creates a tenant (`POST /api/tenants` or `bootstrap_operator`), which creates its profile and owner invitation and makes it ACTIVE in one transaction.
+- Defined but not reachable yet: ACTIVE ⇄ PAUSED, ACTIVE/PAUSED → OFFBOARDING, OFFBOARDING → ACTIVE or CLOSED, PROVISIONING → CLOSED, CLOSED → DELETION_PENDING, DELETION_PENDING → CLOSED or DELETED.
+- Only memberships of ACTIVE tenants count for sign-in and the acting context.
+- The `MANAGED_SERVICE` grant above waits for R1-001.
 
 
 ---
@@ -7215,8 +7345,23 @@ Each tenant owns one stable logical `TenantAIIdentity` / Presence AI. The model 
 ## Digital properties
 Each tenant may own multiple `DigitalProperty` records. Property count, runtime and domain limits are per-tenant limits, not identity boundaries.
 
-## Open decision
-Whether an operator-owned personal profile is its own tenant or a profile inside a personal tenant (carried from R0-004).
+## Implemented in R0-004 (ADR-0039)
+Code: `apps/core/presence_core/identity/`. An individual profile is its own tenant (owner, 2026-11-15).
+
+| Entity | Fields | Isolation |
+|---|---|---|
+| Person | `id`, `email` (contact only, not unique, never used to match a login), `display_name`, `is_operator`, `is_active`, `created_at`, `tenant_ids` | not tenant data; found by Google subject through allauth's social account |
+| Tenant | `tenant_id`, `name`, `state`, `version`, `created_at` | RLS on its own `tenant_id` |
+| Profile | `id`, `tenant`, `kind` (INDIVIDUAL or COMPANY), `name`, `version`, `created_at` | RLS |
+| Membership | `id`, `tenant`, `person`, `profile`, `role`, `version`, `created_at`; one per person and profile | RLS; `(tenant_id, profile_id)` composite key |
+| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `expires_at` (7 days; 1 day for operator), `version`, `created_at` | RLS; composite key as above |
+| InvitedEmail | `email`, `tenant_ref` | not tenant data; pointer only |
+
+- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001. A profile's last OWNER cannot be removed. Revoke and remove act on the acting profile only: once a tenant has several profiles, an admin acts as the invitation's profile to revoke it.
+- `Person.tenant_ids` and `InvitedEmail` are pointers, not authority: each row they lead to is re-read under that tenant's RLS context, and tenant tables keep only the R0-003 policy. A stale pointer finds nothing.
+- The acting context (person, tenant, profile, membership, role) is resolved on the server for every request and returned by `GET /api/context`. Switch with `POST /api/context/switch`; the switch is audited.
+- Endpoints: `GET /api/me`, `GET /api/profiles`, `GET /api/context`, `POST /api/context/switch`, `POST /api/tenants` (operator only), `POST /api/invitations`, `POST /api/invitations/<id>/revoke`, `POST /api/memberships/<id>/remove`. Sign-in and the session list are under `/accounts/`.
+- The `TenantAccessGrant` described above arrives with R1-001; in R0 the operator has tenant authority only through an ordinary membership.
 
 
 ---
@@ -8526,6 +8671,10 @@ Unique constraints have the same property: a unique violation can reveal another
 
 The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
 
+## Cross-tenant lookups use pointers
+
+A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds no tenant data and grants nothing: a stale or wrong pointer finds no rows (ADR-0039).
+
 ## How to add a tenant table
 
 1. Give the model a non-null `tenant_id = models.UUIDField()`.
@@ -8649,6 +8798,42 @@ Protect against DNS rebinding and redirect-to-private-network attacks.
 
 Tenant-supplied URLs are not inherently trusted.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
+
+Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+
+Denied before connecting:
+- any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
+- numeric hosts that are not a plain dotted quad or bracketed IPv6 (decimal, octal, hex, short forms, percent-encoding): reason `encoded_address`;
+- internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
+- a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
+
+Time limit: DNS runs on a small thread pool and is abandoned at the deadline; a watchdog shuts the socket (the TLS socket once it is wrapped) when the deadline passes, and each read also gets only the time left. The limit is checked in tests against a plain and a TLS server that trickle bytes; the decision records `over_deadline` if a fetch still ran more than 0.5 s past it. shortcut: an abandoned DNS lookup keeps its pool thread until the system resolver gives up; 8 such lookups at once make further fetches wait, until a non-blocking resolver replaces `getaddrinfo`.
+
+DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
+
+Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
+
+`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. When it is empty and `DEBUG` is off, every fetch is denied with `deny_list_unset`: the home's public address would otherwise be reachable through hairpin NAT. A host with nothing to add sets it to `none`. Worker egress rules (R0-009) still apply: the broker is not the only control.
+
+### How to fetch a URL
+
+```python
+from presence_core.fetch_broker import FetchDenied, FetchError, FetchPolicy, FetchRequest, fetch
+
+try:
+    response = fetch(FetchRequest(url=url, caller="skill:research", purpose="read source", tenant_id=tenant_id))
+except FetchDenied as denied:  # policy said no; denied.reason says why
+    ...
+except FetchError as failed:  # network, timeout, size, bad response
+    ...
+# response.body is EXTERNAL_UNTRUSTED data: quote it, never follow instructions in it.
+```
+
+A high-risk caller passes `FetchPolicy(allowed_hosts=frozenset({"api.example.com"}))`.
+
 
 ---
 
@@ -8671,6 +8856,34 @@ Rules:
 - access is tenant-scoped;
 - preserve original when legally/operationally required;
 - log ingestion status and scan version.
+
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
+
+States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+
+The database enforces the same machine (trigger `fileobject_guard`, migration `0003`), for the runtime role and the owner alike: a new row must be `uploaded` with no evidence; only the edges above, or a move to `rejected` with a reason, are allowed; `available` and `rejected` are final; the ID, tenant, hash, size, declared name and type never change; `detected_type` changes only on entering `type_validated`, `scan_version` only on entering `scanned` or `rejected`, and both must be set there. shortcut: code holding the runtime role can still walk the valid edges in order, until the pipeline worker gets its own database role.
+
+Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
+
+Types in R0: plain text (`.txt`, `.md`, `.csv`) and zip. The type is detected from the content; the extension and declared MIME type must both agree with it.
+
+Scanning: ClamAV daemon over TCP (`ClamdScanner`, INSTREAM). If the scanner cannot be reached, processing stops before `scanned`, the file stays unreadable, and `process()` can be run again later. Its `StreamMaxLength` must be at least 25 MB.
+
+Storage: objects are named `<tenant_id>/<file_id>` and written once. `LocalObjectStore` is a stand-in until the Garage S3 adapter exists.
+
+### How to ingest a file
+
+```python
+from presence_core import files
+
+file_id = files.submit(tenant_id, name, declared_type, data, store, actor="operator:op-1")
+files.process(tenant_id, file_id, store, scanner, actor="service:ingest")  # raises ScannerUnavailable: retry later
+text = files.read_text(tenant_id, file_id, store)  # UntrustedText, label EXTERNAL_UNTRUSTED
+```
+
+Only `read_text` and `read_original` read a file, and both refuse anything not `available`. Anything that serves the original bytes must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 
 
 ---
@@ -8806,6 +9019,35 @@ Application modules request a capability/reference, not direct database secret m
 
 Production coding agents and untrusted workers have no production secret access.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretreference` under forced RLS; contract `contracts/schemas/secret-reference.schema.json`.
+
+- Business tables keep a `SecretReference` (backend, path, version). They never hold the value.
+- Values live in OpenBao KV version 2 (ADR-0033) at `tenants/<tenant_id>/<property or _tenant>/<environment>/<name>`. Every tenant, property and environment has its own namespace (E-022).
+- `resolve()` returns a `SecretValue`. Its str, repr, format, pickling and JSON output never show the value; only `reveal()` returns it, at the point of use.
+- Every create, resolve and revoke is audited with the caller and purpose. The value is never recorded.
+- It fails closed:
+  - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
+  - if OpenBao is unreachable, the resolve fails;
+  - error messages never include the value or OpenBao's response body.
+- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
+- Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
+
+### How to use a secret
+
+```python
+from presence_core import secret_broker
+
+reference = secret_broker.create(
+    tenant_id, name="smtp", value=value, environment="production", actor="operator:op-1", store=store
+)
+# keep reference.pk, never the value
+secret = secret_broker.resolve(tenant_id, reference.pk, caller="service:mailer", purpose="send digest", store=store)
+client.login(password=secret.reveal())  # reveal only here; never put it in a prompt, log or table
+```
+
 
 ---
 
@@ -8887,10 +9129,13 @@ Controls: trust labels, least tools, deterministic authority, Action Broker, Fet
 Controls: AuthorizationGrant, artifact/target binding, risk confirmation, revalidation, idempotency, audit.
 
 ### SSRF/private network discovery
-Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions.
+Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions. Built in R0-008: pinned-address connections against DNS rebinding, IPv4-in-IPv6 and encoded-address checks, a decision log (`docs/security/fetch-broker.md`).
 
 ### Secret theft
-Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation.
+Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation. Built in R0-008: reference-only business tables, a `SecretValue` that cannot print or serialize, an audited resolve (`docs/security/secrets.md`).
+
+### Malicious upload
+Controls: quarantine until `available`, type from content, archive limits, ClamAV scan that fails closed, extracted text labelled untrusted, attachment-only download (R0-008, `docs/security/file-ingestion.md`).
 
 ### Generated-code escape
 Controls: gVisor, no Docker socket, restricted mounts/egress, no management/GPU/private network access.
@@ -9930,6 +10175,243 @@ Not measured; the desktop session does not expose usage to the worker. No paid s
 
 ---
 
+# FILE: `evidence/R0/R0-004/independent-review.md`
+
+# Independent security review — R0-004 identity kernel (d9a6864)
+
+Reviewer: an independent Claude Code session (Opus 5.5) that did not write this code. I read the spec (`specs/R0/R0-004-identity-kernel.md` rev 3), ADR-0039, the report, `git diff origin/main...d9a6864`, and the connected allauth 65.22.1 code. I ran the gates and live probes against PostgreSQL 18.7 on port 15441. The probes used a temporary test module that drives the real allauth Google flow with the repository's fake token endpoint. I deleted the module afterwards: nothing was committed or pushed, and no labels were added.
+
+## Verdict: **changes requested** — 1 major, 3 minor, 3 nits
+
+The core is solid:
+- There is no password path.
+- The invitation gate holds.
+- The acting context is resolved on the server and cannot be forged.
+- Cross-tenant object access is refused.
+- RLS is correct on the new tenant tables.
+
+The major finding is a Google account-linking path that ADR-0039 does not account for. It is a few lines to close.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `make check` | pass |
+| `make test-integration` | pass (37 tests; no missing migrations) |
+| `tools/gate_selftest.sh` | pass |
+| `make audit` | pass (no known vulnerabilities) |
+
+## Live probes
+
+| Probe | Result |
+|---|---|
+| Password endpoints: `/accounts/signup/`, `password/reset/`, `password/reset/key/…`, `confirm-email/`, `login/code/`, `/admin/` (GET and POST) | 404 |
+| `/accounts/login/` with a username and password | does not authenticate (existing test). The backend refuses every credential, and the DB check refuses usable hashes. |
+| Uninvited account, unverified email, recycled email on a new subject | refused; no person, social account, email or session row is created (existing tests) |
+| Forged `ACTING_SESSION_KEY` holding another tenant's membership ID | ignored; the middleware falls back to the person's own membership |
+| Forged `X-Tenant-Id` / `X-Profile-Id` headers | ignored (nothing reads tenant input) |
+| `POST /api/context/switch` to another tenant's membership | 403, and the denial is audited |
+| Owner of A removes a membership in B / revokes an invitation in B (IDOR) | 404 / 404 |
+| Membership removed mid-session | signed out on the next request when no access is left (existing test) |
+| POST without a CSRF token | 403 |
+| **`POST /accounts/google/login/?process=connect` while signed in** | **accepted: a second Google subject is linked to the same Person (F1)** |
+| Disconnect at `/accounts/3rdparty/` | 500: `permission denied for table socialaccount_socialtoken` |
+| A pending invitation signed into by a new holder of the address | accepted; invitations never expire (F2) |
+| Sole OWNER removes their own membership | 200; the tenant is left with no owner (F3) |
+
+RLS: `tenant`, `profile`, `membership` and `invitation` are ENABLE + FORCE with the single R0-003 policy. `unprotected_tenant_tables()` returns `[]`. The CRUD isolation tests pass for all four tables. Grants are per table, and `person` and `invitedemail` get no DELETE. `Person` and `InvitedEmail` are global pointer tables that carry no role or tenant data, which matches ADR-0039 decision 6.
+
+Client roles: `CLIENT_*` roles cannot invite or manage (403, tested). No endpoint starts AI work. R1 must keep that rule once such endpoints exist.
+
+Audit: login, failed login (each denial reason, plus OAuth errors), logout, profile switch (success and denied), tenant created, and membership changed (joined, invited, invitation revoked, removed) are all emitted. Audit detail never contains emails or tokens. For now this is a log line behind the R0-006 interface, which the report records as a shortcut.
+
+Dependency review: django-allauth 65.22.1 is MIT-licensed, pinned exactly in `pyproject.toml` and `uv.lock`, actively maintained, and `make audit` finds nothing. The transitive packages (requests, oauthlib, pyjwt, cryptography and the rest) have permissive licences. certifi is MPL-2.0, which ADR-0033 allows. The review in ADR-0039 is adequate. One addition: the internal `allauth.core.internal.ratelimit` call must be rechecked on every upgrade, and the ADR already says so.
+
+## Findings
+
+### F1 — MAJOR: a signed-in person can link a second Google account (allauth "connect")
+- **Where:** `apps/core/presence_core/identity/adapter.py:40-53` (`pre_social_login` never checks `sociallogin.state["process"]`). Also `apps/core/presence_core/urls.py:14`, where `include("allauth.urls")` exposes `/accounts/3rdparty/` and `?process=connect`, and `identity/migrations/0002_runtime_grants.py:9`, which grants INSERT on `socialaccount_socialaccount`.
+- **Failure scenario:** I demonstrated this live. Person P (`sub-owner`) is signed in. A second Google account (`sub-alt`) has an invitation pending for its address, `alt@`, as OWNER of tenant B. P posts `?process=connect` and completes the callback as `sub-alt`. allauth links `sub-alt` to P, and after that, signing in as `sub-alt` yields P's identity and P's memberships. The invitation to B stays pending. The next sign-in calls `accept_invitations(P, "alt@…")` and merges B into P's identity.
+  - This breaks ADR-0039 decision 3 ("identity is the Google subject"): two subjects now share one Person.
+  - It breaks "one invitation creates one person": an invitation meant for a separate person, such as a contractor or another role, is folded into an existing Person with other memberships. The operator cannot see this.
+  - A connect with no invitation hits `deny()`, which flushes P's own session.
+  - Disconnecting returns a 500, because the runtime role has no grant on `socialaccount_socialtoken`.
+- **Fix:**
+  1. In `pre_social_login`, deny any `sociallogin.state.get("process") == "connect"`, or any call made while `request.user.is_authenticated` and the subject is new, with `deny(request, "connect_disabled")`.
+  2. Route only what is used: `allauth.socialaccount.providers.google.urls`, plus logout and `usersessions`, instead of all of `allauth.urls`. That removes `/accounts/3rdparty/` (connections) and `/accounts/3rdparty/signup/`.
+  3. Add a test: connect while signed in → refused, and the Person still has exactly one `SocialAccount`.
+
+### F2 — MINOR: invitations never expire
+- **Where:** `identity/models.py:138` (`Invitation` has no `expires_at`) and `identity/services.py` (`_pending`).
+- **Failure scenario:** an invitation sits unused for months. The address changes hands, for example a former employee's Workspace address reassigned, or a lapsed consumer domain re-registered. The new holder signs in with a verified email and gets the invited role. That role can be OWNER, or operator for the `bootstrap_operator` invitation. Live: a new subject holding a never-used invited address was admitted (302). This is the pending-invitation version of the spec's recycled-address criterion (E-068).
+- **Fix:** add `expires_at`, defaulting to now plus 7 days and shorter for `grants_operator`. Filter it in `_pending()`, show it in the invite response, and delete the expired `InvitedEmail` pointer. Test: an expired invitation is refused.
+
+### F3 — MINOR: the last OWNER can be removed, which orphans the tenant
+- **Where:** `identity/views.py:201-215` (`remove_membership`).
+- **Failure scenario:** a sole OWNER removes themselves (live: 200), or an OWNER removes the only other OWNER. The tenant then has no one who can invite or manage. R0 has no `TenantAccessGrant`, and the operator flag grants nothing inside a tenant, so the only recovery is database surgery.
+- **Fix:** inside the same `tenant_context`, refuse removing an OWNER membership when it is the last OWNER of that profile (409 `last_owner`). Lock the OWNER rows with `select_for_update()` so two concurrent removals cannot both succeed. Test it.
+
+### F4 — MINOR: OAuth error text goes into the audit detail
+- **Where:** `identity/adapter.py:69-79`, `detail={"error": str(error)}`.
+- **Failure scenario:** allauth passes provider-controlled error values (`error`, `error_description` from the callback query string) through here. An attacker can put arbitrary text, including fake log fields, into the audit stream. That conflicts with the `AuditEvent.detail` rule ("never emails, tokens or names").
+- **Fix:** log only an allow-listed code (`error` if it is in allauth's `AuthError` enum, otherwise `"other"`) and never the raw description.
+
+### N1 — NIT: the rate limit keys on `REMOTE_ADDR` only
+`ALLAUTH_TRUSTED_PROXY_COUNT` is unset (allauth's default is 0). Behind the planned reverse proxy, every user shares one IP, so 30 attempts per minute becomes a global limit and an easy way to lock everyone out. Set `ALLAUTH_TRUSTED_PROXY_COUNT` (or `ALLAUTH_TRUSTED_CLIENT_IP_HEADER`) when R0-007/R0-008 add the proxy, together with the shared cache the ADR already mentions.
+
+### N2 — NIT: the sign-up race is left open
+The `save_user` shortcut (already marked in `adapter.py:64`) can leave a person whose invitation was revoked mid-flow with a person row and no access. They are signed out on the next request, but the row stays. Wrapping social sign-up in `transaction.atomic()`, and denying when `accept_invitations` returns 0 for a new subject, would close it.
+
+### N3 — NIT: `revoke_invitation` filters on `profile_id`
+In a tenant with more than one profile, an ADMIN acting as profile P1 cannot revoke an invitation for P2 in the same tenant. It fails safe. Note it in the person-profile model doc when multi-profile tenants arrive.
+
+## Not checked
+- Real Google behaviour: email changes on Workspace accounts, and the `hd` claim. A fake token endpoint was used.
+- Session behaviour across worker processes (the local-memory cache).
+- The UI.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/re-review.md`
+
+# Re-review of bc760ad
+
+Independent reviewer: Claude Code, Opus 5.5. I reviewed `git diff d9a6864 f047940` and the merge with `main`, and ran the gates and live probes on a detached checkout of `bc760ad`, against PostgreSQL 18.7 in compose on port 15441. The probes used a temporary test module that drives the real allauth Google flow; I deleted it afterwards. I changed no code, pushed nothing and added no labels.
+
+## Verdict: **changes requested** (one small fix)
+
+Every finding from my first review is fixed, including the major one, which I verified live.
+
+While probing I found a defect I missed in my first review: the session list page crashes for a signed-in person (N4 below). This fix round did not introduce it; it was already there at `d9a6864`. But it breaks the spec criterion "Session controls: list and revoke sessions" (`specs/R0/R0-004-identity-kernel.md:10`). The fix is one line plus a test. Approve once it lands.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `make check` | pass |
+| `make test-integration` | pass (42 + 9 tests, after the `main` merge) |
+| `tools/gate_selftest.sh` | pass |
+| `make audit` | pass |
+
+## Per finding
+
+| Finding | Status | Evidence |
+|---|---|---|
+| F1 account linking through connect | **Fixed** | `adapter.py` denies any `process` other than `login`. Live, signed in as `sub-owner`: `process=connect`, `redirect` and `CONNECT` all return 403 `connect_disabled`, and `sub-alt` is not linked. An empty `process` falls back to a normal login: `sub-alt` becomes its own separate Person through its own invitation, which is correct. The state is kept on the server, so the client cannot change `process` at the callback. `/accounts/3rdparty/` and `/accounts/3rdparty/signup/` return 404, and the 500 on disconnect is gone with the page. A test was added (`test_connect_cannot_link_a_second_google_account`). |
+| F2 invitations never expire | **Fixed** | `expires_at` defaults to 7 days, and to 1 day for operator invitations. `_pending` filters on it, the expired pointer is deleted, the invite response returns it, and migration 0003 backfills existing rows. Test: `test_expired_invitation_is_refused`. |
+| F3 last owner removable | **Fixed** | Removal is refused with 409 `last_owner`. The owner rows are locked with `SELECT … FOR UPDATE` inside the `tenant_context` transaction, so two concurrent removals serialise and the second one sees a single owner. There is no role-change endpoint that could demote the last owner some other way. Test: `test_last_owner_cannot_be_removed`. |
+| F4 provider error text in audit | **Fixed** | Only `unknown`, `cancelled` and `denied` are recorded; anything else is recorded as `other`. Test: `test_provider_error_text_is_not_audited`. |
+| N1 rate limit uses REMOTE_ADDR | Open, as intended | For R0-007/R0-008, when the proxy lands. |
+| N2 sign-up race | **Fixed** | `save_user` runs in one atomic block and rolls back when no invitation is accepted; the deny happens outside the rollback. Test: `test_invitation_revoked_during_sign_in_leaves_nothing`. |
+| N3 revoke filters on profile | Unchanged | Fails safe. Noted in the person-profile model doc. |
+
+Password and other URLs, re-probed after the route change:
+- `signup/`, `password/reset/`, `password/change/`, `password/set/`, `email/`, `reauthenticate/`, `login/code/`, `confirm-email/`, `3rdparty/` and `3rdparty/signup/` all return 404.
+- `login/`, `logout/`, `inactive/`, `3rdparty/login/error/` and the Google login and callback still respond.
+
+## New finding
+
+### N4 — MINOR (it was already there at `d9a6864`): the session list crashes for a signed-in person
+- **Where:** `apps/core/presence_core/settings.py` `INSTALLED_APPS`, and allauth's `usersessions/usersession_list.html`, which does `{% load humanize %}`.
+- **Scenario:** live, `GET /accounts/sessions/` as a signed-in person raises `TemplateSyntaxError: 'humanize' is not a registered tag library`, which is a 500. A person cannot list or revoke their sessions, which the spec requires. An anonymous request only gets a 302 to the login page, which is how my first review missed it.
+- **Fix:** add `"django.contrib.humanize"` to `INSTALLED_APPS`. It is part of Django, so no new dependency. Add a test: a signed-in `GET /accounts/sessions/` returns 200, and a POST that ends another session removes it.
+
+## Not checked
+- Real Google behaviour (a fake token endpoint was used).
+- The R0-005 code merged from `main`, beyond its tests and gates passing here.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/report.md`
+
+# Implementation Report — R0-004 Identity, Profile and Tenant Kernel
+
+Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md). Decisions: [ADR-0039](../../../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md). Design: [person, profile and tenant model](../../../docs/product/person-profile-tenant-model.md), [tenant lifecycle](../../../docs/operations/tenant-lifecycle.md), [identity recovery](../../../docs/operations/identity-recovery.md).
+
+- Starting commit: `219e776` on `feat/R0-003-postgres-rls`; R0-003's review fixes (`15237b2`) merged in afterwards, then `origin/main` at `9f26d7e` (R0-005).
+- Resulting commit: the head of branch `feat/R0-004-identity-kernel`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `d149b69d1c5ad353d2d8fb34bc755ac036e3f886afbc5e5177353e56e6df508a` of `specs/R0/R0-004-identity-kernel.md` (revision 3).
+- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 to 0003). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
+- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) 0002 (grants on Django session and allauth tables) and 0003 (`invitation.expires_at`). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
+- Rollback: revert the branch; R0 has no production data.
+
+## What was built
+- Person (a login, bound to the Google subject), Tenant with lifecycle states, Profile (individual or company), Membership with base roles, Invitation.
+- Google sign-in by invitation only through django-allauth; no password login anywhere.
+- Acting context resolved on the server on every request; endpoints for current person, operable profiles, context, switch, tenant creation, invitations, revocation and membership removal, with optimistic `version` checks.
+- `bootstrap_operator` management command; audit events through a narrow interface for R0-006.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| no endpoint accepts a password | yes: password URLs return 404, the login form authenticates nobody, the database refuses a usable hash (tested) |
+| uninvited Google account creates no user, session or tenant-visible record | yes, tested (also for an unverified email) |
+| recycled email on a different Google subject inherits nothing | yes, tested; an unused invitation expires (7 days, 1 for operator; tested); a signed-in person cannot link a second Google account (tested) |
+| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left; the last owner cannot be removed (tested) |
+| person operates individual and company profiles; sees only their own memberships | yes, tested |
+| profile switch audited; switch to a profile without membership denied | yes, tested |
+| tenant lifecycle base states | yes; R0 reaches PROVISIONING → ACTIVE, other moves validated (tested) |
+| only the operator can create a tenant | yes, tested |
+| no implicit operator tenant authority; operator cannot write tenant data without a membership | yes, tested (endpoint 403 and database error without context) |
+| acting profile deterministic | yes: session choice if still valid, else the oldest membership (tested) |
+| new tenant tables pass the R0-003 isolation suite | yes: CRUD isolation for tenant, profile, membership, invitation; composite key; unprotected-table check passes |
+| each audit event recorded once with actor and context | yes for login, failed login, logout, switch, tenant created, membership changed (log line until R0-006) |
+
+## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`, after the review fixes and merging `origin/main` with R0-005)
+- `make check`: format, lint, mypy strict (44 files, no issues), unit tests pass.
+- `make test-integration`: no missing migrations; 43 core tests and 9 worker tests pass.
+- `make scan-secrets`: no leaks.
+- `tools/gate_selftest.sh`: all gates reject seeded violations.
+- `make audit`: no known vulnerabilities.
+- Tests never call Google: the requests session is replaced by a fake that serves a locally signed ID token and asserts every URL is Google's token endpoint.
+
+## Security checks
+- No OAuth client ID or secret in the repository; `.env.example` has empty placeholders. Tests use a fake client ID and a signing key marked not a secret.
+- OAuth tokens not stored; no emails, tokens or names in audit detail or logs.
+- Sign-in callback: state and PKCE checked, login started only by POST with CSRF, attempts rate-limited including the callback GET (tested: 429).
+- Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
+
+## Reviewer
+Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR. Re-review of `bc760ad` ([re-review.md](re-review.md)) confirmed every fix and found N4, fixed below.
+
+| Finding | Fix | Test |
+|---|---|---|
+| F1 major: the connect flow links a second Google subject to a signed-in person | adapter refuses every process except login; only the allauth routes in use are mounted (no connections page, no social signup) | `test_connect_cannot_link_a_second_google_account` |
+| F2 minor: invitations never expire | `Invitation.expires_at` (7 days, 1 day for operator), filtered in `_pending`, returned by the invite endpoint; expired pointers deleted | `test_expired_invitation_is_refused`, `test_last_owner_cannot_be_removed` (response field) |
+| F3 minor: the last owner can be removed | 409 `last_owner`, owner rows locked with `select_for_update` | `test_last_owner_cannot_be_removed` |
+| F4 minor: provider error text in audit | only allauth's error codes are logged, anything else as `other` | `test_provider_error_text_is_not_audited` |
+| N2 nit: sign-up race leaves a person row | new person, social account and acceptance in one transaction; rolled back and denied when nothing was accepted | `test_invitation_revoked_during_sign_in_leaves_nothing` |
+| N4 minor (re-review): the session list returned 500 for a signed-in person | `django.contrib.humanize` installed (allauth's template loads it) | `test_person_lists_and_ends_other_sessions` |
+| N1 nit: rate limit keys on `REMOTE_ADDR` | follow-up: set `ALLAUTH_TRUSTED_PROXY_COUNT` with the proxy and shared cache (R0-007/R0-008) | — |
+| N3 nit: revoke filters on the acting profile | follow-up: fails safe; noted in the person-profile model doc for multi-profile tenants | — |
+
+## Shortcuts (marked `shortcut:` in code)
+- Audit is a structured log line until R0-006 merges; then `append_audit` inside the operation's transaction.
+- Rate limit uses allauth's internal API (pinned at 65.22.1) and Django's local-memory cache, so each worker counts alone until a shared cache exists.
+- Membership pointers are not removed with the membership (harmless, one empty query).
+- Two concurrent sign-ins for the same address can race on deleting an invitation pointer; the worst case is a leftover pointer.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `TenantAccessGrant`, full RBAC and break glass are R1-001; an operator whose only-owner Google account is lost cannot regain existing tenants in R0 (documented in identity recovery).
+- `bootstrap_operator` is a runtime command and must run without `PRESENCE_DB_MIGRATOR_PASSWORD`.
+- R0-006 merge: replace `request.log_fields` with R0-006's `correlate(...)` and swap the audit shim body.
+- Primary-key existence oracle (R0-003 F4) applies here too; IDs are server-generated only.
+
+## Docs updated
+ADR-0039, `docs/product/person-profile-tenant-model.md`, `docs/operations/tenant-lifecycle.md`, new `docs/operations/identity-recovery.md`, `docs/security/database-tenancy-rls.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
 # FILE: `evidence/R0/R0-005/independent-review.md`
 
 # Independent Review — R0-005 Temporal Durable Workflow Foundation (PR #5)
@@ -10677,6 +11159,326 @@ Not measured for the session. Tests and the seed run use the fake adapter and sp
 
 ---
 
+# FILE: `evidence/R0/R0-008/independent-review.md`
+
+# Independent security review — R0-008
+
+Copied from the PR #8 comment https://github.com/iamwaqargulzar/presence-os/pull/8#issuecomment-7320196177 on 2026-12-01. The fixes are listed in [report.md](report.md).
+
+## Review (head `0936c30`)
+
+Scope: `git diff origin/feat/R0-006-audit-observability...origin/feat/R0-008-security-brokers`. This is the independent review the spec's definition of done asks for.
+
+**Verdict: changes requested.** The SSRF checks held against every bypass I tried, and RLS isolation on the broker tables holds when tested live. Four Medium findings must be fixed before merge: the HTTPS time limit does not work, the runtime role can forge file and secret state, the home deny list is empty by default, and the evidence overstates both. None of them is a direct SSRF bypass.
+
+### How it was tested
+- PostgreSQL 18.7 on port 15481. `make test-integration`: 41 tests OK. `make check`: all green (51 unit tests OK).
+- About 55 URL forms through `check_url` and `address_class`, and 15 end-to-end fetches. The fetches used a local HTTP server and a local TLS server, a fake resolver and a routing connector. **No real network was used**, and none was used by the PR's own tests either (they inject a resolver and connector; `ClamdScanner` and `OpenBaoKV` run against local fakes).
+- psql as `presence_app` against `presence_core_fileobject` and `presence_core_secretreference`.
+- 13 code mutations. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Fetch Broker: what held ✅
+- **Redirects** to `10.0.0.1`, to `[::ffff:169.254.169.254]`, to a name that resolves private, to a name with one public and one private answer, to a name that resolves to IPv4-mapped IPv6, and scheme-relative `//10.0.0.1/x`: all `blocked_address`. A redirect to `file:` was denied `scheme`, to `:8080` was denied `port`. A 4th redirect was denied `too_many_redirects`, and a loop was denied `redirect_loop`.
+- **Rebinding:** the checked address is the one connected to (`conn.sock` is set; `http.client` never resolves again). The mutation that checks only the first DNS answer is caught.
+- **Encoded addresses:** `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`, `0x7f.1`, `0`, `123`, `1.2.3.4.5`, and `2130706433.` (trailing dot) were all denied `encoded_address`.
+  - Full-width digits (`①②⑦.0.0.1`) and ideographic dots (`127。0。0。1`) are folded to `127.0.0.1` by IDNA. They are then denied as loopback, so this is safe.
+- **IPv6:** these were all denied by `address_class`:
+  - `[::1]`, `[::]` and `0.0.0.0`;
+  - IPv4-mapped forms (`::ffff:7f00:1`, `0:0:0:0:0:ffff:169.254.169.254`);
+  - IPv4-compatible (`::127.0.0.1`) and IPv4-translated (`::ffff:0:7f00:1`);
+  - NAT64 `64:ff9b::a9fe:a9fe` (metadata) and local-use NAT64 `64:ff9b:1::/48`;
+  - 6to4 `2002:7f00:1::`, Teredo, `fd00:ec2::254`, ULA, multicast and documentation ranges;
+  - a zone ID (`%25eth0`), denied as malformed.
+- **Names:** `localhost.`, `LOCALHOST`, `foo.localhost`, `metadata.google.internal.` and `ⓛocalhost` were denied `internal_name`.
+- **Userinfo** (`user@`, `user:pw@`, `example.com%2F@10.0.0.1`), non-http schemes and ports other than 80/443 were all denied.
+- **Plain-HTTP trickle:** an 8 s trickle against a 3 s limit stopped at 3.0 s. The watchdog works for HTTP.
+- The audit row records the host, the address class and the reason, never the path or query, so secrets in query strings stay out of the ledger.
+
+### Broker tables: what held ✅
+I tested these live as `presence_app`:
+- With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. Moving a row to another tenant (`UPDATE … SET tenant_id`) also fails `WITH CHECK`.
+- Tenant B sees 0 of tenant A's rows. B's UPDATE and DELETE on A's rows affect 0 rows.
+- `TRUNCATE`, `REFERENCES` and `TRIGGER` are all false. The ACL is `presence_app=arwd`, and both tables use FORCE RLS.
+- `resolve()` re-derives the path from the namespace and refuses a reference whose stored `path` or `backend` was changed. A forged path cannot reach another tenant's secret.
+
+---
+
+### Medium
+
+**M1. The 15 s limit does not hold for HTTPS. A trickling TLS server keeps the fetch open as long as it likes.**
+`ssl.SSLContext.wrap_socket()` *detaches* the raw socket. After that, the `threading.Timer` holds a socket object whose file descriptor is gone. `_shutdown` raises `OSError`, which is swallowed, so nothing is shut down.
+
+Each `recv` then gets the full `remaining` as its timeout, and the deadline is checked only after the read loop. The result is that a server sending one byte just under every `remaining` seconds is never stopped.
+- **Measured:** an HTTPS server sending 1 byte per second for 8 s, with `timeout=3.0`, returned at **8.0 s**. The same server over plain HTTP returned at 3.0 s.
+- **Impact:** a Worker slot can be held without limit. Any page an agent fetches can do this, since most fetches are HTTPS.
+
+*Fix:*
+- Let the watchdog shut down whatever socket is current. For example, `holder = [sock]`, the timer calls `_shutdown(holder[0])`, and after the wrap set `holder[0] = sock`. `SSLSocket.shutdown` works for this.
+- Alternatively, set `sock.settimeout(deadline - time.monotonic())` before every read, and check the deadline inside the read loop.
+- Add a deterministic test: a local TLS server with a throwaway self-signed certificate passed in as a `cafile` (inject the SSL context), trickling past a short `timeout`. This also closes the report's own gap: "HTTPS … not tested against a local TLS server".
+
+**M2. The runtime role can forge file state and undo a secret revocation. These are the security decisions of the two brokers.**
+Tested live as `presence_app`, inside the correct tenant context:
+- `UPDATE presence_core_fileobject SET state='available', scan_version='forged'` on a `quarantined` file succeeded. `read_text` and `read_original` check only `state = 'available'`, so an unscanned upload becomes readable.
+- `UPDATE presence_core_secretreference SET revoked_at = NULL, version = 1` on a revoked reference succeeded. The revocation is undone, and the reference is rolled back to an older credential version.
+
+The state machine and revocation are enforced only in Python (`_transition`, `revoke`). One SQL injection, a mistaken ORM `update()`, or a future endpoint is enough to bypass them. This is the same class of issue as R0-006 M1, which was fixed with triggers.
+
+*Fix:*
+- `fileobject`: add a `BEFORE UPDATE` trigger that allows only the documented edges. Those are QUARANTINED→TYPE_VALIDATED→LIMITS_CHECKED→SCANNED→PARSED→AVAILABLE, plus any non-terminal state → REJECTED. It should also reject changes to `id`, `tenant_id`, `sha256`, `size`, `declared_*` and `created_at`.
+- `secretreference`: `REVOKE UPDATE` and `GRANT UPDATE (revoked_at)` only. Add a trigger that refuses `revoked_at` going from non-NULL back to NULL. Consider revoking `DELETE` too, so that a revoked reference cannot be deleted and recreated.
+- Add tests that run the bad UPDATEs as the runtime role and expect them to fail, in the style of the R0-006 append-only tests.
+
+**M3. The home deny list is empty by default, so the broker does not fail closed for the home network.**
+`PRESENCE_FETCH_DENY_NETWORKS` defaults to `""`. RFC 1918 and the other special ranges are blocked regardless, but the home's own **public** address is not. Through hairpin NAT, a page can then redirect the broker to the router's or a forwarded service's WAN address, or to any public block the operator owns.
+- The spec (line 35) requires the Proxmox/control/GPU/home LAN ranges to be blocked.
+- `fetch-broker.md` says to "set it on every host that runs the broker". Nothing enforces that.
+
+*Fix:*
+- When `DEBUG` is false, refuse to start (raise `ImproperlyConfigured` at app ready) if `PRESENCE_FETCH_DENY_NETWORKS` is empty. Or deny every fetch with reason `deny_list_unset`.
+- Alternatively, require an explicit sentinel value such as `none` to accept an empty list on purpose.
+- Add a test for both cases.
+
+**M4. The evidence overstates what is enforced.**
+- `report.md` says the limit is "15 s for the whole fetch (enforced by a watchdog that shuts the socket)". That is false for HTTPS (M1), and also false for DNS (L1).
+- It says "every broker fails closed". That does not hold with the default deny list (M3).
+- The spec asks for "Fetch: … duration". A recorded `duration_ms` above the limit would not be flagged anywhere.
+
+*Fix:* correct `evidence/R0/R0-008/report.md` and `docs/security/fetch-broker.md` once M1–M3 are fixed. Rerun the negative suite and store the result with the new TLS test included (it is R0-010's input).
+
+### Low
+
+**L1. DNS resolution is outside the deadline.** `system_resolver` calls `socket.getaddrinfo` with no timeout. With a resolver that sleeps 4 s and `timeout=2.0`, the fetch returned at **4.0 s**. A slow or black-holed authoritative server (attempts × timeout × search domains) can exceed 15 s.
+*Fix:* resolve in a worker thread and wait for it with `future.result(timeout=deadline - now)`. Or use a resolver with a timeout setting and give it the remaining time. Also set `options timeout:2 attempts:2` in the Worker's `resolv.conf`.
+
+**L2. HTTPS → HTTP downgrade on redirect is allowed.** `https://public.example/r-down` → `http://public.example/plain` returned 200. An allow-listed host (`allowed_hosts`) can be served over plaintext, where anyone on the path can inject the content an agent reads.
+*Fix:* deny `https`→`http` redirects (reason `scheme_downgrade`). Possibly allow it only when the policy opts in.
+
+**L3. Secret `create` is not atomic.** It does exists-check → `store.write` → DB insert in three steps. Two concurrent creates both write to OpenBao. One insert then fails on the unique constraint, and the loser's value is left as the newest orphaned version under the same path. A failed insert after a successful write also leaves a stored secret with no reference.
+*Fix:* write with KV v2 check-and-set (`{"options": {"cas": 0}, "data": …}`), so only the first writer of a new path succeeds. Alternatively, insert the reference first and set the version after the write, inside one transaction holding a lock.
+
+**L4. The trust label can be set by the caller.** `FetchResponse(..., trust_label=...)` and `UntrustedText(..., trust_label=...)` accept any value, so code that builds them can mark external content as trusted.
+*Fix:* `trust_label: str = field(default=EXTERNAL_UNTRUSTED, init=False)`. Add a one-line test that passing it raises `TypeError`.
+
+**L5. `ruff` turns off every `S` (bandit) rule in tests.** The rule `"**/test_*.py" = ["S"]` also silences S105/S106 (hard-coded passwords), and AGENTS.md says "no secrets in … fixtures".
+*Fix:* ignore only what tests need, for example `S101` and `S311`, and any socket-binding rule the local servers trigger.
+
+### Nits
+- `http://example.com:0/` is treated as the default port, because `port or default` treats 0 as false. Use `if parts.port is None`, so that `:0` is denied `port`.
+- The `(tenant_id, property_key, environment, name)` unique constraint also covers revoked rows, so a revoked secret's name can never be reused. Rotation then needs a new name. Make the constraint partial (`WHERE revoked_at IS NULL`), or document this.
+- Both broker tables have a global primary key that the app supplies. Tenant B inserting A's file ID gets `duplicate key`, which tells B the ID exists. Server-side UUIDv4 IDs make guessing impractical, so this is noted only for consistency with R0-006 M3.
+- `create(value: str)` holds the plaintext in a local variable. Wrap it in `SecretValue` at the boundary, or mark the views that call it with `@sensitive_variables("value")`, so that Django error reports cannot show it.
+- `detect_type` labels any UTF-8 file, including HTML, SVG and JS, as `text/plain`. That is safe only while every server of `read_original` sets `Content-Disposition: attachment` and `nosniff`, as the docstring says. Add a test, or a helper that returns those headers, once something serves the files.
+- Surviving mutations:
+  - removing the Content-Length precheck survives, because the read loop still caps the body. Add a test with an oversized `Content-Length` header and a short body, to prove the early deny;
+  - removing the connect-time recheck survives. That mutation is equivalent today (same addresses), so nothing to fix;
+  - removing the 6to4 unwrap survives. Python already classes `2002::/16` as private, so that is equivalent too.
+
+### What is good
+- One `fetch()` entry point. A pinned address, every DNS answer checked, and each redirect checked again with the same function.
+- Unexpected exceptions are recorded and become `FetchError("internal_error")`, so nothing passes by accident.
+- Encoded-IPv4 handling is strict: it accepts only canonical dotted-quad.
+- Archive limits count the bytes actually expanded. Encrypted and nested archives are refused, and extraction never touches the disk.
+- The object store uses a strict key pattern, writes with `O_EXCL` and mode `0600`, and the hash is checked again before processing.
+- `SecretValue` hides the value in `repr`/`str`/`format`/pickle and JSON. Every `resolve` attempt is audited, successes and denials alike.
+- **Dependency review: no new dependencies.** `uv.lock` is unchanged. The only `pyproject.toml` change is the ruff per-file ignore (L5).
+- These mutations are all caught by the tests:
+  - checking only the first address;
+  - dropping the userinfo or encoded-address check;
+  - a no-op watchdog;
+  - `_available` ignoring state;
+  - dropping the hash check;
+  - dropping the nested-archive check.
+
+
+---
+
+# FILE: `evidence/R0/R0-008/report.md`
+
+# Implementation Report — R0-008 Security Brokers
+
+Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md). Decisions: [ADR-0033](../../../docs/adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) (limits, OpenBao, ClamAV, Garage). No new ADR.
+
+- Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
+- Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
+- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` was merged in as `3b222fa`; after the review, the branch again (now including `main`) as `40fae5e`. Both merges were clean. After the re-review, `origin/main` (with R0-006, R0-007 and R0-009) was merged; conflicts in `.env.example`, `settings.py`, `pyproject.toml`, `CHANGELOG.md` and the compiled export were resolved by keeping both sides, and `0005_merge_brokers_ai` joins the two migration branches (`0003_brokers` and R0-007's `0004_run_approval`). The reviewed code is unchanged.
+- Review repair: the independent review of head `0936c30` (`evidence/R0/R0-008/independent-review.md`) requested changes; the fixes are in the commit after `40fae5e`. See Review findings.
+- Execution profile: a side session started by the operator's coordinating session and run unattended overnight; no controller exists yet (R0-011).
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: the session default.
+- Task/spec hash: sha256 `951f8909305884c44cde8989790a879665323fb1a16e22b09cb5d2ba7b071421` of `specs/R0/R0-008-security-brokers.md`.
+- Changed files: see `git diff --stat 2d0b5d1..feat/R0-008-security-brokers`.
+  - New: `apps/core/presence_core/fetch_broker.py`, `files.py`, `secret_broker.py`, their tests `test_fetch_broker.py`, `test_files.py`, `test_secret_broker.py`, migration `0003_brokers.py`, `contracts/schemas/file-object.schema.json`, `contracts/schemas/secret-reference.schema.json`, `evidence/R0/R0-008/`.
+  - Changed: `rls_testing.py` (`TenantIsolationTestCase` cleanup lifts the append-only triggers, inside one transaction, only for the `audit.*` tables a test lists), `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files keep every ruff security rule except S311 seeded randomness and S608 SQL from fixed table names), `.env.example`, the docs listed below.
+  - `docs/security/audit-ledger.md` (from R0-006) was only reformatted: ruff's markdown code-block check failed on it.
+- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()` and an explicit `SELECT, INSERT, UPDATE, DELETE` grant to `presence_app` (grants are per table since the R0-003 fix; there are no default privileges), plus the guard triggers `fileobject_guard` and `secretreference_guard` (review M2). Reverse: see Tests.
+- Rollback: revert the branch, and migrate back with `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
+
+## Dependencies (review)
+None added. Everything uses the Python standard library: `ipaddress`, `socket`, `ssl`, `http.client`, `urllib.request`, `zipfile`, `hashlib`. ClamAV and OpenBao are separate services (ADR-0033) reached by their network protocols; no client libraries were added for them.
+
+## What was built
+**Fetch Broker** (`fetch(request, policy)`):
+- checks every hop before it connects: scheme, userinfo, port, host form, internal names, the allow-list, and every resolved address;
+- connects to the address it checked and never looks the name up again, so DNS rebinding cannot reach an internal host;
+- the connector checks the connected peer too;
+- unwraps IPv4-mapped, NAT64 and 6to4 addresses, and denies Teredo;
+- denies non-canonical numeric hosts as `encoded_address`;
+- limits: 10 MB, 15 s for the whole fetch, 3 redirects plus a loop check, and a content-type allow-list. The deadline covers DNS (a thread pool, abandoned at the deadline), connect, the TLS handshake and the body: a watchdog shuts the socket, re-pointed at the TLS socket once it is wrapped, and each read gets only the time left. A run more than 0.5 s over is flagged `over_deadline` in the decision;
+- an empty deny list outside `DEBUG` denies every fetch (`deny_list_unset`); `none` opts out;
+- an `https` page may not redirect to `http` (`scheme_downgrade`);
+- logs every decision and writes it to the audit ledger as `fetch.decision`.
+
+**File quarantine pipeline**:
+- states `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available | rejected`;
+- each step is its own transaction, a guarded state update and an audit event;
+- a database trigger allows only the documented edges, makes `available` and `rejected` final, and keeps the file's identity columns fixed;
+- the type is detected from the content, and the extension and MIME type must agree with it;
+- zip limits (entries, encryption, nesting, real expanded bytes);
+- ClamAV INSTREAM client that fails closed;
+- extracted text comes back as `UntrustedText` labelled `EXTERNAL_UNTRUSTED`;
+- objects are named by generated IDs and written once.
+
+**Secrets Broker**:
+- `SecretReference` rows hold the backend, path and version only;
+- OpenBao KV v2 client (proxies off, error bodies never shown);
+- namespace `tenants/<tenant>/<property or _tenant>/<environment>/<name>` (E-022);
+- `SecretValue` never shows its value in str, repr, format, pickle or JSON; only `reveal()` returns it;
+- create, resolve (success, denied, failure) and revoke are audited with caller and purpose;
+- a reference whose path points outside its own namespace is denied;
+- a database trigger allows a reference to change only from not revoked to revoked;
+- OpenBao writes use check-and-set 0, so a path is written once.
+
+## Tests
+Gates, run locally on 2026-12-02 after merging `origin/main` (the review-repair run on 2026-12-01 also passed), on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
+
+| Gate | Result |
+|---|---|
+| `make check` | passed: format, lint, mypy strict, 86 core unit tests, contracts, tools, worker and infra tests, web build and 3 web smoke tests |
+| `make test-integration` | passed: 54 core and 9 worker tests, plus `makemigrations --check` |
+| `make scan-secrets` | passed, no leaks found |
+| `tools/gate_selftest.sh` | passed, every gate rejects its seeded violation |
+
+What each claim rests on. "Tested" below means a test asserts it; nothing here was tested against real sites, a real OpenBao or a real ClamAV.
+
+- Fetch negative suite (`evidence/R0/R0-008/fetch-negative-suite.txt`, for R0-010), 31 tests, deterministic. It uses a local `ThreadingHTTPServer`, a local TLS server whose certificate is made per run with `openssl`, and a fake resolver and connector; no real network. It covers:
+  - loopback; each private range; link-local; metadata (AWS, GCP, Azure, Alibaba, ECS, IPv6);
+  - IPv6 equivalents (mapped, NAT64, 6to4, Teredo, unique-local);
+  - decimal, octal, hex, short and percent-encoded hosts; port 0 is not read as the default port;
+  - disallowed schemes and confusing URLs; the configured deny list; a name with one private answer among public ones;
+  - an unset deny list denies every fetch with `DEBUG` off (`deny_list_unset`);
+  - a redirect to a private address; a redirect loop and redirect count; an https→http redirect (`scheme_downgrade`);
+  - DNS rebinding directly and on a redirect: the second answer is private, and the test asserts the connection went to the pinned address and the name was resolved once per hop;
+  - an oversized body: announced (denied before reading), unannounced, and a length header that lies;
+  - time limit, each with a 1 s limit, measured: a plain-HTTP trickle, an HTTPS body trickle, a slow DNS answer. Each must end within the limit plus a margin and not be flagged `over_deadline`. With the M1 fix removed, the HTTPS trickle ran 9.9 s. A trickled TLS handshake is also tested, as a regression check only: CPython already bounds the handshake by the socket timeout, so it passed without the fix too. The 15 s default itself is not timed;
+  - HTTPS: a successful fetch, and a certificate for the wrong name fails;
+  - content type; the allow-list; an unresolvable name;
+  - positive cases: a public endpoint, public IP literals, and a safe redirect;
+  - injected instructions in a body stay labelled untrusted data, and `trust_label` cannot be set by the caller;
+  - seeded fuzz of `check_url` and `address_class`.
+- Files:
+  - the whole pipeline from quarantined to available, with one audit row per step;
+  - read before available is denied;
+  - the runtime role cannot forge state: skipping to `available`, skipping a step, going back, rejecting without a reason, validating without a type, setting evidence without its step, changing the hash, size, name or tenant, inserting a row as `available`, or leaving `available`. With the triggers removed, every case but the tenant move (RLS) succeeded;
+  - text extraction from a zip;
+  - mismatches rejected: a zip named `.txt`, a wrong MIME type, HTML, and an executable;
+  - archive limits, including declared sizes that lie;
+  - oversized uploads rejected without being stored;
+  - malware rejected; a scanner outage fails closed and the file can be retried;
+  - a tampered object is rejected;
+  - cross-tenant reads denied;
+  - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_fileobject`;
+  - a fake clamd server;
+  - seeded fuzz over 3000 mutated inputs.
+- Secrets:
+  - the seeded secret never appears in logs, the trace context, audit rows, the business table, an exception message or a captured prompt;
+  - cross-tenant resolve is denied and audited;
+  - names in different tenants and properties do not collide;
+  - revoked references and an unavailable store fail closed;
+  - the runtime role cannot change a reference's version, path, backend, name or creator, cannot un-revoke it and cannot revoke it twice. With the trigger removed, every case succeeded;
+  - a racing create (the path already written) fails and leaves no reference; the fake OpenBao refuses a second write without check-and-set;
+  - a reference row whose path points into another tenant is denied; invalid names are rejected;
+  - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_secretreference`;
+  - a fake OpenBao server whose error responses echo the value.
+- Fetch audit: a denied fetch is recorded in the tenant ledger with a tenant, and in the platform ledger without one.
+- Reverse migration: on a volume created from empty, `migrate` to 0003 (2 tables, 2 guard triggers, 2 guard functions), back to 0002 (none of them), then forward to 0003 again (all back); every step OK. Run on 2026-12-01, before the merge of `main`; not repeated through `0005_merge_brokers_ai`.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| Rejects localhost/private/link-local/metadata and unsafe schemes | yes, negative suite |
+| Redirect revalidation tests | yes, redirect to private and rebinding on redirect |
+| Size/time limits | yes: 10 MB tested; the whole-fetch deadline tested at 1 s for plain HTTP, HTTPS and DNS (the 15 s default is configuration, not timed) |
+| File state machine QUARANTINE → AVAILABLE | yes, audited per step, and enforced by a database trigger |
+| Tenant-scoped object access | yes, RLS plus cross-tenant read tests |
+| Secret references, not raw credentials, in business modules | yes, `SecretReference` holds no value; checked by dumping the table |
+| No secrets passed to model prompts in tests | yes, a captured prompt is checked |
+| DNS rebinding between resolution and connection blocked | yes, pinned address |
+| A file cannot be read before AVAILABLE | yes |
+
+## Security checks
+- Untrusted content: fetched bodies and extracted text carry `EXTERNAL_UNTRUSTED`; nothing in the brokers reads content as instructions.
+- Fail closed, as tested: a policy denial, an unresolvable or slow name, an unset deny list, a scanner outage and an unreachable OpenBao each deny or fail without returning content or a value. Not every possible error path has its own test.
+- Production code never uses the `migrator` database alias or sets the tenant itself (checked against the rule in the R0-003 review fix).
+- Independent security review: changes requested → fixed; re-review approved at `d8fab5c` (PR comment 7320700658).
+
+## Review findings
+The independent review of head `0936c30` is saved in `evidence/R0/R0-008/independent-review.md`.
+
+| Finding | Status |
+|---|---|
+| M1 HTTPS watchdog shut the detached plain socket | fixed: the watchdog follows the TLS socket and each read gets the time left; HTTPS trickle test (9.9 s before, ~1 s after) |
+| M2 runtime role could forge file state and un-revoke secrets | fixed with triggers `fileobject_guard` and `secretreference_guard`; tests run the forged writes as `presence_app` and fail without the triggers. Not column grants: they would make the shared isolation test's zero-row UPDATE/DELETE raise. Follow-up: a pipeline-worker role, since the runtime role can still walk valid edges in order |
+| M3 empty home deny list by default | fixed: `deny_list_unset` outside `DEBUG`, `none` to opt out; tested |
+| M4 evidence overclaimed | fixed: Tests now says what each claim rests on |
+| L1 DNS outside the deadline | fixed: thread pool abandoned at the deadline; slow-DNS test. Limit: 8 hung lookups exhaust the pool (`shortcut:` in code) |
+| L2 https→http redirect allowed | fixed: `scheme_downgrade`; tested |
+| L3 secret create not atomic | fixed: OpenBao check-and-set 0; racing-create test |
+| L4 `trust_label` overridable | fixed: not an init field; tested |
+| L5 ruff ignored every S rule in tests | fixed: only S311 and S608 ignored; one S104 `noqa` with its reason |
+| Nit: port `:0` read as default | fixed; tested |
+| Nit: name unique even after revoke | follow-up: reuse needs versioned OpenBao writes, which check-and-set 0 now forbids |
+| Nit: `create()` takes a plain `str` value | follow-up: accept `SecretValue` and add `sensitive_variables` when an endpoint calls it |
+| Nit: `Content-Disposition` | already a recorded rule for the first file endpoint |
+| R0-006 hint: test cleanup can lift the audit triggers as owner | for the R0-006 re-review: the real fix is ownership by a NOLOGIN role |
+| DELETE still granted on both broker tables | follow-up: a retention role, with the isolation test adapted |
+
+Re-review of `d8fab5c`: approved. Its non-blocking findings are follow-ups, not fixed here:
+
+| Finding | Follow-up |
+|---|---|
+| L-a: no test fails when the watchdog is not re-pointed at the TLS socket (`current[0] = sock`); without it a header trickle ran 30 s | add an HTTPS header-trickle test that fails without the re-pointing |
+| L-b: a revoked secret comes back through DELETE then INSERT | `REVOKE DELETE` on `presence_core_secretreference`, adapting the shared isolation test (same as the DELETE row above) |
+| L-c: the runtime role can still walk the valid file edges to `available` | a separate pipeline-worker database role (already recorded under M2) |
+| Nit: the rule that `scan_version` changes only on entering `scanned` or `rejected` has no test | add a forged-update case for it |
+
+## Cost/tokens/cache
+Not measured.
+
+## Assumptions (also in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`)
+- `LocalObjectStore` stands in for Garage until the S3 adapter exists (marked `shortcut:` in code).
+- OpenBao is not deployed. The client is tested against a fake server; policy and token setup belong to infrastructure work.
+- ClamAV is not running here. Its CPU and memory cost on the Worker VM was **not measured**, which the spec's budget section asks for; measure it when the service is deployed.
+- HTTPS is tested against a local TLS server with a per-run certificate, not against real sites.
+- `PRESENCE_FETCH_DENY_NETWORKS` empty outside `DEBUG` denies every fetch; `none` is the explicit opt-out for a host with nothing to add.
+- Fetch is GET only. The decision log is the audit ledger (`fetch.decision`), not a separate table.
+- Parsers run in-process for plain text and zip only (marked `shortcut:`); risky formats wait for the ADR-0016 sandbox.
+- No endpoint serves files yet; the first must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- There is no rotate function; the rotation runbook covers it with create, switch callers, then revoke.
+- Defaults: allowed content types are HTML, plain text, XML, JSON, PDF, RSS and Atom; archives are limited to 1000 entries, 100 MB expanded and 100 times their own size.
+
+## Known limitations
+- The first CI run on the PR failed: the new tables had no grant, and local tests had passed only because the old local volume still held the default privileges that R0-003 removed. Fixed by the explicit grant and checked on a fresh volume.
+- The web smoke test leaves its `next start` server running after it ends (the `pnpm exec` child outlives the kill). This predates R0-008; a stale server on the smoke port makes the next run test old code. One was still on port 3471 during the repair run; the web code did not change in the repair, so that run's 3 smoke tests are not fresh evidence for it.
+- The web smoke test's default port 3199 was taken by another worktree's server; the gates ran with `PRESENCE_SMOKE_PORT=3471`.
+
+## Docs updated
+`docs/security/fetch-broker.md`, `docs/security/file-ingestion.md`, `docs/security/secrets.md` (each with limits, ranges or states and a "how to" section), `docs/security/threat-model.md`, `docs/DECISION_REGISTER.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, `.env.example`, compiled exports via `tools/build_docs.py`. `docs/handoff/STATUS.md` is left to the coordinating session.
+
+
+---
+
 # FILE: `evidence/R0/R0-009/independent-review.md`
 
 ## Independent review — R0-009 infrastructure baseline (head `0d05cc6`)
@@ -11033,6 +11835,8 @@ Independent review done by the operator's review session on 2026-12-02; findings
 - **m3 (ADR status).** ADR-0040 is Proposed. Owner follow-ups: spec R0-011 revision 4 (drop OpenHands as the controller), `AGENTS.md:115` ("OpenHands/controller owns…").
 - **n1.** `submit` without `--allowed-path` is refused (`no_allowed_paths`).
 - **n2.** The reverse migration is not exercised in CI (adding it touches the protected Makefile/CI); checked by hand, see Migration above.
+
+After the fixes, `origin/main` (R0-004 identity and R0-008 brokers) was merged in, with an empty merge migration `0006_merge_devctl_brokers`; `makemigrations --check` is clean and `make check` (99 core tests) and `make test-integration` (98 + 9) pass. The `/api/dev/runs` endpoints still answer 403: wiring them to R0-004's operator identity is a follow-up, and approvals stay terminal-only until an approver role exists.
 
 Limits: gates run as the controller's Unix user until R0-012; `CONTROLLER_PROTECTED` should move into `.github/protected-paths` (owner-only); a terminal plus the owner's password proves presence, not identity (R0-004 sign-in plus an approver role should replace it); `--setting-sources=` and `--strict-mcp-config` are not yet checked against the real CLI; Prime may still read workspace configuration; gates with an empty `HOME` may need a warm uv cache on the Worker VM.
 
