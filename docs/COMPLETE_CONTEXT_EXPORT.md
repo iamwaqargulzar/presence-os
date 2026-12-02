@@ -1138,6 +1138,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
 - Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
+- Owner delegation, 2026-12-01: for the R0 pull requests built in the overnight run of 2026-12-01 to 2026-12-02 (PRs #3 to #10), the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that run; afterwards only the owner adds the label again.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
@@ -5654,37 +5655,51 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 Last updated: 2026-12-02. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR. R0-007 is merged into `main`. R0-011 is built on `feat/R0-011-openhands-prime-controller` (draft PR against `main`). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
+R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-010 and R0-012 are not started.
 
 ## Current task
-R0-011 [development controller and worker adapters](../../specs/R0/R0-011-openhands-prime-controller.md) is built and tested with the fake harness. OpenHands is not deployed ([ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md)). The independent review's findings (B1, M1, M2, m1–m3, n1, n2) are fixed on the branch. One definition-of-done item is open: one real low-risk run end to end. Report: [evidence/R0/R0-011/report.md](../../evidence/R0/R0-011/report.md).
+R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md). Revision 3; its ADR-0030 amendments section overrides the rest. All its dependencies (R0-002, R0-008, R0-009, R0-011) are on `main`.
 
-Until the first real run succeeds, R0 tasks are still built directly in a session the operator starts or approves. The sandbox (R0-012) does not exist yet.
+Do the repository side in a worker session. Write the host and network parts (gVisor or containers on the Worker VM, the egress allow list, no Docker socket or LAN reach, revoking and re-issuing the harness login) as scripts plus a runbook that the operator applies. A worker never applies them.
+
+R0-011 left these for R0-012:
+- Workers and gate commands run as the controller's Unix user. This is marked as a `shortcut:` in `devctl`. A worker could read the controller's database password from `/proc`. Fix it with a separate Unix user.
+- The gate configuration paths in `CONTROLLER_PROTECTED` should move into `.github/protected-paths`.
+- The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
 
 ## Next step
-Review the R0-011 draft PR. Then follow "Before the first real run" in the [development controller runbook](../operations/development-controller.md) (update the Claude Code pin, check Prime's RPC output) and run one low-risk task through `manage.py devctl`.
+Start a fresh session for R0-012 from this file. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
 
 ## How to work on the code
 Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
+
+Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume.
 
 ## Blockers
 None for R0.
 
 ## Owner decisions waiting
-- Accept or reverse ADR-0040 (Proposed: in-repo controller instead of OpenHands); then spec R0-011 revision 4 and `AGENTS.md:115` to match.
-- Move the controller's protected list (`CONTROLLER_PROTECTED` in `devctl/controller.py`) into `.github/protected-paths`.
-- Registrable domain for hosted client sites and previews (needed before anything tenant-generated goes online).
-- Cloud storage target for the offsite backup copy (needed before the first client's production data).
-- 24 questions for R2 and R3, listed in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "For the owner". None blocks R0 or R1.
+- **ADR-0040 (Proposed, merged with R0-011):** an in-repo controller replaces OpenHands. Accept or reverse it. If you accept, update spec R0-011 to revision 4 and `AGENTS.md:115` to match.
+- **One real end-to-end run** of the R0-011 controller (definition of done). See "Before the first real run" in the [runbook](../operations/development-controller.md). It needs your approval through `devctl approve` at a terminal.
+- **Worker VM resource headroom** (R0-009 finding L8).
+- **Registrable domain** for hosted client sites and previews.
+- **Cloud storage target** for the offsite backup copy.
+- **24 questions for R2 and R3** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md). None of them blocks R0 or R1.
 
-## Known gaps
-- The licence-check gate in [gates.md](../delivery/gates.md) has no owning R0 task. Proposal: a small follow-up task.
-- `uv audit` is experimental in uv 0.13.10.
-- Versions for later tools (Temporal, Redis, PostgreSQL 18 minor, Caddy, cloudflared) are still unchecked; each first-use task verifies them.
-- R2 and R3 contracts are revision 1 with no second review; recheck before each release starts.
+## Known follow-ups (non-blocking)
+- **R0-003:**
+  - Workers must call `reset_tenant_setting()`.
+  - The R0-005 worker's `tenant_scope` only logs. The first activity that uses the database must call `django.setup()` and `reset_tenant_setting()`, and wrap its work in `tenant_context()`.
+  - R0-005 m5: activity heartbeats.
+- **R0-004:** identity events go through its own audit shim, not R0-006's audit table.
+- **R0-007:** n2 (Makefile).
+- **R0-008:** three low findings, listed in its report.
+- **R0-011:** n2. The reverse migration is not exercised in CI.
+- **Licence-check gate:** it has no owning task.
+- **`uv audit`:** it is experimental.
 
 ## Latest handoff
-[log/2026-12-02-r0-011-development-controller.md](log/2026-12-02-r0-011-development-controller.md)
+[log/2026-12-02-r0-overnight-coordination.md](log/2026-12-02-r0-overnight-coordination.md)
 
 
 ---
@@ -5909,6 +5924,57 @@ Review the R0-011 draft PR; then follow "Before the first real run" in `docs/ope
 
 ## Review repair (same day)
 An independent review found an approval bypass (the runtime role could insert approvals), weak run integrity, and harness configuration a worker could change before a resume. Fixed: owner-only approvals from a terminal, bound to run and profile; column-limited UPDATE plus a state-machine trigger; controller-owned Claude Code settings and protected harness and gate configuration; fresh gate `HOME`; `--allowed-path` required; ADR-0040 set to Proposed. Details in the report's "Fixed after the independent review".
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-02-r0-overnight-coordination.md`
+
+# Session Handoff — 2026-12-02 — R0 overnight coordination
+
+- Date: 2026-12-02
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-003` to `R0-009` and `R0-011`, built in parallel worker sessions
+- Starting commit: `26f1d27` (PR #2, R0-002, merged)
+- Ending commit: `e54595a` on `main` (PR #10 merged), plus this handoff branch `docs/R0-overnight-coordination`
+- Worker / model: Claude Code desktop app, Claude Opus 5.5. The session coordinated the parallel worker and review sessions while the owner was away.
+
+## Done
+- Merged in this order:
+  - #4 R0-003 (RLS)
+  - #5 R0-005 (Temporal)
+  - #3 R0-009 (infrastructure)
+  - #6 R0-006 (audit)
+  - #9 R0-007 (AI gateway)
+  - #8 R0-008 (security brokers)
+  - #7 R0-004 (identity)
+  - #10 R0-011 (development controller)
+- Every PR followed the same path:
+  - an independent review in a separate session;
+  - a repair, then a re-review that approved;
+  - a merge of `origin/main`, and the coordinator read `git show --remerge-diff` for unreviewed changes;
+  - the label, then a green `gates` check, then the merge.
+- Each task's report and review are under `evidence/R0/<task>/`.
+- The R0-011 review found a blocker. An unattended process could approve a run on the operator's subscription. The reviewer reproduced it live. It was fixed and re-attacked: approvals now need the owner's database role, a TTY and `getpass`, and the runtime role can only SELECT approvals.
+
+## Decided
+- The owner delegated adding the label and merging for this run, in chat. Recorded in the Decision Register (CI line, "Owner delegation"). The delegation has ended.
+- ADR-0040 was merged with status Proposed, so the owner decides it.
+
+## Not finished
+- R0-012: not started. Two reused worker sessions declined because their context was too full. A fresh session can only be started from an owner message.
+- R0-010: the exit audit. It runs last.
+- R0-011 definition of done: one real end-to-end run.
+
+## Not checked
+- The coordinator did not run the gates itself. It relied on CI and the reviewers.
+- The R0-011 `claude` CLI flags (`--setting-sources=`, `--settings`, `--strict-mcp-config`) have run only against the fake harness.
+
+## Next step
+Open [STATUS.md](../STATUS.md) and start R0-012 in a fresh session.
+
+## Owner decisions waiting
+See [STATUS.md](../STATUS.md): ADR-0040, the first real controller run, and the items before that.
 
 
 ---
