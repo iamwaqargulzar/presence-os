@@ -8,6 +8,33 @@
 - Migration `0003_brokers`. No new dependencies.
 - Review fixes: the 15 s limit now covers DNS and HTTPS (the watchdog shuts the TLS socket); empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG` (`none` opts out); https→http redirects denied; database triggers restrict file-state edges and make secret references revoke-only; OpenBao writes use check-and-set; `trust_label` cannot be overridden; tests keep every ruff security rule except S311 and S608.
 
+## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
+
+- `presence_core.ai`: provider-neutral gateway with fail-closed routing, credential-class gate, capability check, provider-policy filter and local-inference pause; deterministic fake adapter; `HarnessAdapter` and `DevelopmentController` interfaces.
+- Platform registry tables (models, harnesses, controllers, execution profiles, task-class routes, evaluation runs), read-only to the runtime role (which may append evaluation runs); `registry_seed.json` is applied after every `migrate`, so a route or status change is a data-file edit; command `presencebench`; audit events `ai.registry_apply`, `ai.profile_status`.
+- Import-boundary gate active (ruff TID251). `execution-profile.schema.json` gains `credential_ref`, `adapter`, `revision`.
+- PresenceBench seed task `seed-001-slugify` with a pinned, nonce-checked verifier.
+- Review fixes: subscription profiles need a recorded `RunApproval` (owner-written, runtime read-only; migration 0004) instead of a claimable string; a tenant run without a provider policy fails closed; callers cannot widen statuses past the evaluable set; the seed may not set revisions, start a profile routable or swap a profile's model or harness.
+
+## 2026-12-01 — R0-009 review repair
+
+- Edge: cloudflared runs as its image user (65532) with metrics on 127.0.0.1; the tunnel itself requires a Cloudflare Access token for the console.
+- Runbook: firewall staged off with a dead-man switch, PostgreSQL 18 set-up on the Data VM, an isolated restore drill, snapshots before changes and a guarded rollback, retention moved to the backup server, pinned Debian image.
+- `verify.sh` gains an `edge` role and name-resolution checks; `pg-backup.sh` fails on an empty database list and logs failures; host A drops new LAN-to-bridge connections. Review saved in `evidence/R0/R0-009/independent-review.md`.
+
+## 2026-11-25 — R0-009 infrastructure baseline
+
+- `infra/proxmox`: Proxmox firewall files (default drop, explicit allow list, Worker isolated from everything private), host-only bridges with NAT, `presence.internal` names, VM and backup-job script, inference-host nftables, nightly `pg_dump`, acceptance check script.
+- `infra/compose` and `infra/cloudflare`: Edge VM cloudflared 2026.11.2 and Caddy 2.11.9 pinned by digest, no published ports.
+- `infra/tests` offline checks, run by `make test`. Runbook `docs/runbooks/infrastructure-baseline.md` for the steps on the real hardware; backup strategy, internal RPO/RTO and drill cadence documented.
+## 2026-11-25 — R0-005 Temporal foundation
+
+- Temporal worker package `apps/worker/presence_worker`: typed contracts, reference workflow (checkpointed draft, human wait with timeout, revalidated idempotent effect), client with 64 KiB payload limit and workflow ID convention; `make dev-worker`.
+- `temporalio` 1.36.1 added (MIT, review in ADR-0037). Temporal development server 1.10.1 in `compose.yaml`, bound to 127.0.0.1.
+- Unit and replay tests run in `make test`; integration tests (timeout, cancel, retry, duplicate start, oversized payload, worker kill and restart) run in `make test-integration`.
+- Workflow conventions, versioning and worker deployment policy, outbox design: `docs/architecture/workflows-and-temporal.md`; new guide `docs/architecture/how-to-write-a-workflow.md`. ADR-0037.
+- Review repair (2026-12-01): tenant-scoped activities are synchronous on a worker thread pool; `TenantContext.tenant_id` is a UUID; artifact blobs are keyed by tenant; the workflow checks its ID against the input tenant; `revalidate()` refuses unknown actions; atomic checkpoint marker and bounded retries; four replay histories cover the human wait. ADR renumbered from 0036 to 0037.
+
 ## 2026-11-25 — R0-006 audit and observability
 
 - Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.

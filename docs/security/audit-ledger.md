@@ -49,6 +49,8 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `auth.profile_switch` | profile switch (R0-004) | success, denied |
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
+| `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
 
 The emitting tasks wire these events in; the names are fixed here so they stay stable. Add a row here before emitting a new action.
 

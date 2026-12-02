@@ -4,7 +4,7 @@ Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md)
 
 - Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
 - Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
-- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` was merged in as `3b222fa`; after the review, the branch again (now including `main`) as `40fae5e`. Both merges were clean.
+- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` was merged in as `3b222fa`; after the review, the branch again (now including `main`) as `40fae5e`. Both merges were clean. After the re-review, `origin/main` (with R0-006, R0-007 and R0-009) was merged; conflicts in `.env.example`, `settings.py`, `pyproject.toml`, `CHANGELOG.md` and the compiled export were resolved by keeping both sides, and `0005_merge_brokers_ai` joins the two migration branches (`0003_brokers` and R0-007's `0004_run_approval`). The reviewed code is unchanged.
 - Review repair: the independent review of head `0936c30` (`evidence/R0/R0-008/independent-review.md`) requested changes; the fixes are in the commit after `40fae5e`. See Review findings.
 - Execution profile: a side session started by the operator's coordinating session and run unattended overnight; no controller exists yet (R0-011).
 - Harness: Claude Code, desktop app.
@@ -54,12 +54,12 @@ None added. Everything uses the Python standard library: `ipaddress`, `socket`, 
 - OpenBao writes use check-and-set 0, so a path is written once.
 
 ## Tests
-Gates, run locally on 2026-12-01 after the review repair and the merge `40fae5e`, on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
+Gates, run locally on 2026-12-02 after merging `origin/main` (the review-repair run on 2026-12-01 also passed), on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
 
 | Gate | Result |
 |---|---|
-| `make check` | passed: format, lint, mypy strict, 60 core unit tests, contracts, tools, web build and 3 web smoke tests |
-| `make test-integration` | passed: 44 tests, plus `makemigrations --check` |
+| `make check` | passed: format, lint, mypy strict, 86 core unit tests, contracts, tools, worker and infra tests, web build and 3 web smoke tests |
+| `make test-integration` | passed: 54 core and 9 worker tests, plus `makemigrations --check` |
 | `make scan-secrets` | passed, no leaks found |
 | `tools/gate_selftest.sh` | passed, every gate rejects its seeded violation |
 
@@ -105,7 +105,7 @@ What each claim rests on. "Tested" below means a test asserts it; nothing here w
   - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_secretreference`;
   - a fake OpenBao server whose error responses echo the value.
 - Fetch audit: a denied fetch is recorded in the tenant ledger with a tenant, and in the platform ledger without one.
-- Reverse migration: on a volume created from empty, `migrate` to 0003 (2 tables, 2 guard triggers, 2 guard functions), back to 0002 (none of them), then forward to 0003 again (all back); every step OK.
+- Reverse migration: on a volume created from empty, `migrate` to 0003 (2 tables, 2 guard triggers, 2 guard functions), back to 0002 (none of them), then forward to 0003 again (all back); every step OK. Run on 2026-12-01, before the merge of `main`; not repeated through `0005_merge_brokers_ai`.
 
 ## Acceptance criteria
 | Criterion | Result |
@@ -124,7 +124,7 @@ What each claim rests on. "Tested" below means a test asserts it; nothing here w
 - Untrusted content: fetched bodies and extracted text carry `EXTERNAL_UNTRUSTED`; nothing in the brokers reads content as instructions.
 - Fail closed, as tested: a policy denial, an unresolvable or slow name, an unset deny list, a scanner outage and an unreachable OpenBao each deny or fail without returning content or a value. Not every possible error path has its own test.
 - Production code never uses the `migrator` database alias or sets the tenant itself (checked against the rule in the R0-003 review fix).
-- Independent security review: changes requested → fixed, re-review pending.
+- Independent security review: changes requested → fixed; re-review approved at `d8fab5c` (PR comment 7320700658).
 
 ## Review findings
 The independent review of head `0936c30` is saved in `evidence/R0/R0-008/independent-review.md`.
@@ -146,6 +146,15 @@ The independent review of head `0936c30` is saved in `evidence/R0/R0-008/indepen
 | Nit: `Content-Disposition` | already a recorded rule for the first file endpoint |
 | R0-006 hint: test cleanup can lift the audit triggers as owner | for the R0-006 re-review: the real fix is ownership by a NOLOGIN role |
 | DELETE still granted on both broker tables | follow-up: a retention role, with the isolation test adapted |
+
+Re-review of `d8fab5c`: approved. Its non-blocking findings are follow-ups, not fixed here:
+
+| Finding | Follow-up |
+|---|---|
+| L-a: no test fails when the watchdog is not re-pointed at the TLS socket (`current[0] = sock`); without it a header trickle ran 30 s | add an HTTPS header-trickle test that fails without the re-pointing |
+| L-b: a revoked secret comes back through DELETE then INSERT | `REVOKE DELETE` on `presence_core_secretreference`, adapting the shared isolation test (same as the DELETE row above) |
+| L-c: the runtime role can still walk the valid file edges to `available` | a separate pipeline-worker database role (already recorded under M2) |
+| Nit: the rule that `scan_version` changes only on entering `scanned` or `rejected` has no test | add a forged-update case for it |
 
 ## Cost/tokens/cache
 Not measured.

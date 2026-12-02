@@ -47,6 +47,10 @@ DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 # own public address. Docs: docs/security/fetch-broker.md.
 PRESENCE_FETCH_DENY_NETWORKS = os.environ.get("PRESENCE_FETCH_DENY_NETWORKS", "")
 
+# AI gateway adapters (R0-007): key used by ExecutionProfile.adapter -> adapter class. Adding a provider is a new
+# file in presence_core/ai/adapters/ plus one line here.
+PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 

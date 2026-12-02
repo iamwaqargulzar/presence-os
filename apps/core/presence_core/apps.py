@@ -6,6 +6,7 @@ from typing import Any
 from django.apps import AppConfig
 from django.core.exceptions import ImproperlyConfigured
 from django.core.signals import request_started
+from django.db.models.signals import post_migrate
 
 # Management commands that may hold the owner (migration) role; everything else is a runtime process.
 MIGRATOR_COMMANDS = frozenset({"migrate", "makemigrations", "showmigrations", "sqlmigrate", "test"})
@@ -30,3 +31,6 @@ class PresenceCoreConfig(AppConfig):
 
         check_no_runtime_migrator(settings.DATABASES, sys.argv)
         request_started.connect(reset_tenant_setting, dispatch_uid="presence_reset_tenant_setting")
+        from presence_core.ai.registry import sync_registry
+
+        post_migrate.connect(sync_registry, sender=self, dispatch_uid="presence_sync_ai_registry")

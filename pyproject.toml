@@ -6,6 +6,7 @@ requires-python = "==3.15.*"
 dependencies = [
     "django==6.1.3",
     "psycopg[binary]==3.3.9",
+    "temporalio==1.36.1",
 ]
 
 [dependency-groups]
@@ -23,16 +24,35 @@ required-version = "==0.13.10"
 [tool.ruff]
 target-version = "py315"
 line-length = 120
-src = ["apps/core"]
+src = ["apps/core", "apps/worker"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF"]
+select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF", "TID251"]
+
+# Import boundary (R0-007): vendor AI SDKs only in the adapter layer, apps/core/presence_core/ai/adapters/.
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"anthropic".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"claude_agent_sdk".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"openai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"google.genai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"google.generativeai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"mistralai".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"cohere".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"groq".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"ollama".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"litellm".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
+"deepseek".msg = "vendor AI SDK: import it only in presence_core/ai/adapters/"
 
 [tool.ruff.lint.per-file-ignores]
+"apps/core/presence_core/ai/adapters/*" = ["TID251"]
 # Tests keep every security rule except seeded randomness and SQL built from fixed table names (review L5).
 "**/tests.py" = ["S311", "S608"]
 "**/tests/*.py" = ["S311", "S608"]
 "**/test_*.py" = ["S311", "S608"]
+# Merged from main, written before L5: fixed test commands and pytest-style asserts in these files only.
+"apps/core/presence_core/ai/tests.py" = ["S603"]
+"apps/worker/presence_worker/tests/test_integration.py" = ["S101"]
+"infra/tests/test_infra.py" = ["S603", "S607"]
 # CI tools run fixed commands from this repository by design.
 "tools/*.py" = ["S603", "S607"]
 # Django declares models, migrations and tests with mutable class attributes by design.
@@ -40,7 +60,7 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF"]
 
 [tool.mypy]
 strict = true
-mypy_path = "apps/core"
+mypy_path = "apps/core:apps/worker"
 plugins = ["mypy_django_plugin.main"]
 exclude = ["^apps/web/"]
 
