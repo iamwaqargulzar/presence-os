@@ -1,6 +1,6 @@
 # Documentation Index
 
-Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not current.
+Generated 2026-12-02 by `tools/build_docs.py`. Files under `archive` are not current.
 
 ## ASSUMPTIONS_AND_OPEN_QUESTIONS.md
 - [`docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`](../docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md) — Assumptions and Open Questions

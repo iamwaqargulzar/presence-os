@@ -101,6 +101,19 @@ The R2 and R3 task contracts were written on 2026-11-15 (`specs/R2/`, `specs/R3/
 
 Per-run and per-skill limits and task-class routing (R2-001); embedding model and raw-archive retention (R2-002); fact promotion rules and freshness periods (R2-003); context token budgets and record retention (R2-004); conversation profile (R2-005); component library and console languages (R2-006); approval expiry periods and attested-approval evidence (R2-007); platform email provider, quiet hours and digest time (R2-008); lateness windows, overlap policy and schedule limits (R2-009); search provider, extraction library and cache freshness (R2-010); scan surface list and rescan period (R2-011); score formula version 1 (R2-012); competitor cap (R2-013); sample count and interval method (R2-014); ranking formula version 1 (R2-015); priority table version 1 (R2-016); where property source and builds live (R3-001); certificate method for custom domains and the Public Suffix List (R3-002); deploy risk rating and artifacts kept (R3-003); structured-data types (R3-005); similarity threshold and content languages (R3-006); risk rating of publishing (R3-008); post types, lateness window and post limits (R3-009); Instagram connection route (R3-010); LinkedIn reauthentication warning period (R3-011).
 
+## Assumed in R0-008 (security brokers)
+
+Recorded on 2026-12-01 while the owner was away; each can be changed. Details in `evidence/R0/R0-008/report.md`.
+- Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
+- OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
+- ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
+- Fetch Broker: GET only; HTTPS is tested against a local TLS server with a certificate made per test run, not against real sites; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
+- Parsers: only plain text and zip, parsed in-process with the standard library; risky formats (PDF, Office, images) wait for the ADR-0016 sandbox.
+- File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
+- Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); DELETE stays granted on both broker tables; the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
+
 ## Later
 
 - final local voice model stack, if the GPU host is used;

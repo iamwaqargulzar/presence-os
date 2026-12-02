@@ -45,8 +45,14 @@ select = ["E", "F", "W", "I", "B", "UP", "S", "DJ", "RUF", "TID251"]
 
 [tool.ruff.lint.per-file-ignores]
 "apps/core/presence_core/ai/adapters/*" = ["TID251"]
-"**/tests.py" = ["S"]
-"**/tests/*.py" = ["S"]
+# Tests keep every security rule except seeded randomness and SQL built from fixed table names (review L5).
+"**/tests.py" = ["S311", "S608"]
+"**/tests/*.py" = ["S311", "S608"]
+"**/test_*.py" = ["S311", "S608"]
+# Merged from main, written before L5: fixed test commands and pytest-style asserts in these files only.
+"apps/core/presence_core/ai/tests.py" = ["S603"]
+"apps/worker/presence_worker/tests/test_integration.py" = ["S101"]
+"infra/tests/test_infra.py" = ["S603", "S607"]
 # CI tools run fixed commands from this repository by design.
 "tools/*.py" = ["S603", "S607"]
 # Django declares models, migrations and tests with mutable class attributes by design.

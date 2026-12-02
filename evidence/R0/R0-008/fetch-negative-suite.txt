@@ -1,0 +1,42 @@
+# R0-008 Fetch Broker negative suite (for R0-010). Deterministic: local plain and TLS test servers (certificate made per run) and a fake resolver, no real network.
+# review-repair commit on parent 40fae5e (base origin/feat/R0-006-audit-observability merged); run 2026-12-01T18:08Z
+test_allow_list_for_high_risk_callers (presence_core.test_fetch_broker.FetchNegativeSuite.test_allow_list_for_high_risk_callers) ... ok
+test_announced_length_over_limit_denied_before_reading (presence_core.test_fetch_broker.FetchNegativeSuite.test_announced_length_over_limit_denied_before_reading) ... ok
+test_any_blocked_answer_denies_the_name (presence_core.test_fetch_broker.FetchNegativeSuite.test_any_blocked_answer_denies_the_name) ... ok
+test_configured_deny_list (presence_core.test_fetch_broker.FetchNegativeSuite.test_configured_deny_list) ... ok
+test_content_type_not_allowed (presence_core.test_fetch_broker.FetchNegativeSuite.test_content_type_not_allowed) ... ok
+test_decimal_octal_hex_and_short_encoded_hosts (presence_core.test_fetch_broker.FetchNegativeSuite.test_decimal_octal_hex_and_short_encoded_hosts) ... ok
+test_disallowed_schemes_and_confusing_urls (presence_core.test_fetch_broker.FetchNegativeSuite.test_disallowed_schemes_and_confusing_urls) ... ok
+test_dns_rebinding_between_check_and_connect (presence_core.test_fetch_broker.FetchNegativeSuite.test_dns_rebinding_between_check_and_connect) ... ok
+test_each_private_range (presence_core.test_fetch_broker.FetchNegativeSuite.test_each_private_range) ... ok
+test_ipv6_equivalents_of_ipv4_ranges (presence_core.test_fetch_broker.FetchNegativeSuite.test_ipv6_equivalents_of_ipv4_ranges) ... ok
+test_link_local_and_metadata (presence_core.test_fetch_broker.FetchNegativeSuite.test_link_local_and_metadata) ... ok
+test_loopback (presence_core.test_fetch_broker.FetchNegativeSuite.test_loopback) ... ok
+test_oversized_body (presence_core.test_fetch_broker.FetchNegativeSuite.test_oversized_body) ... ok
+test_port_zero_is_not_the_default_port (presence_core.test_fetch_broker.FetchNegativeSuite.test_port_zero_is_not_the_default_port) ... ok
+test_rebinding_on_redirect_is_caught (presence_core.test_fetch_broker.FetchNegativeSuite.test_rebinding_on_redirect_is_caught) ... ok
+test_redirect_loop_and_count (presence_core.test_fetch_broker.FetchNegativeSuite.test_redirect_loop_and_count) ... ok
+test_redirect_to_private_address_is_rechecked (presence_core.test_fetch_broker.FetchNegativeSuite.test_redirect_to_private_address_is_rechecked) ... ok
+test_slow_dns_hits_the_whole_fetch_deadline (presence_core.test_fetch_broker.FetchNegativeSuite.test_slow_dns_hits_the_whole_fetch_deadline) ... ok
+test_slow_response_hits_the_whole_fetch_deadline (presence_core.test_fetch_broker.FetchNegativeSuite.test_slow_response_hits_the_whole_fetch_deadline) ... ok
+test_unresolvable_name_fails_closed (presence_core.test_fetch_broker.FetchNegativeSuite.test_unresolvable_name_fails_closed) ... ok
+test_unset_deny_list_fails_closed_outside_debug (presence_core.test_fetch_broker.FetchNegativeSuite.test_unset_deny_list_fails_closed_outside_debug) ... ok
+test_address_class_on_random_addresses (presence_core.test_fetch_broker.FetchParserFuzzTests.test_address_class_on_random_addresses) ... ok
+test_check_url_only_accepts_or_denies (presence_core.test_fetch_broker.FetchParserFuzzTests.test_check_url_only_accepts_or_denies) ... ok
+test_instructions_in_content_stay_untrusted_data (presence_core.test_fetch_broker.FetchPositiveTests.test_instructions_in_content_stay_untrusted_data) ... ok
+test_public_endpoint_succeeds_and_is_recorded (presence_core.test_fetch_broker.FetchPositiveTests.test_public_endpoint_succeeds_and_is_recorded) ... ok
+test_public_literals_and_ipv6_and_safe_redirect (presence_core.test_fetch_broker.FetchPositiveTests.test_public_literals_and_ipv6_and_safe_redirect) ... ok
+test_https_succeeds_with_a_trusted_certificate (presence_core.test_fetch_broker.FetchTlsTests.test_https_succeeds_with_a_trusted_certificate) ... ok
+test_https_to_http_redirect_denied (presence_core.test_fetch_broker.FetchTlsTests.test_https_to_http_redirect_denied) ... ok
+test_https_trickle_hits_the_whole_fetch_deadline (presence_core.test_fetch_broker.FetchTlsTests.test_https_trickle_hits_the_whole_fetch_deadline) ... ok
+test_https_trickled_handshake_hits_the_deadline (presence_core.test_fetch_broker.FetchTlsTests.test_https_trickled_handshake_hits_the_deadline)
+Regression check: CPython bounds the whole handshake by the socket timeout, and the watchdog backs it. ... ok
+test_wrong_certificate_name_fails (presence_core.test_fetch_broker.FetchTlsTests.test_wrong_certificate_name_fails) ... ok
+
+----------------------------------------------------------------------
+Ran 31 tests in 4.973s
+
+OK
+Found 31 test(s).
+Skipping setup of unused database(s): default.
+System check identified no issues (0 silenced).
