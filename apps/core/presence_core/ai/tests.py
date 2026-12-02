@@ -446,29 +446,12 @@ class RegistryDatabaseTests(SimpleTestCase):
         finally:
             RunApproval.objects.using(OWNER).filter(id__in=[live.id, old.id]).delete()
 
-    def test_runtime_role_cannot_backdate_extend_or_change_approvals(self) -> None:
-        # R0-011: the operator endpoint records approvals as the runtime role, but the database stamps the time
-        # and caps the expiry; nothing recorded can be changed or removed (E-061).
-        approval = uuid.uuid4()
-        with transaction.atomic():
-            connections["default"].cursor().execute(
-                "INSERT INTO presence_core_runapproval (id, task_id, approved_by, expires_at) "
-                "VALUES (%s, 't', 'operator:owner', now() + interval '1 hour')",
-                [approval],
-            )
-        try:
-            self._assert_refused(
-                "INSERT INTO presence_core_runapproval (id, task_id, approved_by, approved_at, expires_at) "
-                "VALUES (gen_random_uuid(), 't', 'operator:owner', now() - interval '1 day', now())",
-                "INSERT INTO presence_core_runapproval (id, task_id, approved_by, expires_at) "
-                "VALUES (gen_random_uuid(), 't', 'operator:owner', now() + interval '25 hours')",
-                "UPDATE presence_core_runapproval SET expires_at = now() + interval '1 day'",
-                "DELETE FROM presence_core_runapproval",
-            )
-        finally:
-            RunApproval.objects.using(OWNER).filter(id=approval).delete()
-
-    def _assert_refused(self, *statements: str) -> None:
-        for sql in statements:
+    def test_runtime_role_cannot_record_or_change_approvals(self) -> None:
+        for sql in (
+            "INSERT INTO presence_core_runapproval (id, task_id, approved_by, approved_at, expires_at) "
+            "VALUES (gen_random_uuid(), 't', 'operator:owner', now(), now() + interval '1 hour')",
+            "UPDATE presence_core_runapproval SET expires_at = now() + interval '1 day'",
+            "DELETE FROM presence_core_runapproval",
+        ):
             with self.subTest(sql=sql), self.assertRaises(DatabaseError), transaction.atomic():
                 connections["default"].cursor().execute(sql)

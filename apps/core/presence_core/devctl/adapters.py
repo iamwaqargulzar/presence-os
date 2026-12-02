@@ -371,7 +371,11 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
             "--input-format=stream-json",
             "--verbose",
             f"--model={spec.provider_model_id}",
-            "--setting-sources=project",  # only the repository's designated control files (E-035)
+            # Settings come only from the controller's file outside the workspace: no user, project or local
+            # settings and no project MCP servers, so a worker cannot steer a later session through them (E-035).
+            "--setting-sources=",
+            f"--settings={self.settings_file(spec)}",
+            "--strict-mcp-config",
             "--permission-mode=acceptEdits",
             f"--max-budget-usd={spec.limits.usd}",
             f"--resume={session_id}" if resume else f"--session-id={session_id}",
@@ -381,6 +385,12 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
         if spec.allowed_tools:
             args.append("--allowedTools=" + ",".join(spec.allowed_tools))
         return args
+
+    @staticmethod
+    def settings_file(spec: RunSpec) -> Path:
+        path = spec.session_dir / "controller-settings.json"
+        path.write_text(json.dumps({"disableAllHooks": True, "enableAllProjectMcpServers": False}))
+        return path
 
     def opening(self, spec: RunSpec) -> list[dict[str, Any]]:
         return [self.message(spec.task_contract, "follow_up")]

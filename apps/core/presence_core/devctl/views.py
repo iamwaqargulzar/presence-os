@@ -1,4 +1,6 @@
-"""Operator endpoints for development runs (R0-011). Only an operator may submit, approve, cancel or resume.
+"""Operator endpoints for development runs (R0-011). Only an operator may submit, cancel or resume.
+
+Approvals are not recorded here: the runtime role cannot write them (E-061); see `devctl approve`.
 
 Operator identity comes from R0-004 (Google sign-in, ADR-0030). Until it lands no request carries an operator,
 so every endpoint answers 403; the controller command on the Worker VM is the only way to drive runs.
@@ -52,7 +54,7 @@ def submit(request: HttpRequest, operator: str) -> dict[str, Any]:
         execution_profile_id=str(body["execution_profile_id"]),
         gate_policy_id=str(body.get("gate_policy_id", "r0-default")),
         started_by=operator,
-        allowed_paths=body.get("allowed_paths", ["*"]),
+        allowed_paths=body.get("allowed_paths", []),
     )
     return controller.run_report(run)
 
@@ -61,12 +63,6 @@ def submit(request: HttpRequest, operator: str) -> dict[str, Any]:
 @operator_only
 def detail(request: HttpRequest, operator: str, run_id: uuid.UUID) -> dict[str, Any]:
     return controller.run_report(DevelopmentRun.objects.get(id=run_id))
-
-
-@require_POST
-@operator_only
-def approve(request: HttpRequest, operator: str, run_id: uuid.UUID) -> dict[str, Any]:
-    return controller.run_report(controller.approve(run_id, operator))
 
 
 @require_POST

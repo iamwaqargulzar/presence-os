@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -23,9 +24,8 @@ from django.db import IntegrityError, transaction
 from django.db.models import F
 from django.utils import timezone
 
-from presence_core.ai.gateway import EVALUABLE, CredentialClass, Grade, Measure, RunContext, Usage
+from presence_core.ai.gateway import EVALUABLE, CredentialClass, Grade, Measure, Usage
 from presence_core.ai.models import DevelopmentController, ExecutionProfile, RunApproval
-from presence_core.ai.registry import approval_recorded
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.devctl import git
 from presence_core.devctl.adapters import ADAPTERS, ProcessWorkerAdapter, kill_run_processes
@@ -50,6 +50,22 @@ logger = logging.getLogger("presence.devctl")
 CONTROLLER_ID = "presence-direct"
 GATE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
 APPROVAL_HOURS = 12
+# Checked as well as `.github/protected-paths` at the pinned commit: harness settings and gate configuration a
+# worker could use to steer the next session or weaken the gates. shortcut: belongs in .github/protected-paths,
+# which only the owner may change; move these there and drop this list.
+CONTROLLER_PROTECTED = (
+    ".claude/*",
+    ".mcp.json",
+    "CLAUDE.md",
+    "AGENTS.md",
+    "pyproject.toml",
+    "uv.lock",
+    ".pre-commit-config.yaml",
+    "apps/web/package.json",
+    "apps/web/package-lock.json",
+    "apps/web/tsconfig*.json",
+    "apps/web/eslint.config.*",
+)
 
 
 class Refused(Exception):
@@ -107,6 +123,7 @@ def _check_profile(profile: ExecutionProfile, started_by: str) -> None:
         raise Refused("no_worker_adapter")
     if profile.harness.version in ("", "unpinned"):
         raise Refused("harness_unpinned")  # ADR-0033: pinned exactly
+    # An early refusal only: the label proves nothing. A subscription run launches only with a RunApproval for it.
     if profile.credential_class == CredentialClass.OPERATOR_SUBSCRIPTION and not started_by.startswith("operator:"):
         raise Refused("unattended_subscription")  # ADR-0030: scheduled and unattended runs use API profiles
 
@@ -130,12 +147,14 @@ def submit(
     execution_profile_id: str,
     gate_policy_id: str,
     started_by: str,
+    allowed_paths: Sequence[str],
     base_ref: str = "main",
-    allowed_paths: Sequence[str] = ("*",),
     allowed_tools: Sequence[str] = (),
     limits: Limits | None = None,
 ) -> DevelopmentRun:
     """Pin a task contract at the current base commit and queue it as PLANNED."""
+    if not allowed_paths:
+        raise Refused("no_allowed_paths")  # the deterministic review checks every changed file against these
     graph = read_task_graph(config.repo, base_ref)
     if task_id not in graph.tasks:
         raise Refused("unknown_task")
@@ -171,22 +190,42 @@ def submit(
     return run
 
 
-def approve(run_id: uuid.UUID, operator: str) -> DevelopmentRun:
-    """Record the operator's start/approval for this run's task (E-061). Called only by an operator endpoint."""
+def approve(run_id: uuid.UUID, operator: str, using: str) -> RunApproval:
+    """Record the operator's approval of this run on its current execution profile (E-061).
+
+    `using` must be a database role that can insert approvals; the runtime role cannot (migration 0004). Only
+    `devctl approve`, run by the owner at a terminal with the owner's role, calls this.
+    """
     if not operator.startswith("operator:"):
         raise Refused("not_operator")
-    with transaction.atomic():
-        run = DevelopmentRun.objects.select_for_update().get(id=run_id)
-        if run.state not in (State.PLANNED, State.READY, State.BUDGET_EXHAUSTED, State.BLOCKED, State.ORPHANED):
-            raise Refused(f"state:{run.state}")
-        approval = RunApproval.objects.create(
-            task_id=run.task_id, approved_by=operator, expires_at=timezone.now() + timedelta(hours=APPROVAL_HOURS)
+    run = DevelopmentRun.objects.using(using).get(id=run_id)
+    if run.state not in (State.PLANNED, State.READY, State.BUDGET_EXHAUSTED, State.BLOCKED, State.ORPHANED):
+        raise Refused(f"state:{run.state}")
+    with transaction.atomic(using=using):
+        approval = RunApproval.objects.using(using).create(
+            task_id=run.task_id,
+            run_id=run.id,
+            execution_profile_id=run.execution_profile_id,
+            approved_by=operator,
+            expires_at=timezone.now() + timedelta(hours=APPROVAL_HOURS),
         )
-        run.approval_id = approval.id
-        run.version += 1
-        run.save(update_fields=["approval_id", "version", "updated_at"])
+    with transaction.atomic():
         _audit(run, "devctl.run_approved", "success", operator, {"approval_id": str(approval.id)})
-    return run
+    return approval
+
+
+def live_approval(run: DevelopmentRun) -> RunApproval | None:
+    """The unexpired approval for this run on its current profile. The record is the authority, not started_by."""
+    return (
+        RunApproval.objects.filter(
+            run_id=run.id,
+            task_id=run.task_id,
+            execution_profile_id=run.execution_profile_id,
+            expires_at__gt=timezone.now(),
+        )
+        .order_by("-expires_at")
+        .first()
+    )
 
 
 def request_cancel(run_id: uuid.UUID, actor: str) -> DevelopmentRun:
@@ -216,8 +255,8 @@ def requeue(run_id: uuid.UUID, actor: str, execution_profile_id: str | None = No
             profile = _profile(execution_profile_id)
             _check_profile(profile, run.started_by)
             run.execution_profile_id, run.profile_revision, run.pins = profile.id, profile.revision, _pins(profile)
-            run.worker_session_id = ""
-            fields += ["execution_profile_id", "profile_revision", "pins", "worker_session_id"]
+            run.worker_session_id, run.approval_id = "", None  # an approval names one profile (E-061)
+            fields += ["execution_profile_id", "profile_revision", "pins", "worker_session_id", "approval_id"]
         old = run.state
         run.state, run.state_reason = State.READY, "requeued"
         run.version += 1
@@ -392,11 +431,12 @@ class Controller:
             set(DevelopmentRun.objects.filter(state__in=DONE_STATES).values_list("task_id", flat=True)) | graph.reported
         )
 
-    def _approved(self, run: DevelopmentRun) -> bool:
+    def _approval(self, run: DevelopmentRun) -> tuple[bool, uuid.UUID | None]:
+        """(may launch, approval used). API runs need none; subscription runs need a live RunApproval."""
         if run.pins.get("credential_class") != CredentialClass.OPERATOR_SUBSCRIPTION:
-            return True
-        ctx = RunContext(started_by=run.started_by, task_id=run.task_id, approval_id=run.approval_id)
-        return run.started_by.startswith("operator:") and approval_recorded(ctx)
+            return True, None
+        approval = live_approval(run)
+        return approval is not None, approval.id if approval else None
 
     def _spec_unchanged(self, run: DevelopmentRun) -> bool:
         current = git.rev_parse(self.config.repo, run.base_ref)
@@ -406,7 +446,8 @@ class Controller:
         if not self._spec_unchanged(run):
             self._move(run, State.BLOCKED, "spec_changed")  # E-030: re-submit to pin the new revision
             return
-        if not self._approved(run):
+        approved, approval_id = self._approval(run)
+        if not approved:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="awaiting_operator_approval")
             return
         try:
@@ -415,7 +456,7 @@ class Controller:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="lease_held")
             return
         try:
-            self._move(run, State.LEASED)
+            self._move(run, State.LEASED, approval_id=approval_id)
         except StaleRun:
             self._release(run)
             raise
@@ -473,8 +514,19 @@ class Controller:
 
     def launch_worker(self, run: DevelopmentRun) -> None:
         # Checked again here, not only at READY: an approval can expire while the run waits (E-061).
-        if not self._approved(run):
+        if not self._approval(run)[0]:
             self._move(run, State.BLOCKED, "awaiting_operator_approval")
+            return
+        # Never start or resume a session in a workspace whose changes could steer the harness or the gates: the
+        # harness would read them (CLAUDE.md, .claude/, .mcp.json) before the controller verifies anything.
+        _, files = git.worker_diff(Path(run.workspace_path), run.start_commit)
+        if touched := sorted(f for f in files if git.matches(f, self._protected(run))):
+            self._move(
+                run,
+                State.WORKER_FAILED,
+                "resume_refused:protected_path_modified",
+                result={"protected_touched": touched},
+            )
             return
         harness = run.pins["harness"]
         adapter = ADAPTERS[harness](self.config.harness_commands[harness])
@@ -563,12 +615,15 @@ class Controller:
             reason = f"{reason};tree_survived"
         self._move(run, new, reason[:200], process_group_id=None)
 
+    def _protected(self, run: DevelopmentRun) -> list[str]:
+        """Protected paths as listed at the pinned commit, the controller's own list, and the task's spec."""
+        return [*git.protected_patterns(self.config.repo, run.start_commit), *CONTROLLER_PROTECTED, run.spec_path]
+
     def execute_gate_policy(self, run: DevelopmentRun) -> None:
         """Re-apply the worker's diff in a clean worktree and run the pinned gates there (E-039, E-030/E-031)."""
         workspace, _, verify = self._paths(run)
         diff, files = git.worker_diff(workspace, run.start_commit)
-        protected = [*git.protected_patterns(self.config.repo, run.start_commit), run.spec_path]
-        touched = sorted(f for f in files if git.matches(f, protected))
+        touched = sorted(f for f in files if git.matches(f, self._protected(run)))
         result: dict[str, Any] = {"changed_files": files, "protected_touched": touched, "gates": []}
         if touched:
             self._move(run, State.GATE_FAILED, "protected_path_modified", result=result)
@@ -581,8 +636,32 @@ class Controller:
         except git.GitError:
             self._move(run, State.GATE_FAILED, "diff_does_not_apply", result=result)
             return
-        env = {k: os.environ[k] for k in GATE_ENV if k in os.environ}
+        # Gates get a fresh HOME, so nothing the worker left in a home directory (tool config, caches) reaches them.
+        # shortcut: gates and workers still run as the same Unix user; a separate gate user comes with the R0-012
+        # sandbox.
+        gate_home = tempfile.TemporaryDirectory(prefix="gate-home-", dir=verify.parent)
+        env = {k: os.environ[k] for k in GATE_ENV if k in os.environ} | {"HOME": gate_home.name}
         started = time.monotonic()
+        with gate_home:
+            self._run_gates(policy, verify, env, result)
+        with transaction.atomic():
+            UsageRecord.objects.create(
+                run=run,
+                actor_class="external",
+                actor_ref=f"gate:{run.gate_policy_id}@{policy.revision}",
+                usage=Usage().to_json(),
+                measures={"wall_seconds": Measure(Decimal(f"{time.monotonic() - started:.3f}"), Grade.C).to_json()},
+            )
+        last = result["gates"][-1] if result["gates"] else {"exit_code": 0}
+        if last["exit_code"] is None:
+            self._move(run, State.TIMED_OUT, "gate_timeout", result=result)
+        elif last["exit_code"] != 0 or len(result["gates"]) != len(policy.commands):
+            self._move(run, State.GATE_FAILED, "gate_failed", result=result)
+        else:
+            self._move(run, State.REVIEWING, result=result)
+
+    @staticmethod
+    def _run_gates(policy: GatePolicy, verify: Path, env: Mapping[str, str], result: dict[str, Any]) -> None:
         for command in policy.commands:
             t0 = time.monotonic()
             try:
@@ -605,21 +684,6 @@ class Controller:
             )
             if code != 0:
                 break
-        with transaction.atomic():
-            UsageRecord.objects.create(
-                run=run,
-                actor_class="external",
-                actor_ref=f"gate:{run.gate_policy_id}@{policy.revision}",
-                usage=Usage().to_json(),
-                measures={"wall_seconds": Measure(Decimal(f"{time.monotonic() - started:.3f}"), Grade.C).to_json()},
-            )
-        last = result["gates"][-1] if result["gates"] else {"exit_code": 0}
-        if last["exit_code"] is None:
-            self._move(run, State.TIMED_OUT, "gate_timeout", result=result)
-        elif last["exit_code"] != 0 or len(result["gates"]) != len(policy.commands):
-            self._move(run, State.GATE_FAILED, "gate_failed", result=result)
-        else:
-            self._move(run, State.REVIEWING, result=result)
 
     def request_review(self, run: DevelopmentRun) -> None:
         """Deterministic review policy (ADR-0040). Model and human review happen on the candidate's PR."""

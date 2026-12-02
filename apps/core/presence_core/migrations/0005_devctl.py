@@ -232,19 +232,79 @@ class Migration(migrations.Migration):
                 name="usage_actor_class",
             ),
         ),
-        # Runtime role: runs and leases are inserted and updated, events and usage only appended, nothing deleted.
+        migrations.AddField(
+            model_name="runapproval",
+            name="run_id",
+            field=models.UUIDField(blank=True, null=True),
+        ),
+        migrations.AddField(
+            model_name="runapproval",
+            name="execution_profile_id",
+            field=models.CharField(blank=True, default="", max_length=100),
+        ),
+        # Runtime role: runs and leases are inserted and updated only in the columns the controller moves, events
+        # and usage only appended, nothing deleted. RunApproval stays SELECT-only (0004): approvals come from the
+        # owner's role through `devctl approve`, never from runtime code.
         migrations.RunSQL(
-            "GRANT SELECT, INSERT, UPDATE ON presence_core_developmentrun, presence_core_tasklease TO presence_app;"
+            "GRANT SELECT, INSERT ON presence_core_developmentrun, presence_core_tasklease TO presence_app;"
+            "GRANT UPDATE (state, state_reason, version, updated_at, approval_id, cancel_requested, workspace_path,"
+            " worker_session_id, worker_host, process_group_id, worker_started_at, result, artifact_ref,"
+            " execution_profile_id, profile_revision, pins) ON presence_core_developmentrun TO presence_app;"
+            "GRANT UPDATE (expires_at, released_at) ON presence_core_tasklease TO presence_app;"
             "GRANT SELECT, INSERT ON presence_core_developmentevent, presence_core_usagerecord TO presence_app;"
             "GRANT USAGE ON SEQUENCE presence_core_developmentevent_id_seq TO presence_app",
             "REVOKE ALL ON presence_core_developmentrun, presence_core_tasklease, presence_core_developmentevent,"
             " presence_core_usagerecord FROM presence_app;"
             "REVOKE ALL ON SEQUENCE presence_core_developmentevent_id_seq FROM presence_app",
         ),
-        # The operator approve endpoint records approvals as the runtime role. It may name only the task, the operator
-        # and the expiry: the database stamps approved_at and caps the expiry at 24 hours. No UPDATE, no DELETE.
+        # The state machine (devctl.contracts.TRANSITIONS) is enforced again in the database, so code running as
+        # the runtime role cannot skip verification: a run starts PLANNED, moves only along a listed edge, and is a
+        # merge candidate only with every gate recorded as passed and a candidate commit.
         migrations.RunSQL(
-            "GRANT INSERT (id, task_id, approved_by, expires_at) ON presence_core_runapproval TO presence_app",
-            "REVOKE INSERT ON presence_core_runapproval FROM presence_app",
+            """
+            CREATE FUNCTION presence_core_devrun_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF TG_OP = 'INSERT' THEN
+                    IF NEW.state <> 'PLANNED' THEN
+                        RAISE EXCEPTION 'devrun must start PLANNED, not %', NEW.state USING ERRCODE = 'check_violation';
+                    END IF;
+                    RETURN NEW;
+                END IF;
+                IF NEW.state IS DISTINCT FROM OLD.state
+                   AND OLD.state || '>' || NEW.state NOT IN (
+                       'BLOCKED>CANCELLED', 'BLOCKED>READY', 'BUDGET_EXHAUSTED>CANCELLED',
+                       'BUDGET_EXHAUSTED>READY', 'INTEGRATING>CANCELLED', 'INTEGRATING>CONFLICT',
+                       'INTEGRATING>MERGE_CANDIDATE', 'LEASED>BLOCKED', 'LEASED>CANCELLED',
+                       'LEASED>ORPHANED', 'LEASED>WORKSPACE_READY', 'MERGE_CANDIDATE>CANCELLED',
+                       'MERGE_CANDIDATE>STAGING_READY', 'ORPHANED>CANCELLED', 'ORPHANED>READY',
+                       'PLANNED>BLOCKED', 'PLANNED>CANCELLED', 'PLANNED>READY',
+                       'READY>BLOCKED', 'READY>CANCELLED', 'READY>LEASED',
+                       'REVIEWING>CANCELLED', 'REVIEWING>INTEGRATING', 'REVIEWING>REVIEW_FAILED',
+                       'VERIFYING>CANCELLED', 'VERIFYING>GATE_FAILED', 'VERIFYING>REVIEWING',
+                       'VERIFYING>TIMED_OUT', 'WORKER_RUNNING>BUDGET_EXHAUSTED', 'WORKER_RUNNING>CANCELLED',
+                       'WORKER_RUNNING>ORPHANED', 'WORKER_RUNNING>TIMED_OUT', 'WORKER_RUNNING>VERIFYING',
+                       'WORKER_RUNNING>WORKER_FAILED', 'WORKSPACE_READY>BLOCKED', 'WORKSPACE_READY>CANCELLED',
+                       'WORKSPACE_READY>ORPHANED', 'WORKSPACE_READY>WORKER_FAILED',
+                       'WORKSPACE_READY>WORKER_RUNNING') THEN
+                    RAISE EXCEPTION 'devrun transition % -> % not allowed', OLD.state, NEW.state
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                IF NEW.state = 'MERGE_CANDIDATE' AND (
+                    jsonb_typeof(NEW.result->'gates') IS DISTINCT FROM 'array'
+                    OR jsonb_array_length(NEW.result->'gates') = 0
+                    OR EXISTS (SELECT 1 FROM jsonb_array_elements(NEW.result->'gates') g
+                               WHERE (g->>'exit_code') IS DISTINCT FROM '0')
+                    OR coalesce(NEW.result->'candidate'->>'commit', '') = ''
+                ) THEN
+                    RAISE EXCEPTION 'devrun MERGE_CANDIDATE needs passed gates and a candidate commit'
+                        USING ERRCODE = 'check_violation';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER presence_core_devrun_guard BEFORE INSERT OR UPDATE ON presence_core_developmentrun
+                FOR EACH ROW EXECUTE FUNCTION presence_core_devrun_guard();
+            """,
+            "DROP TRIGGER presence_core_devrun_guard ON presence_core_developmentrun;"
+            "DROP FUNCTION presence_core_devrun_guard()",
         ),
     ]

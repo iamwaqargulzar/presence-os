@@ -1,13 +1,17 @@
 """Drive development runs on the Worker VM (R0-011, docs/operations/development-controller.md)."""
 
 import json
+import os
+import sys
 from argparse import ArgumentParser
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 
 from presence_core.devctl import controller as dc
+from presence_core.devctl.adapters import RUN_MARKER
 from presence_core.devctl.contracts import TRANSITIONS, State
 from presence_core.devctl.models import DevelopmentRun
 
@@ -22,8 +26,8 @@ class Command(BaseCommand):
         s.add_argument("--profile", required=True)
         s.add_argument("--gate-policy", default="r0-default")
         s.add_argument("--started-by", required=True, help='"operator:<id>" or "schedule:<name>"')
-        s.add_argument("--allowed-path", action="append", default=None)
-        a = sub.add_parser("approve")
+        s.add_argument("--allowed-path", action="append", required=True, help="glob a changed file must match")
+        a = sub.add_parser("approve", help="the owner, at a terminal, with the owner's database role (E-061)")
         a.add_argument("run", type=UUID)
         a.add_argument("--operator", required=True)
         c = sub.add_parser("cancel", help="ask the controller to stop a run and its process tree")
@@ -41,9 +45,21 @@ class Command(BaseCommand):
         sh.add_argument("run", type=UUID)
 
     def handle(self, *args: Any, **options: Any) -> None:
+        action = options["action"]
+        # The approval record is the only authority for a subscription run, so only the owner's role may write
+        # one (the runtime role cannot), from a terminal, outside any worker. The controller must not hold that
+        # role: a process that drives workers never has the credential that approves them.
+        # shortcut: a TTY and the owner's password are presence, not identity; R0-004's operator sign-in plus a
+        # dedicated approver role replace this.
+        if action == "approve":
+            if not sys.stdin.isatty() or RUN_MARKER in os.environ:
+                raise CommandError("approve needs the owner at a terminal, outside any development run")
+            if "migrator" not in settings.DATABASES:
+                raise CommandError("approve needs the owner's database role (PRESENCE_DB_MIGRATOR_PASSWORD)")
+        elif action in ("run", "tick") and "migrator" in settings.DATABASES:
+            raise CommandError("the controller must not hold the owner's database role; unset it for run and tick")
         config = dc.Config.from_settings()
         ctl = dc.Controller(config)
-        action = options["action"]
         try:
             if action == "submit":
                 run = dc.submit(
@@ -52,11 +68,11 @@ class Command(BaseCommand):
                     execution_profile_id=options["profile"],
                     gate_policy_id=options["gate_policy"],
                     started_by=options["started_by"],
-                    allowed_paths=options["allowed_path"] or ["*"],
+                    allowed_paths=options["allowed_path"],
                 )
                 self.stdout.write(str(run.id))
             elif action == "approve":
-                self.stdout.write(str(dc.approve(options["run"], f"operator:{options['operator']}").approval_id))
+                self.stdout.write(str(dc.approve(options["run"], f"operator:{options['operator']}", "migrator").id))
             elif action == "cancel":
                 self.stdout.write(str(dc.request_cancel(options["run"], f"operator:{options['operator']}").id))
             elif action == "requeue":

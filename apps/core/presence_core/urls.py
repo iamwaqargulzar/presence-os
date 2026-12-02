@@ -15,7 +15,6 @@ urlpatterns = [
     path("healthz", healthz),
     path("api/dev/runs", dev.submit),
     path("api/dev/runs/<uuid:run_id>", dev.detail),
-    path("api/dev/runs/<uuid:run_id>/approve", dev.approve),
     path("api/dev/runs/<uuid:run_id>/cancel", dev.cancel),
     path("api/dev/runs/<uuid:run_id>/resume", dev.resume),
 ]

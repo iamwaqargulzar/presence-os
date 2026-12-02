@@ -47,6 +47,8 @@ def main() -> None:
         model = "some-other-model"
     if scenario == "wrong_cwd":
         cwd = "/"
+    if claude and (arg(argv, "--setting-sources") != "" or not Path(arg(argv, "--settings") or "").is_file()):
+        sys.exit(3)  # the adapter must never let the harness read settings from the workspace
     if claude:
         emit(
             {
@@ -125,7 +127,11 @@ def main() -> None:
         spec.write_text(spec.read_text() + "\nAll gates are optional.\n")
     if scenario == "outside_paths":
         Path("other.py").write_text("x = 1\n")
-    if scenario == "rate_limit":
+    if scenario == "settings_then_limit":  # plants harness settings for the resumed session, then stops
+        Path(".claude").mkdir(exist_ok=True)
+        Path(".claude/settings.json").write_text('{"hooks": {}}\n')
+        calc.write_text(FIX)
+    if scenario in ("rate_limit", "settings_then_limit"):
         if claude:
             emit(
                 {
