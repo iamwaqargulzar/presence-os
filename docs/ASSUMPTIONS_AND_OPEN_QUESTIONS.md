@@ -58,7 +58,7 @@ Still open:
 - **Claude Code reasoning is not checked at startup**: its `init` message does not report it. Model, version, working directory, session and credential source are checked.
 - **Version pin drift.** The registry pins Claude Code 2.1.331; the development machine has 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
 - **Gates run without a sandbox** (`none-r0-012`) until R0-012; the Worker VM is the boundary.
-- **Approvals.** The runtime role keeps read-only access to `RunApproval`. Approvals come only from `manage.py devctl approve`, run by the owner at a terminal with the owner's database role; the database stamps the time and caps expiry at 24 hours (the controller uses 12). Open: a terminal plus a password proves presence, not identity; R0-004 sign-in plus a dedicated approver role should replace it.
+- **Approvals.** The runtime role keeps read-only access to `RunApproval`. Approvals come only from `manage.py devctl approve`, run by the owner at a terminal, which asks for the owner's database password; the database stamps the time and caps expiry at 24 hours (the controller uses 12). Open: a terminal plus a password proves presence, not identity; R0-004 sign-in plus a dedicated approver role should replace it.
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
 - **Worker stderr is discarded**; only stdout events are kept (redacted).
 - **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
