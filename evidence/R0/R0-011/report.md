@@ -17,7 +17,7 @@ Written 2026-12-02. Spec: [R0-011](../../../specs/R0/R0-011-openhands-prime-cont
     - `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`;
     - `evidence/R0/R0-011/`.
   - Changed: `settings.py` (`PRESENCE_DEVCTL`), `urls.py` (`/api/dev/runs`), `ai/registry_seed.json` (controller `presence-direct` selected, OpenHands `not-deployed`, Claude Code pinned 2.1.331), `ai/models.py` (`RunApproval` database default and 24-hour check), `ai/interfaces.py` (the R0-007 Protocols now match the implementation), `ai/tests.py`, `contracts/schemas/development-run.schema.json` (now the run report). Docs are listed below.
-- Migration: `0005_devctl` creates `DevelopmentRun`, `TaskLease` (partial unique index: one unreleased lease per task), `DevelopmentEvent` and `UsageRecord`, grants the runtime role SELECT/INSERT/UPDATE only (no DELETE), and gives it a column-limited INSERT on `RunApproval` with a database default for `approved_at` and a check that expiry is at most 24 hours later. Reverse tested on the dev database (`migrate presence_core 0004 --database migrator`, then forward again); CI migrates every test database from empty.
+- Migration: `0005_devctl` creates `DevelopmentRun`, `TaskLease` (partial unique index: one unreleased lease per task), `DevelopmentEvent` and `UsageRecord`, grants the runtime role SELECT/INSERT and column-limited UPDATE only (no DELETE), adds a state-machine trigger on `DevelopmentRun`, binds `RunApproval` to run and profile, and adds a database default for `approved_at` and a check that expiry is at most 24 hours later; the runtime role stays read-only on `RunApproval`. Reverse tested by hand on a fresh scratch database (forward, `migrate presence_core 0004 --database migrator`, forward, back, forward: all OK, 2026-12-02); CI migrates every test database from empty but never runs the reverse.
 - Rollback: revert the branch, then `manage.py migrate presence_core 0004 --database migrator`. Run history is lost; no deployed state exists.
 
 ## What was built
@@ -110,11 +110,23 @@ Gate results, run locally on 2026-12-02 on the final tree:
 - Prime RPC event names and the `ready` handshake fields are assumed; check by hand before the first real Prime run.
 - Claude Code's `init` message does not report reasoning effort, so it is passed but not verified.
 - Version drift: the seed pins Claude Code 2.1.331; this machine has 2.1.332. The handshake would refuse it; update the seed before a real run. Prime 0.7.1 pinned; not run.
-- The runtime role gained a column-limited INSERT on `RunApproval` (R0-007 had it read-only), because the controller's operator command must record approvals; the database caps expiry at 24 h.
+- Approvals are written with the owner's database role from a terminal; the runtime role stays read-only on `RunApproval` (as R0-007 left it).
 - Review inside the controller is deterministic; model and owner review stay on the pull request.
 
 ## Reviewer
-Independent review: **pending**. The owner reviews the draft pull request.
+Independent review done by the operator's review session on 2026-12-02; findings and fixes below. The owner reviews the draft pull request and accepts or rejects ADR-0040 (now Proposed).
+
+## Fixed after the independent review
+- **B1 (approvals).** The runtime INSERT grant on `RunApproval` is gone; R0-007's SELECT-only grant and `test_runtime_role_cannot_record_or_change_approvals` are back unchanged. Only a live approval authorizes a subscription run, never `started_by`. `devctl approve` needs a TTY, no run marker and the owner's database role; `run`/`tick` refuse while that role is configured; the approve endpoint is removed. Tests: `test_approvals_come_only_from_the_owner_at_a_terminal` (non-TTY and in-run approve refused, runtime insert raises), `test_subscription_run_never_starts_without_recorded_approval` (`operator:x` without an approval never reaches LEASED). R0-004 (PR #7) alone does not fix this: its endpoint would run as the runtime role.
+- **M1 (run integrity).** The runtime UPDATE grant on `developmentrun` is limited to lifecycle columns; a trigger refuses state changes outside the 39 transitions and any MERGE_CANDIDATE without non-empty, all-zero gate exit codes and a candidate commit (`test_database_enforces_the_state_machine_and_pinned_columns`). Gates get a fresh empty `HOME` (`test_gates_get_a_fresh_home`). A separate Unix user for gates is left to R0-012 (`shortcut:` comment in `controller.py`).
+- **M2 (harness config).** Claude Code starts with `--setting-sources=`, a controller-written `--settings` file (hooks off, project MCP servers off) and `--strict-mcp-config`; the fake harness refuses to start otherwise. `.claude/*`, `.mcp.json`, `CLAUDE.md` and `AGENTS.md` are controller-protected, and a resume is refused (`resume_refused:protected_path_modified`) when the workspace touched a protected path (`test_resume_is_refused_after_the_worker_touched_harness_settings`, scenario `settings_then_limit`).
+- **m1 (approval binding).** Approvals carry `run_id` and `execution_profile_id`; a reroute clears `approval_id` and needs a fresh approval (`test_reroute_to_a_subscription_profile_needs_a_fresh_approval`).
+- **m2 (gate config).** `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, the web `package.json`, lock file, `tsconfig*.json` and ESLint config are controller-protected.
+- **m3 (ADR status).** ADR-0040 is Proposed. Owner follow-ups: spec R0-011 revision 4 (drop OpenHands as the controller), `AGENTS.md:115` ("OpenHands/controller owns…").
+- **n1.** `submit` without `--allowed-path` is refused (`no_allowed_paths`).
+- **n2.** The reverse migration is not exercised in CI (adding it touches the protected Makefile/CI); checked by hand, see Migration above.
+
+Limits: gates run as the controller's Unix user until R0-012; `CONTROLLER_PROTECTED` should move into `.github/protected-paths` (owner-only); a terminal plus the owner's password proves presence, not identity (R0-004 sign-in plus an approver role should replace it); `--setting-sources=` and `--strict-mcp-config` are not yet checked against the real CLI; Prime may still read workspace configuration; gates with an empty `HOME` may need a warm uv cache on the Worker VM.
 
 ## Cost/tokens/cache
 Not measured for the session. All tests use the fake harness and spend nothing.
@@ -124,6 +136,7 @@ Not measured for the session. All tests use the fake harness and spend nothing.
 - No Temporal workflow; one controller process per Worker VM.
 - Endpoints are 403 until R0-004.
 - Reverse migration checked by hand (automating it changes the protected Makefile).
+- The local dev database in this worktree still has the first draft of 0005 applied; reset it (`make services-down`, remove the volume, `make migrate`) before using it.
 
 ## Docs updated
 `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`, `docs/ai/openhands-prime-development-factory.md`, `docs/ai/prime-worker-adapter.md`, `docs/ai/openhands-controller-start.md`, `docs/DECISION_REGISTER.md`, `docs/security/audit-ledger.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.

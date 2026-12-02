@@ -16,20 +16,20 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | Action | What it does |
 |---|---|
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
-| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
-| `approve <run> --operator <you>` | Records an approval (12 hours). Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch. |
+| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
+| `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal with `PRESENCE_DB_MIGRATOR_PASSWORD` set (the owner's database role); it refuses without a terminal or inside a development run. Unset the password again before `run` or `tick`, which refuse while it is set. |
 | `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
 | `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
 
-The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in.
+The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
 - `BLOCKED`: approval missing or expired, or the spec changed after pinning;
-- `WORKER_FAILED`: the handshake refused the worker, or the worker crashed;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
 - `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
 - `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
 - `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);

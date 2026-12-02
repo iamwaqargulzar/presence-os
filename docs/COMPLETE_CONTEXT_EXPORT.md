@@ -329,7 +329,8 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 - `presence_core.devctl`: in-repo deterministic development controller (ADR-0040; OpenHands not deployed). State machine with compare-and-set transitions, one lease per task with expiry and recovery, worktree per run, spec and start-commit pinning, dependency readiness, `Limits` enforcement, cancellation that kills the whole process tree.
 - Worker adapters for Claude Code (`claude` stream-json, primary) and Prime Agent (`prime-agent --mode rpc`) with a fail-closed startup handshake, normalised events, graded usage records and `stop_tree`; a fake harness for tests.
 - Independent verification: protected paths and the task spec cannot be changed by the run; gates re-run in a fresh worktree with a scrubbed environment; the worker's success claim is ignored.
-- `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Migration 0005 adds the run tables and a column-limited approval grant (expiry at most 24 h).
+- `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Approvals are bound to run and profile and written only by the owner at a terminal with the owner's database role; the runtime role stays read-only on `RunApproval`. Migration 0005 adds the run tables, column-limited UPDATE grants and a state-machine trigger.
+- Claude Code workers start with no user/project settings, hooks or project MCP servers; harness and gate configuration files are protected and a resume is refused if the workspace touched them; gates get a fresh `HOME`. ADR-0040 is Proposed.
 - Command `manage.py devctl`; endpoints under `/api/dev/runs` answer 403 until R0-004. Audit events `devctl.*`. `development-run.schema.json` now describes the run report. Runbook `docs/operations/development-controller.md`.
 
 ## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
@@ -792,7 +793,7 @@ Still open:
 - **Claude Code reasoning is not checked at startup**: its `init` message does not report it. Model, version, working directory, session and credential source are checked.
 - **Version pin drift.** The registry pins Claude Code 2.1.331; the development machine has 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
 - **Gates run without a sandbox** (`none-r0-012`) until R0-012; the Worker VM is the boundary.
-- **Approvals.** The runtime role may now insert `RunApproval` rows (selected columns only; the database stamps the time and caps expiry at 24 hours; the controller uses 12). Endpoints answer 403 until R0-004 provides operator identity, so approvals come from `manage.py devctl approve` on the Worker VM.
+- **Approvals.** The runtime role keeps read-only access to `RunApproval`. Approvals come only from `manage.py devctl approve`, run by the owner at a terminal with the owner's database role; the database stamps the time and caps expiry at 24 hours (the controller uses 12). Open: a terminal plus a password proves presence, not identity; R0-004 sign-in plus a dedicated approver role should replace it.
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
 - **Worker stderr is discarded**; only stdout events are kept (redacted).
 - **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
@@ -2516,7 +2517,7 @@ None.
 # FILE: `docs/adrs/ADR-0040-in-repo-development-controller.md`
 
 # ADR-0040 — In-Repo Deterministic Development Controller
-Status: Accepted (2026-12-02). Made during R0-011 under the owner's delegation in ADR-0032 and ADR-0033, with the owner away; recorded for the owner's review on the R0-011 pull request.
+Status: Proposed (2026-12-02). Drafted during R0-011 with the owner away; the owner accepts or rejects it on the R0-011 pull request (#10). Until then the spec (rev 3) and `AGENTS.md` ("OpenHands/controller owns…") still name OpenHands; both are owner follow-ups.
 
 ## Context
 R0-011 asks for an "OpenHands development controller". Two rules in `AGENTS.md` (ADR-0030) conflict with deploying OpenHands as that controller: product features are built in this repository, and other open-source applications are studied for ideas but not deployed. OpenHands is an application (agent server, runtime images, UI), not a library behind a dependency review. The spec also lists a fallback that "can operate Prime directly if OpenHands infrastructure is unavailable", and ADR-0033 makes Claude Code through the Claude Agent SDK the primary worker and Prime Agent the second worker. The task brief says that, on this conflict, the smallest in-repo controller is built and the conflict recorded here.
@@ -2527,7 +2528,7 @@ R0-011 asks for an "OpenHands development controller". Two rules in `AGENTS.md` 
 3. **State in PostgreSQL, not Temporal, for R0.** `DevelopmentRun`, `TaskLease`, `DevelopmentEvent` and `UsageRecord` are platform tables (no tenant data). State changes are compare-and-set on a version column, each with a `devctl.transition` audit event. One unreleased lease per task is enforced by a partial unique index; a lease expires unless renewed, and an expired lease lets another controller recover the run. A Temporal wrapper (R0-005) is deferred until runs need durable timers beyond one controller loop; `manage.py devctl run` is the driver.
 4. **Workers through process adapters.** `ClaudeCodeWorkerAdapter` drives the official `claude` CLI in `--print --input-format stream-json --output-format stream-json` mode, the same JSON-lines protocol the Claude Agent SDK uses. `PrimeWorkerAdapter` drives `prime-agent --mode rpc`. Both start in their own process group with a run marker in the environment, check a startup handshake (exact version, model, working directory, session, credential source; Prime also reasoning, session directory and stale children) and fail closed. `stop_tree` kills the group and any process carrying the run marker, then verifies none survives. No TUI scraping, no OAuth token handling: subscription runs use the harness's own login on the Worker VM.
 5. **Independent verification.** The worker's claim of success is ignored. The controller takes the worker's diff, refuses it if it touches a protected path (as listed at the pinned commit) or the task's spec, applies it in a fresh worktree and runs the gate policy's commands there with a scrubbed environment, recording exit codes. Review in R0 is deterministic (non-empty change, allowed paths only); model review and the owner's review stay on the pull request.
-6. **Approval gate.** A run on an `OPERATOR_SUBSCRIPTION` profile is refused at submission when started by a schedule, waits in READY without a live `RunApproval`, and is checked again just before launch. Operator approvals are written by the runtime role through a column-limited INSERT grant; the database stamps `approved_at` and refuses an expiry more than 24 hours later.
+6. **Approval gate.** A run on an `OPERATOR_SUBSCRIPTION` profile is refused at submission when started by a schedule, waits in READY without a live `RunApproval`, and is checked again just before launch. The approval record alone authorizes the run; `started_by` is only a label. Approvals are bound to the run and its execution profile (a reroute clears them) and are written only by `devctl approve`, which needs the owner at a terminal (a TTY, outside any development run) and the owner's database role. The runtime role keeps R0-007's read-only grant on `RunApproval`, and `devctl run`/`tick` refuse to start while the owner's role is configured. The database stamps `approved_at` and refuses an expiry more than 24 hours later. Shortcut: a terminal plus the owner's password proves presence, not identity; R0-004 sign-in plus a dedicated approver role replaces it (an R0-004 endpoint running as the runtime role would not, on its own).
 
 ## Alternatives considered
 - Deploy OpenHands as the controller with a Prime adapter: conflicts with ADR-0030's build-in-repo rule and adds a service with its own sandbox and model calls to qualify. Rejected for R0.
@@ -2541,7 +2542,7 @@ R0-011 asks for an "OpenHands development controller". Two rules in `AGENTS.md` 
 - The real end-to-end run on a low-risk task, required by the definition of done, is still open.
 
 ## Security impact
-No production secrets reach a worker: the worker and gate environments are built from an allow-list of variables, and the gate environment also drops the worker's. Raw worker output is redacted before it is written. A worker cannot change its spec, the protected-path list or the gates for its own run, because all three are read from the pinned commit, not the workspace. Operator endpoints answer 403 to everyone until R0-004 supplies operator identity.
+No production secrets reach a worker: the worker and gate environments are built from an allow-list of variables, and the gate environment also drops the worker's. Raw worker output is redacted before it is written. A worker cannot change its spec, the protected-path list or the gates for its own run, because all three are read from the pinned commit, not the workspace. Operator endpoints answer 403 to everyone until R0-004 supplies operator identity. The runtime role may update only the run's lifecycle columns (not its task, spec hash, start commit, allowed paths, limits or starter), and a trigger refuses any state change outside the state machine and any MERGE_CANDIDATE without recorded passing gates and a candidate commit. Gates run with a fresh empty `HOME`. Claude Code workers start with `--setting-sources=` (no user, project or local settings), a controller-written `--settings` file that disables hooks and project MCP servers, and `--strict-mcp-config`. The controller also protects `.claude/*`, `.mcp.json`, the agent instruction files and the gate configuration (`pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, the web package and lint/TS config), and refuses to resume a session whose workspace touched any of them. Limit: gates still run as the controller's Unix user until the R0-012 sandbox.
 
 ## Cost
 No new service or dependency. Worker cost is bounded per run by `Limits` (wall time, model calls, tokens, children, depth, retries); defaults follow ADR-0033 (two children, depth one).
@@ -5569,7 +5570,7 @@ Last updated: 2026-12-02. Overwrite this file at every handoff; keep it short. P
 R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR. R0-007 is merged into `main`. R0-011 is built on `feat/R0-011-openhands-prime-controller` (draft PR against `main`). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
 
 ## Current task
-R0-011 [development controller and worker adapters](../../specs/R0/R0-011-openhands-prime-controller.md) is built and tested with the fake harness. OpenHands is not deployed ([ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md)). Two definition-of-done items are open: one real low-risk run end to end, and an independent review of `devctl/adapters.py`. Report: [evidence/R0/R0-011/report.md](../../evidence/R0/R0-011/report.md).
+R0-011 [development controller and worker adapters](../../specs/R0/R0-011-openhands-prime-controller.md) is built and tested with the fake harness. OpenHands is not deployed ([ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md)). The independent review's findings (B1, M1, M2, m1–m3, n1, n2) are fixed on the branch. One definition-of-done item is open: one real low-risk run end to end. Report: [evidence/R0/R0-011/report.md](../../evidence/R0/R0-011/report.md).
 
 Until the first real run succeeds, R0 tasks are still built directly in a session the operator starts or approves. The sandbox (R0-012) does not exist yet.
 
@@ -5583,7 +5584,8 @@ Machine setup and gate commands: [developer bootstrap](../runbooks/developer-boo
 None for R0.
 
 ## Owner decisions waiting
-- Keep or reverse ADR-0040 (in-repo controller instead of OpenHands).
+- Accept or reverse ADR-0040 (Proposed: in-repo controller instead of OpenHands); then spec R0-011 revision 4 and `AGENTS.md:115` to match.
+- Move the controller's protected list (`CONTROLLER_PROTECTED` in `devctl/controller.py`) into `.github/protected-paths`.
 - Registrable domain for hosted client sites and previews (needed before anything tenant-generated goes online).
 - Cloud storage target for the offsite backup copy (needed before the first client's production data).
 - 24 questions for R2 and R3, listed in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "For the owner". None blocks R0 or R1.
@@ -5806,7 +5808,6 @@ See [STATUS.md](../STATUS.md).
 
 ## Not finished
 - One real low-risk task run end to end through the controller (definition of done) — needs the owner to approve a real run.
-- Independent review of the process-control code (`devctl/adapters.py`) — pending.
 
 ## Not checked
 - Prime RPC event names and handshake fields are assumed; never observed.
@@ -5817,7 +5818,10 @@ See [STATUS.md](../STATUS.md).
 Review the R0-011 draft PR; then follow "Before the first real run" in `docs/operations/development-controller.md` and run one low-risk task.
 
 ## Owner decisions waiting
-- Whether to keep ADR-0040 (no OpenHands) or reverse it.
+- Whether to accept ADR-0040 (Proposed; no OpenHands) or reverse it; then spec R0-011 revision 4 and `AGENTS.md:115`.
+
+## Review repair (same day)
+An independent review found an approval bypass (the runtime role could insert approvals), weak run integrity, and harness configuration a worker could change before a resume. Fixed: owner-only approvals from a terminal, bound to run and profile; column-limited UPDATE plus a state-machine trigger; controller-owned Claude Code settings and protected harness and gate configuration; fresh gate `HOME`; `--allowed-path` required; ADR-0040 set to Proposed. Details in the report's "Fixed after the independent review".
 
 
 ---
@@ -6407,20 +6411,20 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | Action | What it does |
 |---|---|
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
-| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
-| `approve <run> --operator <you>` | Records an approval (12 hours). Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch. |
+| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
+| `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal with `PRESENCE_DB_MIGRATOR_PASSWORD` set (the owner's database role); it refuses without a terminal or inside a development run. Unset the password again before `run` or `tick`, which refuse while it is set. |
 | `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
 | `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
 
-The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in.
+The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
 - `BLOCKED`: approval missing or expired, or the spec changed after pinning;
-- `WORKER_FAILED`: the handshake refused the worker, or the worker crashed;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
 - `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
 - `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
 - `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);
@@ -8237,7 +8241,7 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
 | `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
 | `devctl.run_submitted` | development controller (R0-011), actor from `started_by`; platform event; refused submissions are not recorded | success |
-| `devctl.run_approved` | development controller (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
+| `devctl.run_approved` | `manage.py devctl approve` by the owner at a terminal (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
 | `devctl.cancel_requested` | development controller (R0-011); platform event | success |
 | `devctl.transition` | development controller (R0-011), actor `service:devctl`; platform event, `detail` has from, to, reason | success |
 | `devctl.controller_llm_alert` | development controller (R0-011) when a deterministic run records controller model calls (E-041); `detail` has `model_calls` | failure |
@@ -10921,7 +10925,7 @@ Written 2026-12-02. Spec: [R0-011](../../../specs/R0/R0-011-openhands-prime-cont
     - `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`;
     - `evidence/R0/R0-011/`.
   - Changed: `settings.py` (`PRESENCE_DEVCTL`), `urls.py` (`/api/dev/runs`), `ai/registry_seed.json` (controller `presence-direct` selected, OpenHands `not-deployed`, Claude Code pinned 2.1.331), `ai/models.py` (`RunApproval` database default and 24-hour check), `ai/interfaces.py` (the R0-007 Protocols now match the implementation), `ai/tests.py`, `contracts/schemas/development-run.schema.json` (now the run report). Docs are listed below.
-- Migration: `0005_devctl` creates `DevelopmentRun`, `TaskLease` (partial unique index: one unreleased lease per task), `DevelopmentEvent` and `UsageRecord`, grants the runtime role SELECT/INSERT/UPDATE only (no DELETE), and gives it a column-limited INSERT on `RunApproval` with a database default for `approved_at` and a check that expiry is at most 24 hours later. Reverse tested on the dev database (`migrate presence_core 0004 --database migrator`, then forward again); CI migrates every test database from empty.
+- Migration: `0005_devctl` creates `DevelopmentRun`, `TaskLease` (partial unique index: one unreleased lease per task), `DevelopmentEvent` and `UsageRecord`, grants the runtime role SELECT/INSERT and column-limited UPDATE only (no DELETE), adds a state-machine trigger on `DevelopmentRun`, binds `RunApproval` to run and profile, and adds a database default for `approved_at` and a check that expiry is at most 24 hours later; the runtime role stays read-only on `RunApproval`. Reverse tested by hand on a fresh scratch database (forward, `migrate presence_core 0004 --database migrator`, forward, back, forward: all OK, 2026-12-02); CI migrates every test database from empty but never runs the reverse.
 - Rollback: revert the branch, then `manage.py migrate presence_core 0004 --database migrator`. Run history is lost; no deployed state exists.
 
 ## What was built
@@ -11014,11 +11018,23 @@ Gate results, run locally on 2026-12-02 on the final tree:
 - Prime RPC event names and the `ready` handshake fields are assumed; check by hand before the first real Prime run.
 - Claude Code's `init` message does not report reasoning effort, so it is passed but not verified.
 - Version drift: the seed pins Claude Code 2.1.331; this machine has 2.1.332. The handshake would refuse it; update the seed before a real run. Prime 0.7.1 pinned; not run.
-- The runtime role gained a column-limited INSERT on `RunApproval` (R0-007 had it read-only), because the controller's operator command must record approvals; the database caps expiry at 24 h.
+- Approvals are written with the owner's database role from a terminal; the runtime role stays read-only on `RunApproval` (as R0-007 left it).
 - Review inside the controller is deterministic; model and owner review stay on the pull request.
 
 ## Reviewer
-Independent review: **pending**. The owner reviews the draft pull request.
+Independent review done by the operator's review session on 2026-12-02; findings and fixes below. The owner reviews the draft pull request and accepts or rejects ADR-0040 (now Proposed).
+
+## Fixed after the independent review
+- **B1 (approvals).** The runtime INSERT grant on `RunApproval` is gone; R0-007's SELECT-only grant and `test_runtime_role_cannot_record_or_change_approvals` are back unchanged. Only a live approval authorizes a subscription run, never `started_by`. `devctl approve` needs a TTY, no run marker and the owner's database role; `run`/`tick` refuse while that role is configured; the approve endpoint is removed. Tests: `test_approvals_come_only_from_the_owner_at_a_terminal` (non-TTY and in-run approve refused, runtime insert raises), `test_subscription_run_never_starts_without_recorded_approval` (`operator:x` without an approval never reaches LEASED). R0-004 (PR #7) alone does not fix this: its endpoint would run as the runtime role.
+- **M1 (run integrity).** The runtime UPDATE grant on `developmentrun` is limited to lifecycle columns; a trigger refuses state changes outside the 39 transitions and any MERGE_CANDIDATE without non-empty, all-zero gate exit codes and a candidate commit (`test_database_enforces_the_state_machine_and_pinned_columns`). Gates get a fresh empty `HOME` (`test_gates_get_a_fresh_home`). A separate Unix user for gates is left to R0-012 (`shortcut:` comment in `controller.py`).
+- **M2 (harness config).** Claude Code starts with `--setting-sources=`, a controller-written `--settings` file (hooks off, project MCP servers off) and `--strict-mcp-config`; the fake harness refuses to start otherwise. `.claude/*`, `.mcp.json`, `CLAUDE.md` and `AGENTS.md` are controller-protected, and a resume is refused (`resume_refused:protected_path_modified`) when the workspace touched a protected path (`test_resume_is_refused_after_the_worker_touched_harness_settings`, scenario `settings_then_limit`).
+- **m1 (approval binding).** Approvals carry `run_id` and `execution_profile_id`; a reroute clears `approval_id` and needs a fresh approval (`test_reroute_to_a_subscription_profile_needs_a_fresh_approval`).
+- **m2 (gate config).** `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, the web `package.json`, lock file, `tsconfig*.json` and ESLint config are controller-protected.
+- **m3 (ADR status).** ADR-0040 is Proposed. Owner follow-ups: spec R0-011 revision 4 (drop OpenHands as the controller), `AGENTS.md:115` ("OpenHands/controller owns…").
+- **n1.** `submit` without `--allowed-path` is refused (`no_allowed_paths`).
+- **n2.** The reverse migration is not exercised in CI (adding it touches the protected Makefile/CI); checked by hand, see Migration above.
+
+Limits: gates run as the controller's Unix user until R0-012; `CONTROLLER_PROTECTED` should move into `.github/protected-paths` (owner-only); a terminal plus the owner's password proves presence, not identity (R0-004 sign-in plus an approver role should replace it); `--setting-sources=` and `--strict-mcp-config` are not yet checked against the real CLI; Prime may still read workspace configuration; gates with an empty `HOME` may need a warm uv cache on the Worker VM.
 
 ## Cost/tokens/cache
 Not measured for the session. All tests use the fake harness and spend nothing.
@@ -11028,6 +11044,7 @@ Not measured for the session. All tests use the fake harness and spend nothing.
 - No Temporal workflow; one controller process per Worker VM.
 - Endpoints are 403 until R0-004.
 - Reverse migration checked by hand (automating it changes the protected Makefile).
+- The local dev database in this worktree still has the first draft of 0005 applied; reset it (`make services-down`, remove the volume, `make migrate`) before using it.
 
 ## Docs updated
 `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`, `docs/ai/openhands-prime-development-factory.md`, `docs/ai/prime-worker-adapter.md`, `docs/ai/openhands-controller-start.md`, `docs/DECISION_REGISTER.md`, `docs/security/audit-ledger.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.

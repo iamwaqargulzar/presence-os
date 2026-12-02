@@ -19,7 +19,6 @@
 
 ## Not finished
 - One real low-risk task run end to end through the controller (definition of done) — needs the owner to approve a real run.
-- Independent review of the process-control code (`devctl/adapters.py`) — pending.
 
 ## Not checked
 - Prime RPC event names and handshake fields are assumed; never observed.
@@ -30,4 +29,7 @@
 Review the R0-011 draft PR; then follow "Before the first real run" in `docs/operations/development-controller.md` and run one low-risk task.
 
 ## Owner decisions waiting
-- Whether to keep ADR-0040 (no OpenHands) or reverse it.
+- Whether to accept ADR-0040 (Proposed; no OpenHands) or reverse it; then spec R0-011 revision 4 and `AGENTS.md:115`.
+
+## Review repair (same day)
+An independent review found an approval bypass (the runtime role could insert approvals), weak run integrity, and harness configuration a worker could change before a resume. Fixed: owner-only approvals from a terminal, bound to run and profile; column-limited UPDATE plus a state-machine trigger; controller-owned Claude Code settings and protected harness and gate configuration; fresh gate `HOME`; `--allowed-path` required; ADR-0040 set to Proposed. Details in the report's "Fixed after the independent review".

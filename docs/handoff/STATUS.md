@@ -6,7 +6,7 @@ Last updated: 2026-12-02. Overwrite this file at every handoff; keep it short. P
 R0 Engineering Foundation. Each R0 task is built in its own worktree and draft PR. R0-007 is merged into `main`. R0-011 is built on `feat/R0-011-openhands-prime-controller` (draft PR against `main`). Other R0 tasks are under way in parallel sessions; check each PR before trusting this file about them.
 
 ## Current task
-R0-011 [development controller and worker adapters](../../specs/R0/R0-011-openhands-prime-controller.md) is built and tested with the fake harness. OpenHands is not deployed ([ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md)). Two definition-of-done items are open: one real low-risk run end to end, and an independent review of `devctl/adapters.py`. Report: [evidence/R0/R0-011/report.md](../../evidence/R0/R0-011/report.md).
+R0-011 [development controller and worker adapters](../../specs/R0/R0-011-openhands-prime-controller.md) is built and tested with the fake harness. OpenHands is not deployed ([ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md)). The independent review's findings (B1, M1, M2, m1–m3, n1, n2) are fixed on the branch. One definition-of-done item is open: one real low-risk run end to end. Report: [evidence/R0/R0-011/report.md](../../evidence/R0/R0-011/report.md).
 
 Until the first real run succeeds, R0 tasks are still built directly in a session the operator starts or approves. The sandbox (R0-012) does not exist yet.
 
@@ -20,7 +20,8 @@ Machine setup and gate commands: [developer bootstrap](../runbooks/developer-boo
 None for R0.
 
 ## Owner decisions waiting
-- Keep or reverse ADR-0040 (in-repo controller instead of OpenHands).
+- Accept or reverse ADR-0040 (Proposed: in-repo controller instead of OpenHands); then spec R0-011 revision 4 and `AGENTS.md:115` to match.
+- Move the controller's protected list (`CONTROLLER_PROTECTED` in `devctl/controller.py`) into `.github/protected-paths`.
 - Registrable domain for hosted client sites and previews (needed before anything tenant-generated goes online).
 - Cloud storage target for the offsite backup copy (needed before the first client's production data).
 - 24 questions for R2 and R3, listed in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "For the owner". None blocks R0 or R1.
