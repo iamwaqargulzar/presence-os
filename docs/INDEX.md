@@ -1,6 +1,6 @@
 # Documentation Index
 
-Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not current.
+Generated 2026-12-02 by `tools/build_docs.py`. Files under `archive` are not current.
 
 ## ASSUMPTIONS_AND_OPEN_QUESTIONS.md
 - [`docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`](../docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md) — Assumptions and Open Questions
@@ -71,6 +71,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`](../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md) — ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
 - [`docs/adrs/ADR-0037-temporal-foundation.md`](../docs/adrs/ADR-0037-temporal-foundation.md) — ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
 - [`docs/adrs/ADR-0038-audit-and-trace-correlation.md`](../docs/adrs/ADR-0038-audit-and-trace-correlation.md) — ADR-0038 — Audit Schema, Redaction and Trace Correlation
+- [`docs/adrs/ADR-0040-in-repo-development-controller.md`](../docs/adrs/ADR-0040-in-repo-development-controller.md) — ADR-0040 — In-Repo Deterministic Development Controller
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
 ## ai
@@ -153,6 +154,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/handoff/log/2026-11-25-r0-002-ci-environments.md`](../docs/handoff/log/2026-11-25-r0-002-ci-environments.md) — Session Handoff — 2026-11-25 — R0-002 CI and environments
 - [`docs/handoff/log/2026-11-25-specification-baseline.md`](../docs/handoff/log/2026-11-25-specification-baseline.md) — Session Handoff — 2026-11-25 — Specification baseline
 - [`docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md`](../docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md) — Session Handoff — 2026-12-01 — R0-007 AI capability, execution profiles and PresenceBench
+- [`docs/handoff/log/2026-12-02-r0-011-development-controller.md`](../docs/handoff/log/2026-12-02-r0-011-development-controller.md) — Session Handoff — 2026-12-02 — R0-011 development controller
 
 ## infrastructure
 - [`docs/infrastructure/backup-disaster-recovery.md`](../docs/infrastructure/backup-disaster-recovery.md) — Backup, Disaster Recovery, RPO/RTO
@@ -170,6 +172,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 ## operations
 - [`docs/operations/capacity-and-noisy-neighbor.md`](../docs/operations/capacity-and-noisy-neighbor.md) — Capacity and Noisy-Neighbor Operations
 - [`docs/operations/change-management.md`](../docs/operations/change-management.md) — Change Management
+- [`docs/operations/development-controller.md`](../docs/operations/development-controller.md) — Development Controller Runbook
 - [`docs/operations/incident-management.md`](../docs/operations/incident-management.md) — Incident Management
 - [`docs/operations/model-policy-change-management.md`](../docs/operations/model-policy-change-management.md) — Model Default Change Procedure
 - [`docs/operations/service-levels-and-slo.md`](../docs/operations/service-levels-and-slo.md) — Service Levels and SLOs

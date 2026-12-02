@@ -51,6 +51,11 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
 | `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
+| `devctl.run_submitted` | development controller (R0-011), actor from `started_by`; platform event; refused submissions are not recorded | success |
+| `devctl.run_approved` | development controller (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
+| `devctl.cancel_requested` | development controller (R0-011); platform event | success |
+| `devctl.transition` | development controller (R0-011), actor `service:devctl`; platform event, `detail` has from, to, reason | success |
+| `devctl.controller_llm_alert` | development controller (R0-011) when a deterministic run records controller model calls (E-041); `detail` has `model_calls` | failure |
 
 The emitting tasks wire these events in; the names are fixed here so they stay stable. Add a row here before emitting a new action.
 

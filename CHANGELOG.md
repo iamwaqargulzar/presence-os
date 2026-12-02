@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-02 — R0-011 development controller
+
+- `presence_core.devctl`: in-repo deterministic development controller (ADR-0040; OpenHands not deployed). State machine with compare-and-set transitions, one lease per task with expiry and recovery, worktree per run, spec and start-commit pinning, dependency readiness, `Limits` enforcement, cancellation that kills the whole process tree.
+- Worker adapters for Claude Code (`claude` stream-json, primary) and Prime Agent (`prime-agent --mode rpc`) with a fail-closed startup handshake, normalised events, graded usage records and `stop_tree`; a fake harness for tests.
+- Independent verification: protected paths and the task spec cannot be changed by the run; gates re-run in a fresh worktree with a scrubbed environment; the worker's success claim is ignored.
+- `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Migration 0005 adds the run tables and a column-limited approval grant (expiry at most 24 h).
+- Command `manage.py devctl`; endpoints under `/api/dev/runs` answer 403 until R0-004. Audit events `devctl.*`. `development-run.schema.json` now describes the run report. Runbook `docs/operations/development-controller.md`.
+
 ## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
 
 - `presence_core.ai`: provider-neutral gateway with fail-closed routing, credential-class gate, capability check, provider-policy filter and local-inference pause; deterministic fake adapter; `HarnessAdapter` and `DevelopmentController` interfaces.

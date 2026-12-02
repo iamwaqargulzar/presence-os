@@ -51,6 +51,18 @@ Still open:
 - Prices are empty and harness versions `unpinned`; revalidate before use (R0-011 pins versions).
 - The low-cost profile's `public`-only data class for new tenants is R1-012.
 
+### Assumed while building R0-011 (2026-12-02, owner away)
+- **No OpenHands.** Deploying it conflicts with the build-in-repo rule, so the controller is the in-repo `presence_core.devctl` (ADR-0040). The spec's "direct" fallback is the only path. Owner may reverse.
+- **State in PostgreSQL, Temporal later.** Runs are driven by `manage.py devctl run`; a Temporal wrapper waits until runs need durable timers.
+- **Prime RPC event names are assumed**, not observed; the handshake fails closed if they differ. Check by hand before the first real Prime run ([prime-worker-adapter.md](ai/prime-worker-adapter.md)).
+- **Claude Code reasoning is not checked at startup**: its `init` message does not report it. Model, version, working directory, session and credential source are checked.
+- **Version pin drift.** The registry pins Claude Code 2.1.331; the development machine has 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
+- **Gates run without a sandbox** (`none-r0-012`) until R0-012; the Worker VM is the boundary.
+- **Approvals.** The runtime role may now insert `RunApproval` rows (selected columns only; the database stamps the time and caps expiry at 24 hours; the controller uses 12). Endpoints answer 403 until R0-004 provides operator identity, so approvals come from `manage.py devctl approve` on the Worker VM.
+- **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
+- **Worker stderr is discarded**; only stdout events are kept (redacted).
+- **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
+
 ## R0-009 assumptions (unverified until applied on the real hardware)
 
 - Host A runs Proxmox VE 9 on Debian 13 with ZFS storage `local-zfs`; host C runs Proxmox Backup Server 4. Versions are checked by the owner at install time.
