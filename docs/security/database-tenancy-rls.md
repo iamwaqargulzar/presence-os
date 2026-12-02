@@ -50,6 +50,10 @@ Unique constraints have the same property: a unique violation can reveal another
 
 The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
 
+## Cross-tenant lookups use pointers
+
+A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds no tenant data and grants nothing: a stale or wrong pointer finds no rows (ADR-0039).
+
 ## How to add a tenant table
 
 1. Give the model a non-null `tenant_id = models.UUIDField()`.

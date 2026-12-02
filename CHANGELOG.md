@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-01 — R0-004 identity, profile and tenant kernel
+
+- `presence_core.identity`: Person, Tenant, Profile, Membership, Invitation, with RLS on every tenant table and composite profile keys; tenant lifecycle states, R0 reaches PROVISIONING → ACTIVE.
+- Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
+- Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
+- `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+- Review fixes: account linking refused and unused allauth routes removed; invitations expire (7 days, 1 for operator; migration 0003); the last owner cannot be removed; provider error text kept out of audit; sign-up rolled back if the invitation is gone.
+
 ## 2026-12-01 — R0-008 security brokers
 
 - Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.

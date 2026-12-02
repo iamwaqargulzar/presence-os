@@ -21,6 +21,7 @@
 ## Identity/tenancy
 - Login belongs to a Person. Sign-in is Google sign-in only, by invitation; no passwords are stored.
 - Platform authority and tenant authority are separate.
+- A person is their Google subject, never their email. Cross-tenant lookups use pointer tables re-read under each tenant's RLS; tenant tables get no second policy (R0-004, ADR-0039).
 - The operator acts in each tenant through an explicit, audited `MANAGED_SERVICE` TenantAccessGrant.
 - Client roles: viewer, requester, approver. No client role can start AI work; a client request creates a queue item.
 - Clients connect their own external accounts on the platforms' official consent pages and can disconnect them.

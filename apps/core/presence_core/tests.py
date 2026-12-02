@@ -255,7 +255,8 @@ class DatabaseTests(SimpleTestCase):
     def test_presence_core_migrations_reverse_and_reapply(self) -> None:
         call_command("migrate", "presence_core", "zero", database="migrator", verbosity=0)
         self.assertEqual(unprotected_tenant_tables("migrator"), [])
-        call_command("migrate", "presence_core", database="migrator", verbosity=0)
+        # Reapply every app: unapplying presence_core also unapplies the apps that depend on it (identity, allauth).
+        call_command("migrate", database="migrator", verbosity=0)
         self.assertEqual(unprotected_tenant_tables("migrator"), [])
 
 

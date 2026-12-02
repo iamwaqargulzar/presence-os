@@ -71,6 +71,7 @@ Generated 2026-12-02 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`](../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md) — ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
 - [`docs/adrs/ADR-0037-temporal-foundation.md`](../docs/adrs/ADR-0037-temporal-foundation.md) — ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
 - [`docs/adrs/ADR-0038-audit-and-trace-correlation.md`](../docs/adrs/ADR-0038-audit-and-trace-correlation.md) — ADR-0038 — Audit Schema, Redaction and Trace Correlation
+- [`docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`](../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) — ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
 ## ai
@@ -170,6 +171,7 @@ Generated 2026-12-02 by `tools/build_docs.py`. Files under `archive` are not cur
 ## operations
 - [`docs/operations/capacity-and-noisy-neighbor.md`](../docs/operations/capacity-and-noisy-neighbor.md) — Capacity and Noisy-Neighbor Operations
 - [`docs/operations/change-management.md`](../docs/operations/change-management.md) — Change Management
+- [`docs/operations/identity-recovery.md`](../docs/operations/identity-recovery.md) — Identity Recovery
 - [`docs/operations/incident-management.md`](../docs/operations/incident-management.md) — Incident Management
 - [`docs/operations/model-policy-change-management.md`](../docs/operations/model-policy-change-management.md) — Model Default Change Procedure
 - [`docs/operations/service-levels-and-slo.md`](../docs/operations/service-levels-and-slo.md) — Service Levels and SLOs

@@ -145,6 +145,7 @@ class RequestIdMiddleware:
                         "path": request.path,
                         "status": response.status_code,
                         "duration_ms": round((time.monotonic() - start) * 1000, 1),
+                        **getattr(request, "log_fields", {}),  # person, tenant and profile IDs (R0-004)
                     }
                 },
             )
