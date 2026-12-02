@@ -100,7 +100,7 @@
 
 ## Autonomous development
 - Execution Profile = model × harness × reasoning × context/cache strategy.
-- OpenHands-backed DevelopmentController is the initial control plane; deterministic orchestration uses zero LLM calls by default.
+- The DevelopmentController is the in-repo `presence_core.devctl` (controller `presence-direct`); OpenHands is not deployed (ADR-0040, supersedes the earlier OpenHands-backed choice). Deterministic orchestration uses zero LLM calls by default.
 - Workers: Prime Agent (Presence-owned RPC/process adapter) and Claude Code through the Claude Agent SDK. Primary worker is an open decision. Codex/OpenCode/Oh My Pi/ReasoniX remain replaceable fallback entries.
 - Controller, worker parent, worker children/reviewer and build/tool usage are metered separately.
 - Development agents have no production secrets or management-network reachability.

@@ -1,5 +1,7 @@
 # OpenHands — Presence OS Development Controller Start
 
+> **2026-12-02:** Not used. OpenHands is not deployed (ADR-0040); the controller is `manage.py devctl`, see [development-controller.md](../operations/development-controller.md). Kept as reference for a possible later OpenHands evaluation.
+
 You are operating the Presence OS development control plane.
 
 1. Read [`00_START_HERE.md`](../../00_START_HERE.md) completely.

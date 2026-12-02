@@ -7,9 +7,11 @@ Credentials are referenced by name only.
 
 import uuid
 from collections.abc import Iterable
+from datetime import timedelta
 
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
+from django.db.models.functions import Now
 
 from presence_core.ai.gateway import CredentialClass, Status
 
@@ -139,15 +141,25 @@ class EvaluationRun(models.Model):
 class RunApproval(models.Model):
     """An operator's recorded approval for one task's run on an OPERATOR_SUBSCRIPTION profile (E-061).
 
-    The runtime role can only read this table (migration 0004), so runtime code cannot forge an approval. Nothing
-    writes it yet: until the R1 operator console records approvals, subscription profiles stay unresolvable.
+    The runtime role can only read this table (migration 0004), so runtime code cannot forge an approval. R0-011
+    records approvals through `devctl approve`, which needs a terminal and the owner's database role. For a
+    development run the approval names the run and the execution profile: a reroute needs a new approval.
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     task_id = models.CharField(max_length=200)
+    run_id = models.UUIDField(null=True, blank=True)  # the DevelopmentRun approved (R0-011)
+    execution_profile_id = models.CharField(max_length=100, blank=True, default="")
     approved_by = models.CharField(max_length=200)  # "operator:<id>", from the operator's authenticated session
-    approved_at = models.DateTimeField()
+    approved_at = models.DateTimeField(db_default=Now())
     expires_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(expires_at__lte=F("approved_at") + timedelta(hours=24)), name="approval_max_24h"
+            )
+        ]
 
     def __str__(self) -> str:
         return f"{self.task_id} by {self.approved_by}"

@@ -3,6 +3,8 @@ from django.http import HttpRequest, JsonResponse
 from django.urls import include, path
 from django.views.decorators.http import require_safe
 
+from presence_core.devctl import views as dev
+
 
 @require_safe
 def healthz(request: HttpRequest) -> JsonResponse:
@@ -22,5 +24,9 @@ accounts = [
 urlpatterns = [
     path("healthz", healthz),
     path("accounts/", include(accounts)),
+    path("api/dev/runs", dev.submit),
+    path("api/dev/runs/<uuid:run_id>", dev.detail),
+    path("api/dev/runs/<uuid:run_id>/cancel", dev.cancel),
+    path("api/dev/runs/<uuid:run_id>/resume", dev.resume),
     path("api/", include("presence_core.identity.urls")),
 ]

@@ -193,12 +193,28 @@ class MigratorSeparationTests(SimpleTestCase):
 
     def test_runtime_process_with_migrator_alias_refuses_to_start(self) -> None:
         dbs: dict[str, object] = {"default": {}, "migrator": {}}
-        for argv in (["gunicorn", "presence_core.wsgi"], ["manage.py", "runserver"], ["manage.py", "shell"], []):
+        runtime: tuple[list[str], ...] = (
+            ["gunicorn", "presence_core.wsgi"],
+            ["manage.py", "runserver"],
+            ["manage.py", "shell"],
+            [],
+        )
+        for argv in (
+            *runtime,
+            ["manage.py", "devctl", "tick"],
+            ["manage.py", "devctl"],
+            ["gunicorn", "devctl", "approve"],
+        ):
             with self.subTest(argv=argv), self.assertRaises(ImproperlyConfigured):
                 check_no_runtime_migrator(dbs, argv)
 
     def test_migrate_and_test_jobs_may_hold_the_migrator_alias(self) -> None:
-        for argv in (["manage.py", "migrate"], ["/repo/apps/core/manage.py", "test"], ["manage.py", "makemigrations"]):
+        for argv in (
+            ["manage.py", "migrate"],
+            ["/repo/apps/core/manage.py", "test"],
+            ["manage.py", "makemigrations"],
+            ["manage.py", "devctl", "approve", "run-id"],
+        ):
             check_no_runtime_migrator({"default": {}, "migrator": {}}, argv)
         check_no_runtime_migrator({"default": {}}, ["gunicorn"])
 

@@ -12,8 +12,8 @@
      "pricing": {"usd_per_call": "0"}, "notes": "Deterministic test adapter. Spends nothing; never routed."}
   ],
   "harnesses": [
-    {"id": "claude-code-agent-sdk", "name": "Claude Code through the Claude Agent SDK", "version": "unpinned", "status": "CANDIDATE", "role": "primary",
-     "notes": "Primary worker for R0/R1 (ADR-0033), CANDIDATE until qualified on real tasks (ADR-0030). Version pinned by R0-011."},
+    {"id": "claude-code-agent-sdk", "name": "Claude Code through the Claude Agent SDK", "version": "2.1.331", "status": "CANDIDATE", "role": "primary",
+     "notes": "Primary worker for R0/R1 (ADR-0033), CANDIDATE until qualified on real tasks (ADR-0030). Pinned by R0-011; revalidate the CLI version before the first real run."},
     {"id": "prime-agent", "name": "Prime Agent", "version": "0.7.1", "status": "ACTIVE", "role": "second",
      "notes": "Champion of the 2026-08-08 controlled benchmark; qualified second worker since ADR-0033. RPC/process adapter only."},
     {"id": "codex", "name": "Codex", "version": "unpinned", "status": "CANDIDATE", "role": "fallback", "notes": "OpenAI-native reference fallback."},
@@ -23,10 +23,10 @@
     {"id": "direct-api", "name": "Presence gateway direct call", "version": "1", "status": "ACTIVE", "role": "direct", "notes": "No agent harness: the gateway calls the provider adapter directly."}
   ],
   "controllers": [
-    {"id": "openhands", "name": "OpenHands-backed controller", "version": "unpinned", "status": "CANARY", "selected": true,
-     "notes": "Selected for R0; canary until real R0 telemetry validates overhead and recovery. Version pinned by R0-011."},
-    {"id": "presence-direct", "name": "Direct Presence controller to Prime RPC", "version": "unpinned", "status": "CANDIDATE", "selected": false,
-     "notes": "Fallback so OpenHands is not a single point of project progress."}
+    {"id": "openhands", "name": "OpenHands-backed controller", "version": "not-deployed", "status": "CANARY", "selected": false,
+     "notes": "Not deployed: running OpenHands conflicts with AGENTS.md (ADR-0040). Ideas only; presence-direct is selected instead."},
+    {"id": "presence-direct", "name": "In-repo deterministic development controller", "version": "in-repo", "status": "CANDIDATE", "selected": true,
+     "notes": "presence_core.devctl (R0-011, ADR-0040). Drives Claude Code and Prime Agent workers; spends no LLM tokens. Version is the repository commit."}
   ],
   "profiles": [
     {"id": "frontier-claude-code-subscription", "model_id": "claude-opus-5-5", "harness_id": "claude-code-agent-sdk",

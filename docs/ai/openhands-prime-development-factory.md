@@ -2,6 +2,8 @@
 
 > Authoritative development architecture — 2026-08-10.
 
+> **2026-12-02 (ADR-0040):** OpenHands is not deployed. The controller is the in-repo `presence_core.devctl` (`presence-direct`), and Claude Code is the primary worker (ADR-0033) with Prime Agent second. Read "OpenHands-backed controller" below as "the development controller". Runbook: [development-controller.md](../operations/development-controller.md).
+
 ## Decision
 
 Use **OpenHands infrastructure/control-plane capabilities** as the initial development-controller implementation and **Prime Agent** as the primary coding worker. Keep both replaceable behind Presence-owned contracts.
