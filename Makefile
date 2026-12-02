@@ -1,11 +1,14 @@
 # Gate command contract (R0-001). CI (R0-002) and the gate runner (R0-011) call these targets.
 # Exit code 0 = pass, non-zero = fail. Renaming a target or changing its meaning is a breaking change.
-.PHONY: bootstrap fmt fmt-check lint typecheck test test-integration check audit scan-secrets scan-staged \
-	services-up services-down dev-core dev-web
+.PHONY: bootstrap fmt fmt-check lint typecheck test test-integration check audit scan-secrets scan-staged migrate \
+	services-up services-down dev-core dev-web dev-worker
 
 # Local settings (.env, never committed); CI sets the same variables itself.
 -include .env
 export $(shell sed -n 's/^\([A-Z_]*\)=.*/\1/p' .env 2>/dev/null)
+# The owner role's password reaches only the targets that create roles, migrate or test; never a running app.
+unexport PRESENCE_DB_MIGRATOR_PASSWORD
+services-up test-integration migrate: export PRESENCE_DB_MIGRATOR_PASSWORD := $(PRESENCE_DB_MIGRATOR_PASSWORD)
 
 GITLEAKS_IMAGE := ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 # The shared .git directory is mounted at its own path too, so the scan also works in a git worktree.
@@ -33,13 +36,15 @@ lint:
 	$(WEB) lint
 
 typecheck:
-	$(TEST_ENV) uv run mypy apps/core contracts tools/ci_run.py tools/tests
+	$(TEST_ENV) uv run mypy apps/core apps/worker contracts tools/ci_run.py tools/tests
 	$(WEB) typecheck
 
 test:
 	$(TEST_ENV) uv run python apps/core/manage.py test presence_core --exclude-tag integration
 	uv run python -m unittest discover -s contracts/tests
 	uv run python -m unittest discover -s tools/tests
+	uv run python -m unittest discover -s infra/tests
+	uv run python -m unittest discover -s apps/worker -t apps/worker -p 'test_unit.py'
 	$(WEB) build
 	$(WEB) test
 
@@ -49,9 +54,14 @@ check: fmt-check lint typecheck test
 test-integration: services-up
 	$(TEST_ENV) uv run python apps/core/manage.py makemigrations --check --dry-run
 	$(TEST_ENV) uv run python apps/core/manage.py test presence_core --tag integration --noinput
+	uv run python -m unittest discover -s apps/worker -t apps/worker -p 'test_integration.py'
 
 services-up:
-	docker compose up -d --wait postgres
+	docker compose up -d --wait postgres temporal
+	docker compose exec -T -e PRESENCE_DB_MIGRATOR_PASSWORD -e PRESENCE_DB_APP_PASSWORD postgres sh -s < infra/postgres/roles.sh
+
+migrate: services-up
+	uv run python apps/core/manage.py migrate --database migrator
 
 services-down:
 	docker compose down
@@ -71,3 +81,6 @@ dev-core:
 
 dev-web:
 	$(WEB) dev
+
+dev-worker:
+	cd apps/worker && uv run python -m presence_worker

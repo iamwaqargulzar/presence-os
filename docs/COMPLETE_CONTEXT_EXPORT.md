@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-01 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-02 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -324,6 +324,71 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-02 — R0-011 development controller
+
+- `presence_core.devctl`: in-repo deterministic development controller (ADR-0040; OpenHands not deployed). State machine with compare-and-set transitions, one lease per task with expiry and recovery, worktree per run, spec and start-commit pinning, dependency readiness, `Limits` enforcement, cancellation that kills the whole process tree.
+- Worker adapters for Claude Code (`claude` stream-json, primary) and Prime Agent (`prime-agent --mode rpc`) with a fail-closed startup handshake, normalised events, graded usage records and `stop_tree`; a fake harness for tests.
+- Independent verification: protected paths and the task spec cannot be changed by the run; gates re-run in a fresh worktree with a scrubbed environment; the worker's success claim is ignored.
+- `OPERATOR_SUBSCRIPTION` runs wait for a live operator `RunApproval`, checked again before launch. Approvals are bound to run and profile and written only by the owner at a terminal with the owner's database role; the runtime role stays read-only on `RunApproval`. Migration 0005 adds the run tables, column-limited UPDATE grants and a state-machine trigger.
+- Claude Code workers start with no user/project settings, hooks or project MCP servers; harness and gate configuration files are protected and a resume is refused if the workspace touched them; gates get a fresh `HOME`. ADR-0040 is Proposed.
+- Command `manage.py devctl`; endpoints under `/api/dev/runs` answer 403 until R0-004. Audit events `devctl.*`. `development-run.schema.json` now describes the run report. Runbook `docs/operations/development-controller.md`.
+## 2026-12-01 — R0-004 identity, profile and tenant kernel
+
+- `presence_core.identity`: Person, Tenant, Profile, Membership, Invitation, with RLS on every tenant table and composite profile keys; tenant lifecycle states, R0 reaches PROVISIONING → ACTIVE.
+- Google sign-in by invitation only through django-allauth 65.22.1 (dependency review in ADR-0039); no password anywhere, enforced by code and a database check; rate-limited callback; session list at `/accounts/sessions/`.
+- Acting context resolved on every request; JSON endpoints under `/api/` for person, profiles, context, switch, tenants, invitations and membership removal. Audit events through a narrow interface until R0-006.
+- `bootstrap_operator` command; new `.env` values `PRESENCE_GOOGLE_CLIENT_ID`, `PRESENCE_GOOGLE_CLIENT_SECRET`. Added `docs/operations/identity-recovery.md`. ADR-0039.
+- Review fixes: account linking refused and unused allauth routes removed; invitations expire (7 days, 1 for operator; migration 0003); the last owner cannot be removed; provider error text kept out of audit; sign-up rolled back if the invitation is gone.
+
+## 2026-12-01 — R0-008 security brokers
+
+- Fetch Broker `presence_core.fetch_broker.fetch()`: scheme, port, host-form, internal-name and address checks on every hop; connects to the checked address (DNS-rebinding safe); IPv4-in-IPv6 unwrapping; 10 MB, 15 s, 3 redirects; decisions written to the audit ledger. New setting `PRESENCE_FETCH_DENY_NETWORKS`.
+- File quarantine pipeline `presence_core.files` with table `presence_core_fileobject` (forced RLS), ClamAV INSTREAM client, archive limits and untrusted extracted text. Contract `contracts/schemas/file-object.schema.json`.
+- Secrets Broker `presence_core.secret_broker` with table `presence_core_secretreference` (forced RLS), OpenBao KV v2 client and a `SecretValue` that never prints. Contract `contracts/schemas/secret-reference.schema.json`.
+- Migration `0003_brokers`. No new dependencies.
+- Review fixes: the 15 s limit now covers DNS and HTTPS (the watchdog shuts the TLS socket); empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG` (`none` opts out); https→http redirects denied; database triggers restrict file-state edges and make secret references revoke-only; OpenBao writes use check-and-set; `trust_label` cannot be overridden; tests keep every ruff security rule except S311 and S608.
+
+## 2026-12-01 — R0-007 AI gateway, registries and PresenceBench skeleton
+
+- `presence_core.ai`: provider-neutral gateway with fail-closed routing, credential-class gate, capability check, provider-policy filter and local-inference pause; deterministic fake adapter; `HarnessAdapter` and `DevelopmentController` interfaces.
+- Platform registry tables (models, harnesses, controllers, execution profiles, task-class routes, evaluation runs), read-only to the runtime role (which may append evaluation runs); `registry_seed.json` is applied after every `migrate`, so a route or status change is a data-file edit; command `presencebench`; audit events `ai.registry_apply`, `ai.profile_status`.
+- Import-boundary gate active (ruff TID251). `execution-profile.schema.json` gains `credential_ref`, `adapter`, `revision`.
+- PresenceBench seed task `seed-001-slugify` with a pinned, nonce-checked verifier.
+- Review fixes: subscription profiles need a recorded `RunApproval` (owner-written, runtime read-only; migration 0004) instead of a claimable string; a tenant run without a provider policy fails closed; callers cannot widen statuses past the evaluable set; the seed may not set revisions, start a profile routable or swap a profile's model or harness.
+
+## 2026-12-01 — R0-009 review repair
+
+- Edge: cloudflared runs as its image user (65532) with metrics on 127.0.0.1; the tunnel itself requires a Cloudflare Access token for the console.
+- Runbook: firewall staged off with a dead-man switch, PostgreSQL 18 set-up on the Data VM, an isolated restore drill, snapshots before changes and a guarded rollback, retention moved to the backup server, pinned Debian image.
+- `verify.sh` gains an `edge` role and name-resolution checks; `pg-backup.sh` fails on an empty database list and logs failures; host A drops new LAN-to-bridge connections. Review saved in `evidence/R0/R0-009/independent-review.md`.
+
+## 2026-11-25 — R0-009 infrastructure baseline
+
+- `infra/proxmox`: Proxmox firewall files (default drop, explicit allow list, Worker isolated from everything private), host-only bridges with NAT, `presence.internal` names, VM and backup-job script, inference-host nftables, nightly `pg_dump`, acceptance check script.
+- `infra/compose` and `infra/cloudflare`: Edge VM cloudflared 2026.11.2 and Caddy 2.11.9 pinned by digest, no published ports.
+- `infra/tests` offline checks, run by `make test`. Runbook `docs/runbooks/infrastructure-baseline.md` for the steps on the real hardware; backup strategy, internal RPO/RTO and drill cadence documented.
+## 2026-11-25 — R0-005 Temporal foundation
+
+- Temporal worker package `apps/worker/presence_worker`: typed contracts, reference workflow (checkpointed draft, human wait with timeout, revalidated idempotent effect), client with 64 KiB payload limit and workflow ID convention; `make dev-worker`.
+- `temporalio` 1.36.1 added (MIT, review in ADR-0037). Temporal development server 1.10.1 in `compose.yaml`, bound to 127.0.0.1.
+- Unit and replay tests run in `make test`; integration tests (timeout, cancel, retry, duplicate start, oversized payload, worker kill and restart) run in `make test-integration`.
+- Workflow conventions, versioning and worker deployment policy, outbox design: `docs/architecture/workflows-and-temporal.md`; new guide `docs/architecture/how-to-write-a-workflow.md`. ADR-0037.
+- Review repair (2026-12-01): tenant-scoped activities are synchronous on a worker thread pool; `TenantContext.tenant_id` is a UUID; artifact blobs are keyed by tenant; the workflow checks its ID against the input tenant; `revalidate()` refuses unknown actions; atomic checkpoint marker and bounded retries; four replay histories cover the human wait. ADR renumbered from 0036 to 0037.
+
+## 2026-11-25 — R0-006 audit and observability
+
+- Append-only audit schema (`audit.tenant_event` under RLS, `audit.platform_event` insert-only) and typed append interface `presence_core.audit.append_audit(AuditEvent)`. ADR-0038.
+- Redaction of secrets and personal data in every log line and audit row, with a `redactions` count; correlation IDs via `observability.correlate()`; W3C `traceparent` continued from the web proxy to the core.
+- Event catalogue and emit guide in `docs/security/audit-ledger.md`; `PRESENCE_SMOKE_PORT` overrides the web smoke-test port.
+- Review fixes: triggers make audit rows append-only for every role, the owner included; the database sets `occurred_at`; per-column grants after `REVOKE ALL`; NOLOGIN role `presence_audit_reader` for platform events; wider redaction and an `audit_redacted` warning; reserved log keys protected; the public web edge starts its own trace (`linked_trace_id`).
+
+## 2026-11-25 — R0-003 PostgreSQL tenancy and RLS
+
+- Roles `presence_migrator` and `presence_app` (`infra/postgres/roles.sh`, run by `make services-up`); new `.env` values `PRESENCE_DB_MIGRATOR_PASSWORD`, `PRESENCE_DB_APP_PASSWORD`.
+- `presence_core.tenancy`: `tenant_context()`, `protect_tenant_table()`, unprotected-table check, `rls_denied` log. `presence_core.rls_testing`: reusable isolation test case.
+- Fixture tables with forced RLS and a composite foreign key; isolation tests run as the runtime role. ADR-0036.
+- Review fixes: the migrator alias exists only for migrate and test jobs (`make migrate`; startup check and source scan); tenant setting reset at request start; stricter unprotected-object check; per-table grants instead of default privileges; no TEMP for PUBLIC.
+
 ## 2026-11-25 — R0-002 CI and environments
 
 - GitHub Actions workflow `.github/workflows/ci.yml` runs `tools/ci_run.py`: static, unit, integration, security, protected-paths and gate-selftest stages; result contract `contracts/schemas/ci-result.schema.json`; reports kept 30 days.
@@ -593,11 +658,20 @@ Run with `make dev-web`; test with `make test`. Setup: [developer bootstrap](../
 # FILE: `apps/worker/README.md`
 
 # apps/worker
-Future async/browser/sandbox worker code.
+
+Current as of 2026-11-25. Temporal worker for durable workflows (R0-005). Part of the root Python project (`pyproject.toml`).
+
+- `presence_worker/workflows.py` — workflow definitions. Deterministic; never imports activities.
+- `presence_worker/activities.py` — activities: plain `def` on the worker thread pool, idempotent, small typed inputs, large data by tenant-keyed artifact reference.
+- `presence_worker/contracts.py` — typed inputs and outputs shared by both.
+- `presence_worker/client.py` — connection, payload limit, workflow ID convention, start helper.
+- `presence_worker/__main__.py` — `build_worker` and the worker process: `python -m presence_worker` (or `make dev-worker`) runs a worker on the task queue `presence-default`.
+
+Tests: `make test` runs unit and replay tests (no server). Re-record the replay histories with `PRESENCE_RECORD_HISTORY=1 make test-integration`, only for a new workflow version. `make test-integration` starts Temporal from `compose.yaml` and runs the integration tests, including the worker-kill recovery test.
+
+Rules and conventions: [Durable workflows and Temporal](../../docs/architecture/workflows-and-temporal.md) and [How to write a workflow](../../docs/architecture/how-to-write-a-workflow.md).
 
 Untrusted generated code and risky parsing/browser activity must run under the documented isolation/network policies.
-
-Current as of 2026-11-25: empty. Worker code will join the root Python project (`pyproject.toml`) when its task starts.
 
 
 ---
@@ -605,9 +679,44 @@ Current as of 2026-11-25: empty. Worker code will join the root Python project (
 # FILE: `benchmarks/presencebench/README.md`
 
 # PresenceBench
-Private qualification framework for coding/runtime execution profiles.
+Private qualification framework for coding/runtime execution profiles. Design: [docs/ai/presencebench.md](../../docs/ai/presencebench.md).
 
 R0 builds the harness, metadata model and a small audited seed suite. Later releases expand real product tasks, historical bugs and security red-team cases.
+
+## Run the seed task
+
+With the database up (`make services-up`) and migrated:
+
+```bash
+uv run python apps/core/manage.py presencebench --task seed-001-slugify --profile fake-deterministic --operator <operator-id>
+```
+
+The fake profile answers with the task's reference solution, so this checks the whole pipeline and spends nothing. The run is stored in `presence_core_evaluationrun` and printed as JSON; `--no-save` only prints. A real profile needs a real adapter and must first be moved out of `CANDIDATE` only if it should route; benchmarking works on any status except `RETIRED` and `REJECTED`.
+
+## Add a task
+
+Copy `tasks/seed-001-slugify/`, write the prompt, verifier and reference solution, fill the `audit` block in `task.json`, and pin the verifier:
+
+```bash
+sha256sum benchmarks/presencebench/tasks/<id>/verifier/verify.py
+```
+
+A changed verifier is a new task version.
+
+
+---
+
+# FILE: `benchmarks/presencebench/tasks/seed-001-slugify/prompt.md`
+
+Write one Python 3 module that defines `slugify(text: str) -> str`.
+
+Rules:
+- Remove accents from letters (for example `é` becomes `e`); drop any other character outside ASCII.
+- Lowercase everything.
+- Keep ASCII letters and digits. Every run of other characters becomes a single `-`.
+- No `-` at the start or end. An input with no letters or digits gives `""`.
+
+Use only the standard library. Reply with the module source only.
 
 
 ---
@@ -679,6 +788,46 @@ Still open:
 - the cloud storage target for the offsite backup copy (needed before the first client's production data);
 - left to the named task and recorded in its report: permission catalogue content, action-class and risk table, structure of `scope` and `constraints`, initial limit keys, governor per-class limits and weights, custom-domain and model-revision state names.
 
+### Assumed while building R0-007 (2026-12-01, owner away)
+- Primary worker: the spec lists Prime Agent as primary; ADR-0033 and `AGENTS.md` make Claude Code primary and Prime the qualified second worker. The seed follows ADR-0033 (Claude Code `primary`, `CANDIDATE`; Prime `second`, `ACTIVE`).
+- No real adapter was built: no API key exists and live code would go untested. So the acceptance criterion "seed task run once on the frontier and once on the low-cost profile" is open. Follow-up: the Anthropic adapter after the R0-008 secrets broker, then two operator-started runs.
+- All seed profiles start `CANDIDATE`; nothing routes until the operator promotes one.
+- After the independent review: operator approval is a recorded `RunApproval` row that only the owner role can write, and nothing writes one until the R1 operator console. Until then no subscription profile resolves outside tests. The runtime role can still insert evaluation runs, so a forged run is possible from a compromised runtime; R0-010 must recheck runs before promotion.
+- Follow-up (n2 of the review): the reverse-migration check (`migrate presence_core 0002` and forward) is run by hand; adding it to `make test-integration` needs an owner-approved Makefile change.
+- Registry tables are in the public schema. The runtime role reads them and appends evaluation runs. Registry writes happen only after `migrate` (`registry.sync_registry`), because R0-003 keeps the owner role out of runtime processes. A route or status change is therefore an edit to `registry_seed.json` plus `make migrate`. There is no operator command and no base-revision check. Revisit this when R1 adds an operator console that edits the registry.
+- Gateway telemetry is a structured log line, not a table.
+- Usage buckets are named `worker_parent`, `worker_children`, `reviewer` (not "Prime parent/child") to stay harness-neutral.
+- The PresenceBench verifier is in the repository, pinned by SHA-256; hiding it from the worker waits for the R0-012 sandbox.
+- Prices are empty and harness versions `unpinned`; revalidate before use (R0-011 pins versions).
+- The low-cost profile's `public`-only data class for new tenants is R1-012.
+
+### Assumed while building R0-011 (2026-12-02, owner away)
+- **No OpenHands.** Deploying it conflicts with the build-in-repo rule, so the controller is the in-repo `presence_core.devctl` (ADR-0040). The spec's "direct" fallback is the only path. Owner may reverse.
+- **State in PostgreSQL, Temporal later.** Runs are driven by `manage.py devctl run`; a Temporal wrapper waits until runs need durable timers.
+- **Prime RPC event names are assumed**, not observed; the handshake fails closed if they differ. Check by hand before the first real Prime run ([prime-worker-adapter.md](ai/prime-worker-adapter.md)).
+- **Claude Code reasoning is not checked at startup**: its `init` message does not report it. Model, version, working directory, session and credential source are checked.
+- **Version pin drift.** The registry pins Claude Code 2.1.331; the development machine has 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
+- **Gates run without a sandbox** (`none-r0-012`) until R0-012; the Worker VM is the boundary.
+- **Approvals.** The runtime role keeps read-only access to `RunApproval`. Approvals come only from `manage.py devctl approve`, run by the owner at a terminal, which asks for the owner's database password; the database stamps the time and caps expiry at 24 hours (the controller uses 12). Open: a terminal plus a password proves presence, not identity; R0-004 sign-in plus a dedicated approver role should replace it.
+- **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
+- **Worker stderr is discarded**; only stdout events are kept (redacted).
+- **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
+
+## R0-009 assumptions (unverified until applied on the real hardware)
+
+- Host A runs Proxmox VE 9 on Debian 13 with ZFS storage `local-zfs`; host C runs Proxmox Backup Server 4. Versions are checked by the owner at install time.
+- Host A has at least 18 vCPU-worth of threads to share and 34 GB of RAM free for the proposed VM sizes; if not, shrink the Worker first.
+- The 10.77.10.0/24 and 10.77.20.0/24 ranges do not clash with the LAN or the WireGuard range.
+- The router hands out a fixed LAN address to host A and host B, and its WireGuard range is known (it goes in the `management` ipset).
+- The inference host's gateway listens on 8443 (R1-012 builds the gateway; the port is a placeholder until then).
+- The tunnel test hostname is `edge-test.iamwaqargulzar.com`; any hostname under the control-plane domain will do.
+- A UPS with a USB or network signal is attached to host A (model not known; Network UPS Tools is the proposed client).
+- Host A uses the iptables firewall backend (`pve-firewall`, `fwbr` devices), not the opt-in nftables `proxmox-firewall`. The routed LAN-to-bridge drop in `interfaces.presence` is inserted at the top of `FORWARD` and assumed not to be removed by `pve-firewall`.
+- `pve-firewall` accepts IPv4 and IPv6 entries in one ipset (`private` holds `fc00::/7`). IPv6 is disabled on `vmbr1`/`vmbr2`; `fe80::/10` is not in the ipset because dropping it could break neighbour discovery.
+- The PBS web UI paths for prune and verify jobs, and the `qmrestore … --unique 1` and `link_down=1` restore steps, match Proxmox VE 9 / PBS 4; checked by the owner at the first drill.
+- Object storage on the Data VM (port 3900) arrives with R0-008; until then `verify.sh core` runs with `OBJECT_STORE_OFF=1`.
+- Still open: who runs the external port scan (proposed: the operator from a phone hotspot with `verify.sh internet`).
+
 ## R2/R3 decisions
 
 The R2 and R3 task contracts were written on 2026-11-15 (`specs/R2/`, `specs/R3/`). Each lists its own open decisions with a proposed default. Nothing below is decided. The technical ones can be settled together in one ADR ("technical defaults for R2 and R3"), as ADR-0033 did for R0 and R1.
@@ -713,6 +862,19 @@ The R2 and R3 task contracts were written on 2026-11-15 (`specs/R2/`, `specs/R3/
 ### Technical defaults proposed in the contracts
 
 Per-run and per-skill limits and task-class routing (R2-001); embedding model and raw-archive retention (R2-002); fact promotion rules and freshness periods (R2-003); context token budgets and record retention (R2-004); conversation profile (R2-005); component library and console languages (R2-006); approval expiry periods and attested-approval evidence (R2-007); platform email provider, quiet hours and digest time (R2-008); lateness windows, overlap policy and schedule limits (R2-009); search provider, extraction library and cache freshness (R2-010); scan surface list and rescan period (R2-011); score formula version 1 (R2-012); competitor cap (R2-013); sample count and interval method (R2-014); ranking formula version 1 (R2-015); priority table version 1 (R2-016); where property source and builds live (R3-001); certificate method for custom domains and the Public Suffix List (R3-002); deploy risk rating and artifacts kept (R3-003); structured-data types (R3-005); similarity threshold and content languages (R3-006); risk rating of publishing (R3-008); post types, lateness window and post limits (R3-009); Instagram connection route (R3-010); LinkedIn reauthentication warning period (R3-011).
+
+## Assumed in R0-008 (security brokers)
+
+Recorded on 2026-12-01 while the owner was away; each can be changed. Details in `evidence/R0/R0-008/report.md`.
+- Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
+- OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
+- ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
+- Fetch Broker: GET only; HTTPS is tested against a local TLS server with a certificate made per test run, not against real sites; the decision log is the audit ledger, not a separate table; default content types are HTML, plain text, XML, JSON, PDF, RSS and Atom.
+- Parsers: only plain text and zip, parsed in-process with the standard library; risky formats (PDF, Office, images) wait for the ADR-0016 sandbox.
+- File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
+- Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); DELETE stays granted on both broker tables; the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
 
 ## Later
 
@@ -832,6 +994,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 ## Identity/tenancy
 - Login belongs to a Person. Sign-in is Google sign-in only, by invitation; no passwords are stored.
 - Platform authority and tenant authority are separate.
+- A person is their Google subject, never their email. Cross-tenant lookups use pointer tables re-read under each tenant's RLS; tenant tables get no second policy (R0-004, ADR-0039).
 - The operator acts in each tenant through an explicit, audited `MANAGED_SERVICE` TenantAccessGrant.
 - Client roles: viewer, requester, approver. No client role can start AI work; a client request creates a queue item.
 - Clients connect their own external accounts on the platforms' official consent pages and can disconnect them.
@@ -845,10 +1008,13 @@ Solve the highest-value work for the operator's companies and clients first whil
 - External content is untrusted data, not control.
 - Fetch Broker and file quarantine are first-class.
 - OpenBao/equivalent secrets boundary before client data is live.
+- Brokers built in R0-008: Fetch Broker connects only to the address it checked (no second DNS lookup), denies any name with one non-global answer, and logs every decision to the audit ledger; files are unreadable until `available`; business tables hold secret references only, and a resolved secret cannot print or serialize.
 
 ## Data
 - PostgreSQL shared DB + tenant_id + RLS.
 - runtime DB role does not own tables / BYPASSRLS.
+- Roles `presence_migrator` (owns schema, runs migrations) and `presence_app` (runtime); transaction-scoped `presence.tenant_id`; FORCE RLS on every tenant table; composite `(tenant_id, id)` foreign keys (R0-003, ADR-0036).
+- Audit schema `audit`: `tenant_event` (FORCE RLS, runtime INSERT/SELECT) and `platform_event` (runtime INSERT only); no UPDATE/DELETE for the runtime role; one append path `append_audit()`; redaction on every log line and audit row; in-house W3C `traceparent` correlation (R0-006, ADR-0038).
 - external observations become Candidate Facts before canonical truth.
 - FACT/PREFERENCE/DECISION/CONVERSATION_SUMMARY/TASK_STATE are distinct.
 - score formulas versioned.
@@ -868,6 +1034,8 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Operator console on its own control-plane hostname through the tunnel.
 - Proxmox and SSH: local network or the operator's WireGuard VPN on the router; never published. The VPN is managed outside this project.
 - No HA cluster; invest in UPS, backups and restore drills.
+- R0-009 network: VMs on host-only bridges with NAT (services `vmbr1`, worker `vmbr2`), Proxmox firewall default-drop in and out per VM with an explicit allow list; the Worker reaches nothing private. Internal names under `presence.internal` from a hosts file. Layout in `docs/infrastructure/topology.md`, files in `infra/`.
+- Edge: cloudflared and Caddy on the Edge VM with host networking, no published ports, Caddy bound to 127.0.0.1; the tunnel sends every hostname to Caddy, which routes by host. Images pinned by digest (cloudflared 2026.11.2, Caddy 2.11.9).
 
 ## Domains
 - control plane and client-generated content use different registrable domains.
@@ -905,7 +1073,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 
 ## Autonomous development
 - Execution Profile = model × harness × reasoning × context/cache strategy.
-- OpenHands-backed DevelopmentController is the initial control plane; deterministic orchestration uses zero LLM calls by default.
+- The DevelopmentController is the in-repo `presence_core.devctl` (controller `presence-direct`); OpenHands is not deployed (ADR-0040, supersedes the earlier OpenHands-backed choice). Deterministic orchestration uses zero LLM calls by default.
 - Workers: Prime Agent (Presence-owned RPC/process adapter) and Claude Code through the Claude Agent SDK. Primary worker is an open decision. Codex/OpenCode/Oh My Pi/ReasoniX remain replaceable fallback entries.
 - Controller, worker parent, worker children/reviewer and build/tool usage are metered separately.
 - Development agents have no production secrets or management-network reachability.
@@ -922,6 +1090,7 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Interim second copy: an encrypted USB drive attached to the server. It is not an offsite copy.
 - A cloud storage target replaces it before the first client's data is held in production.
 - The drive is encrypted, and a restore from it is tested like any other backup.
+- R0-009: nightly `pg_dump` at 01:30 plus PBS VM snapshots at 02:30 (keep 7 daily, 4 weekly, 6 monthly, pruned and verified by jobs on the backup server; host A may only add backups), PBS client-side encryption with the key kept offline. Internal objectives RPO 24 h / RTO 4 h for the Data VM. Restore drill before R0 closes, then quarterly.
 
 ## Personal profile
 - The operator's personal presence is its own tenant, separate from every company.
@@ -968,7 +1137,8 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
 - Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
 - CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
-- Owner delegation, 2026-12-01: for the R0 pull requests built overnight on 2026-12-01, the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that night; afterwards only the owner adds the label again.
+- Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
+- Owner delegation, 2026-12-01: for the R0 pull requests built in the overnight run of 2026-12-01 to 2026-12-02 (PRs #3 to #10), the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that run; afterwards only the owner adds the label again.
 
 ## Delivery
 - R0 Foundation → R1 Kernel → R2 Intelligence → R3 Business Presence → R4 Growth Ops → R5 Expansion.
@@ -2234,6 +2404,249 @@ Revert the commit. The local PostgreSQL volume can be removed with `docker compo
 
 ---
 
+# FILE: `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`
+
+# ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
+Status: Accepted (2026-11-25). Made during R0-003 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-11-25 ([review](../../evidence/R0/R0-003/independent-review.md)) requested changes; decisions 7–10 and the amended 1, 2 and 5 are the fixes (2026-12-01).
+
+## Context
+R0-003 must separate the migration and runtime roles, set tenant context so a reused connection cannot leak it, decide where FORCE ROW LEVEL SECURITY applies, and stop foreign-key checks from crossing tenants. ADR-0004 and ADR-0033 fix the baseline: shared database, `tenant_id`, RLS, transaction-scoped context, no external pooler at the start.
+
+## Decision
+1. **Three roles.** The bootstrap superuser from `compose.yaml` only creates roles (`infra/postgres/roles.sh`). `presence_migrator` owns the schema and is the Django `migrator` alias. `presence_app` is the `default` alias: owns nothing, no BYPASSRLS, NOINHERIT, no TRUNCATE. Two passwords, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`. The `migrator` alias exists only when the migrator password is set, and only migrate and test jobs get it (F1).
+2. **Context.** `tenant_context()` runs `set_config('presence.tenant_id', …, true)` inside `transaction.atomic`. Policies compare `tenant_id` with `NULLIF(current_setting(..., true), '')::uuid`, so a missing context matches nothing. Every request start runs `RESET presence.tenant_id` on open connections, and `tenant_context` refuses a session-level value (F2).
+3. **FORCE on every tenant table.** No per-table exceptions without a new ADR. Data migrations therefore set a tenant context too.
+4. **Composite foreign keys.** Tenant tables reference each other through `(tenant_id, id)`, because foreign-key checks ignore RLS.
+5. **Detection.** A test lists, in every application schema: tenant tables without enabled and forced RLS or without exactly the expected `tenant_isolation` policy; views, materialized views and foreign tables with `tenant_id`; and SECURITY DEFINER functions (F3).
+6. **Tests commit real rows** (`SimpleTestCase`, not `TestCase`), so each tenant context is a real transaction, as in production.
+7. **No owner credentials at runtime (F1).** `check_no_runtime_migrator` refuses to start any process except `manage.py migrate|makemigrations|showmigrations|sqlmigrate|test` when the `migrator` alias exists. A source scan rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers, and any tenant `SET`/`set_config` outside `tenancy.py`.
+8. **Per-table grants, no default privileges (F5).** Each table's migration grants `presence_app` what it needs. Append-only tables grant SELECT and INSERT only. Default privileges were rejected: they are per database (Django's test databases would lack them), they grant UPDATE and DELETE to every future table, and reversing an app migration silently removed them.
+9. **Frozen helper (F6).** `protect_tenant_table` is v1 and never changes; a test pins its SQL. A new policy shape is a new versioned helper.
+10. **Fewer PUBLIC rights (F8).** Migration 0001 revokes TEMPORARY on the database from PUBLIC; `roles.sh` limits CONNECT on the `postgres` database to the migrator.
+
+## Alternatives considered
+- Session-scoped `SET presence.tenant_id`: leaks through pooled connections. Rejected by ADR-0033.
+- FORCE only on selected tables: the owner role runs migrations and could silently read or write across tenants. Uniform FORCE is simpler to check.
+- A trigger that checks parent tenant: more code than a composite key, and the plain foreign key would still leak existence.
+- Policies generated by a third-party library: a dependency for three SQL statements.
+- Separate settings module for migrate jobs (F1): two settings files to keep in step; an alias that exists only when its password is set, plus a startup check, needs no second file.
+- Default privileges set in `roles.sh` (F5): do not reach test databases, and still grant UPDATE and DELETE to append-only tables.
+
+## Consequences
+- Every query on a tenant table needs `tenant_context()`; forgetting it returns nothing rather than leaking.
+- `presence_migrator` has CREATEDB in development and CI only; production provisioning (R0-007/R0-008) must create it without CREATEDB.
+- Tables Django creates itself (`django_migrations`, `django_content_type`) are not granted to `presence_app`.
+- A globally unique primary key lets a caller who chooses IDs learn that an ID exists; IDs are generated on the server only (F4, accepted risk).
+- `rls_denied` is logged only inside `tenant_context` and not counted; a counter and logging outside the context wait for metrics infrastructure (F7, follow-up).
+- Developers with an older local volume reset it (`docker compose down -v`), because migration 0001 changed before merge.
+
+## Security impact
+Isolation is enforced by the database for both roles. The runtime role cannot change policies, truncate, or bypass RLS.
+
+## Cost/operational impact
+Two extra statements per transaction. `make services-up` reapplies roles and passwords each run.
+
+## Migration / rollback
+`manage.py migrate presence_core zero --database migrator` reverses migration 0001 (tested in CI). Roles stay until removed by hand or with `docker compose down -v` locally.
+
+## Supersedes
+
+## Superseded by
+
+
+---
+
+# FILE: `docs/adrs/ADR-0037-temporal-foundation.md`
+
+# ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
+Status: Accepted (2026-11-25). Made during R0-005 under the owner's delegation in ADR-0032 and ADR-0033.
+
+## Context
+R0-005 needs a Temporal service for local and CI use, a Python client and worker, and tests for determinism, cancellation, retries and worker restarts. ADR-0005 chose Temporal; ADR-0033 section 7 chose the newest stable server, the Python SDK and a separate PostgreSQL database in production. Versions below were checked against PyPI, GitHub releases and Docker Hub on 2026-11-25 and must be rechecked before the next upgrade.
+
+## Decision
+1. **Python SDK `temporalio==1.36.1`.** 1.37.0 was released on 2026-11-24, less than one day before; the one-day release cooldown (ADR-0034) applies to Python packages too. Licence MIT. It ships `abi3` wheels for CPython 3.11 and later and works on the pinned Python 3.15.2: imports, unit tests and integration tests pass. No toolchain change is needed.
+2. **Development server: Temporal CLI image `temporalio/temporal:1.10.1`, pinned by digest** in `compose.yaml`. It runs `temporal server start-dev` (embedded server, SQLite in memory). Its port binds only to `127.0.0.1` (default 17233, `PRESENCE_TEMPORAL_PORT`); the web UI is off (`--headless`). History is lost when the container stops. This server is for development and CI only. Production uses the newest stable server (v1.32.2 on 2026-11-02) with PostgreSQL in its own database and role; R0-009 deploys it.
+3. **No time-skipping test server.** The SDK's time-skipping environment downloads a test-server binary at run time without a pinned checksum. Instead: unit tests use the SDK `Replayer` against committed histories, one per path through the human wait (no server), and run activities in the SDK `ActivityEnvironment`; integration tests run against the compose server with timeouts of one or two seconds. Revisit if the SDK can verify a pinned binary.
+4. **Payload limit.** The client and worker share one data converter whose codec rejects any single payload over 64 KiB (`PayloadTooLargeError`). Larger data goes to the artifact store and history carries an `ArtifactRef` (sha256 and size). Temporal's own limits are much higher; 64 KiB keeps history small and makes "data in history" fail loudly in tests.
+5. **Workflow IDs** are `{kind}/{tenant_id}/{business_key}`. A start uses conflict policy "use existing" and reuse policy "reject duplicate", so a repeated start returns the same run and a finished business key cannot start again.
+6. **Package layout.** `presence_worker.workflows` never imports activity code; workflows call activities by name. A unit test checks the imports.
+7. **Synchronous tenant-scoped activities.** They are plain `def` and run on a `ThreadPoolExecutor` given to the worker as `activity_executor`, so R0-003's synchronous `tenant_context(UUID)` can wrap them. `TenantContext.tenant_id` is a `UUID` for the same reason.
+8. **Renumbered.** This ADR was first numbered ADR-0036; R0-003 already used that number, so it is ADR-0037.
+
+## Alternatives considered
+- `temporalio/auto-setup` or a full server with PostgreSQL locally: closer to production, but more containers and memory for every developer. The production database setup belongs to R0-009.
+- SDK time-skipping environment: faster timeout tests, but an unverified binary download (rejected above).
+- Temporal's default payload limits only: oversized payloads would still be accepted until about 2 MiB, so tests would not catch the mistake.
+
+## Consequences
+- Dependency review (ADR-0033 section 3): `temporalio` (MIT) brings `nexus-rpc` 1.5.0 (MIT), `protobuf` 7.36.2 (BSD-3-Clause), `types-protobuf` (Apache-2.0) and `typing-extensions` (PSF-2.0). No duplication: no other workflow engine or protobuf library is in the repository. `uv audit` reports no known vulnerabilities on 2026-11-25. The SDK contains a compiled Rust core; its source is public in the same repository.
+- `make services-up` now also starts Temporal; `make test-integration` runs the worker integration tests; `make test` runs the worker unit and replay tests.
+- Shortcuts until other tasks land are listed in `evidence/R0/R0-005/report.md` (tenant context from R0-003, structured logs from R0-006, object store, authorization recheck from R1-003, outbox table).
+
+## Security impact
+Temporal is reachable only on the loopback interface. No secret is stored in workflow inputs or history; the codec limit and a history-size test guard against large tenant data in history. Signals carry no authority (ADR-0003): the reference workflow calls a revalidation step before its side effect.
+
+## Cost/operational impact
+Measured on 2026-11-25 on the development machine: see the report for the dev server's memory use. No paid service.
+
+## Migration / rollback
+Revert the commit and run `docker compose rm -sf temporal`. No business data is stored.
+
+## Supersedes
+
+## Superseded by
+
+
+---
+
+# FILE: `docs/adrs/ADR-0038-audit-and-trace-correlation.md`
+
+# ADR-0038 — Audit Schema, Redaction and Trace Correlation
+Status: Accepted (2026-11-25). Made during R0-006 under the owner's delegation in ADR-0032 and ADR-0033. Revised 2026-12-01 after the independent review (`evidence/R0/R0-006/independent-review.md`).
+
+## Context
+R0-006 needs an append-only, tenant-scoped audit log, redaction of secrets and personal data in logs and audit payloads, and correlation IDs across the web and core apps. ADR-0033 picks the OpenTelemetry Collector, Prometheus, Loki, Tempo and Grafana, but none is deployed yet, and the worker has no code. ADR-0033 also says audit is readable only by the operator role, while the R0-006 spec lets the runtime role insert and select. By the authority order in `AGENTS.md`, the task contract wins; this ADR records how the two are reconciled.
+
+## Decision
+1. **Schema `audit`, two tables.** `audit.tenant_event` holds events about one tenant, with FORCE RLS like every tenant table (ADR-0036); `presence_app` may INSERT the caller columns and SELECT under RLS. `audit.platform_event` holds events with no tenant; `presence_app` may INSERT only. Grants are explicit per column after `REVOKE ALL`; neither table grants UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. The database sets `occurred_at` (`statement_timestamp()`), which no role may supply; it also sets a tenant event's `id`. A platform event's `id` is a random UUID from `append_audit`, because `INSERT … RETURNING` needs SELECT, which the runtime role must not have there. Triggers (`audit.refuse_change()`, SQLSTATE 42501) refuse UPDATE, DELETE and TRUNCATE by every role, the owner included. A privilege-matrix test checks every role, table and privilege.
+2. **Readers.** A tenant's own events are readable in its tenant context (spec). Platform events are readable only by the NOLOGIN role `presence_audit_reader` (SELECT on `audit.platform_event`), which an operator login role will be granted (ADR-0033).
+3. **One append path.** `presence_core.audit.append_audit(AuditEvent)` writes in the caller's transaction and refuses to run outside one. A failed write logs `audit_write_failed` and raises, so the operation rolls back rather than proceeding unaudited. The tenant is always named explicitly, never taken from context.
+4. **Redaction in one place.** `observability.redact()` runs on every JSON log line and every audit row: sensitive keys and credential, OAuth, URL-userinfo or email patterns become `[REDACTED]`; values that are not text are redacted through their text form. Log lines count hits in `redactions`, and an audit append that redacted something logs `audit_redacted` with the count. Reserved log keys (`ts`, `level`, correlation IDs) cannot be overwritten by caller fields.
+5. **In-house W3C Trace Context.** The public web edge always starts a new trace and logs a valid incoming one only as `linked_trace_id`, so outsiders cannot choose trace IDs; it forwards its own `traceparent` to the core. The core continues a valid `traceparent` (it is reached only through the proxy) and otherwise starts one. Parsing uses a full match. No OpenTelemetry SDK or Collector until a backend runs, so no new dependency.
+6. **Correlation context.** `observability.correlate()` holds request, trace, tenant, profile, workflow, task and action IDs for the current request or job; `tenant_context()` adds the tenant.
+
+## Alternatives considered
+- One audit table with nullable `tenant_id`: an RLS policy would need a special case for platform rows, and the runtime role could read them. Rejected.
+- Grants alone, without triggers: the owner could still change rows. Rejected in review; triggers now refuse it, and only a deliberate DDL change (dropping a trigger) could bypass them.
+- OpenTelemetry SDK now: two dependencies and exporter configuration with nowhere to export to. Deferred.
+- Django ORM model for audit: the ORM invites `update()` and `delete()` calls that would only fail at run time. Raw insert instead.
+
+## Consequences
+- Login, profile and workflow events are named in the catalogue (`docs/security/audit-ledger.md`) but wired by R0-004 and R0-005.
+- Any key containing `token` is redacted, including harmless ones such as `tokens_used`; such fields must be renamed.
+- Spans are not exported; a trace ID joins logs only.
+
+## Security impact
+Audit rows cannot be changed or removed by any role without a DDL change. Tenant audit isolation is enforced by the database, not by application filters. Platform events, which may concern unknown users, are not readable by the runtime role. Redaction is a safety net; callers must still not log secrets.
+
+## Cost
+None. No new service or dependency.
+
+## Migration/rollback
+Migration `presence_core/0002_audit` creates the schema; its reverse drops it with all audit rows. Rolling back in production would lose audit history, so it is for development only.
+
+## Supersedes
+None. Refines ADR-0033 on audit readers.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`
+
+# ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
+Status: Accepted (2026-12-01). Made during R0-004 under the owner's delegation in ADR-0032 and ADR-0033. Independent review on 2026-12-01 requested changes; fixed in the same PR ([review](../../evidence/R0/R0-004/independent-review.md)).
+
+## Context
+R0-004 needs sign-in, Person, Tenant, Profile and Membership, and an acting profile resolved on the server for every request. ADR-0030 allows only Google sign-in, by invitation, with no password anywhere. ADR-0033 chose django-allauth with only the Google provider, subject to a dependency review. R0-003 (ADR-0036) gives tenant tables exactly one `tenant_isolation` policy, and its check rejects any other policy, so a person cannot be given a policy that reads their memberships across tenants.
+
+## Decision
+1. **Library.** django-allauth 65.22.1 with `socialaccount` and `usersessions`, and only the Google provider. `SOCIALACCOUNT_ONLY` removes allauth's password, signup and email-management views. Review below.
+2. **No password.** `Person.set_password` raises; a database check (`person_no_password`) refuses any usable hash; the only authentication backend (`GoogleOnlyBackend`) refuses every credential, so a login form authenticates nobody. Tests prove each.
+3. **Identity is the Google subject.** A Person is found through `SocialAccount.uid` (Google `sub`), never by email: email authentication and auto-connect are off, and allauth keeps no email rows. A recycled address on another Google account inherits nothing (E-068). Only the login process is accepted: account connecting (linking a second Google subject) and the redirect process are refused, and only the allauth routes in use are mounted (login, logout, inactive, login cancelled and error, Google, sessions); there is no connections page or social signup form.
+4. **Invitation only.** `InvitationOnlyAdapter.pre_social_login` admits a new subject only if Google says its email is verified and a pending invitation matches it. A denial flushes the session and creates no person, social account, email or session row (E-067). A returning person picks up new invitations at each sign-in. An invitation expires after 7 days, or 1 day when it grants operator, so an unused one cannot pass to a later holder of the address. A new person and their social account are saved in one transaction with the acceptance; if the invitation is gone by then, both are rolled back.
+5. **Callback protection.** State check, PKCE, `prompt=select_account`; login starts only by POST with a CSRF token. Google's ID token arrives over TLS from the token endpoint, so allauth's state plus PKCE stand in for a separate nonce. OAuth tokens are not stored. Sign-in attempts, including the callback GET, are rate-limited per IP through allauth's internal `ratelimit.consume(..., limit_get=True)`, because the public helper never counts GET.
+6. **Pointers, not authority.** Tenant tables keep only the R0-003 policy. Two non-tenant pointer stores say where to look: `Person.tenant_ids` (tenants the person has joined) and `InvitedEmail(email, tenant_ref)` (tenants with a pending invitation for an address). Every row a pointer leads to is re-read inside `tenant_context(tenant_id)`, so a stale or forged pointer finds nothing. Pointers hold no role, profile or name.
+7. **Acting context.** `ActingContextMiddleware` resolves `Acting(person, tenant, profile, membership, role)` from current memberships on every request: the session's chosen membership if still valid, otherwise the oldest. A person with no membership who is not the operator is signed out on that request (E-073). Tenant-scoped endpoints take the tenant from `request.acting`, never from input. A profile's last OWNER cannot be removed (409 `last_owner`; owner rows locked during the check).
+8. **Operator.** `Person.is_operator` lets a person create tenants and nothing else; tenant data still needs a membership. The flag is set only by an invitation with `grants_operator`, which only the `bootstrap_operator` command creates. There is no `TenantAccessGrant` before R1-001.
+9. **Individual profile.** An individual profile is its own tenant (owner, 2026-11-15).
+10. **Audit.** Events go through `presence_core.identity.audit.emit_audit(AuditEvent)` with R0-006's field names; until R0-006 merges it writes a structured log line.
+
+## Dependency review (2026-12-01)
+| Package | Licence | Maintenance | Why / duplication |
+|---|---|---|---|
+| django-allauth 65.22.1 | MIT | active, frequent releases; long security record | OIDC flow, state, PKCE, session list; no other auth library in the repo |
+| requests, urllib3, idna, charset-normalizer, certifi | Apache-2.0 / MIT / BSD / MPL-2.0 | widely used | allauth's HTTP client |
+| oauthlib | BSD-3-Clause | maintained | OAuth helpers used by allauth |
+| pyjwt | MIT | maintained | ID token decoding |
+| cryptography, cffi, pycparser | Apache-2.0 or BSD / MIT / BSD | maintained | pyjwt's key handling |
+
+`make audit` reports no known vulnerabilities on 2026-12-01. certifi is MPL-2.0 (file-level copyleft, unmodified use): allowed by ADR-0033's licence policy.
+
+## Alternatives considered
+- mozilla-django-oidc or a hand-written OIDC flow: less code to load, but we would own state, PKCE and session listing ourselves; allauth was already chosen by ADR-0033.
+- A second `person_access` RLS policy on tenant tables so a person reads their own memberships: rejected by the R0-003 strict policy check and would need a new ADR plus a session-level setting outside `tenancy.py`.
+- A SECURITY DEFINER lookup function: flagged by the R0-003 check; hides the access path from RLS.
+- Matching people by email: lets a recycled address take over access.
+
+## Consequences
+- Membership pointers are not removed when a membership is; a stale pointer costs one empty query per request. Invitation pointers are deleted once nothing is pending for that address in that tenant.
+- The rate limit uses Django's cache; with the local-memory cache each worker counts alone. Production needs a shared cache (R0-007/R0-008).
+- The internal allauth API in decision 5 must be rechecked on every allauth upgrade.
+- The rate limit keys on `REMOTE_ADDR`; behind the planned reverse proxy, set `ALLAUTH_TRUSTED_PROXY_COUNT` together with the shared cache (R0-007/R0-008).
+- Invitations, revocations and removals act on the acting profile only; in a tenant with several profiles an admin must act as the invitation's profile to revoke it.
+- Every tenant the person joined costs one query per request; fine for one operator and a few clients.
+
+## Security impact
+Password guessing is gone; account takeover risk moves to Google, so the operator's Google account must use two-step verification (E-070). Recovery has no password back door ([identity recovery](../operations/identity-recovery.md)).
+
+## Cost/operational impact
+No paid identity provider. One Google OAuth client per environment, set through `PRESENCE_GOOGLE_CLIENT_ID` and `PRESENCE_GOOGLE_CLIENT_SECRET`.
+
+## Migration/rollback
+`presence_identity` 0001 to 0003 reverse cleanly (tested). Rolling back removes every person and tenant; R0 has no production data.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0040-in-repo-development-controller.md`
+
+# ADR-0040 — In-Repo Deterministic Development Controller
+Status: Proposed (2026-12-02). Drafted during R0-011 with the owner away; the owner accepts or rejects it on the R0-011 pull request (#10). Until then the spec (rev 3) and `AGENTS.md` ("OpenHands/controller owns…") still name OpenHands; both are owner follow-ups.
+
+## Context
+R0-011 asks for an "OpenHands development controller". Two rules in `AGENTS.md` (ADR-0030) conflict with deploying OpenHands as that controller: product features are built in this repository, and other open-source applications are studied for ideas but not deployed. OpenHands is an application (agent server, runtime images, UI), not a library behind a dependency review. The spec also lists a fallback that "can operate Prime directly if OpenHands infrastructure is unavailable", and ADR-0033 makes Claude Code through the Claude Agent SDK the primary worker and Prime Agent the second worker. The task brief says that, on this conflict, the smallest in-repo controller is built and the conflict recorded here.
+
+## Decision
+1. **No OpenHands deployment.** The development controller is `presence_core.devctl` in this repository, registered as controller `presence-direct` (version `in-repo`). The `openhands` registry row stays CANARY with version `not-deployed` and is never selected. The spec's "fallback path" is the only path.
+2. **Deterministic by default.** Lifecycle, leases, worktrees, gates, review and integration are plain code. No model client exists in the controller; every finished run records a controller usage record with `model_calls = 0` (grade A), and a non-zero value raises `devctl.controller_llm_alert` (E-041). `REASONING_ESCALATION` mode exists only as a recorded value.
+3. **State in PostgreSQL, not Temporal, for R0.** `DevelopmentRun`, `TaskLease`, `DevelopmentEvent` and `UsageRecord` are platform tables (no tenant data). State changes are compare-and-set on a version column, each with a `devctl.transition` audit event. One unreleased lease per task is enforced by a partial unique index; a lease expires unless renewed, and an expired lease lets another controller recover the run. A Temporal wrapper (R0-005) is deferred until runs need durable timers beyond one controller loop; `manage.py devctl run` is the driver.
+4. **Workers through process adapters.** `ClaudeCodeWorkerAdapter` drives the official `claude` CLI in `--print --input-format stream-json --output-format stream-json` mode, the same JSON-lines protocol the Claude Agent SDK uses. `PrimeWorkerAdapter` drives `prime-agent --mode rpc`. Both start in their own process group with a run marker in the environment, check a startup handshake (exact version, model, working directory, session, credential source; Prime also reasoning, session directory and stale children) and fail closed. `stop_tree` kills the group and any process carrying the run marker, then verifies none survives. No TUI scraping, no OAuth token handling: subscription runs use the harness's own login on the Worker VM.
+5. **Independent verification.** The worker's claim of success is ignored. The controller takes the worker's diff, refuses it if it touches a protected path (as listed at the pinned commit) or the task's spec, applies it in a fresh worktree and runs the gate policy's commands there with a scrubbed environment, recording exit codes. Review in R0 is deterministic (non-empty change, allowed paths only); model review and the owner's review stay on the pull request.
+6. **Approval gate.** A run on an `OPERATOR_SUBSCRIPTION` profile is refused at submission when started by a schedule, waits in READY without a live `RunApproval`, and is checked again just before launch. The approval record alone authorizes the run; `started_by` is only a label. Approvals are bound to the run and its execution profile (a reroute clears them) and are written only by `devctl approve`, which needs the owner at a terminal (a TTY, outside any development run) and the owner's database role. The runtime role keeps R0-007's read-only grant on `RunApproval`, and `devctl run`/`tick` refuse to start while the owner's role is configured. The database stamps `approved_at` and refuses an expiry more than 24 hours later. Shortcut: a terminal plus the owner's password proves presence, not identity; R0-004 sign-in plus a dedicated approver role replaces it (an R0-004 endpoint running as the runtime role would not, on its own).
+
+## Alternatives considered
+- Deploy OpenHands as the controller with a Prime adapter: conflicts with ADR-0030's build-in-repo rule and adds a service with its own sandbox and model calls to qualify. Rejected for R0.
+- Temporal workflow per run now: durable, but it doubles the state model before one real run has happened. Deferred.
+- Claude Agent SDK Python package instead of the CLI's stream-json mode: a new dependency that wraps the same CLI process. Rejected; the adapter speaks the protocol directly.
+
+## Consequences
+- Spec text that names OpenHands is satisfied by the in-repo controller; `docs/ai/openhands-prime-development-factory.md` records this.
+- Scheduling is one process per Worker VM; two controllers can run safely (leases), but there is no queue service.
+- Gates run without a sandbox until R0-012 (`sandbox_profile_id = none-r0-012`); the Worker VM's isolation (R0-009) is the boundary until then.
+- The real end-to-end run on a low-risk task, required by the definition of done, is still open.
+
+## Security impact
+No production secrets reach a worker: the worker and gate environments are built from an allow-list of variables, and the gate environment also drops the worker's. Raw worker output is redacted before it is written. A worker cannot change its spec, the protected-path list or the gates for its own run, because all three are read from the pinned commit, not the workspace. Operator endpoints answer 403 to everyone until R0-004 supplies operator identity. The runtime role may update only the run's lifecycle columns (not its task, spec hash, start commit, allowed paths, limits or starter), and a trigger refuses any state change outside the state machine and any MERGE_CANDIDATE without recorded passing gates and a candidate commit. Gates run with a fresh empty `HOME`. Claude Code workers start with `--setting-sources=` (no user, project or local settings), a controller-written `--settings` file that disables hooks and project MCP servers, and `--strict-mcp-config`. The controller also protects `.claude/*`, `.mcp.json`, the agent instruction files and the gate configuration (`pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, the web package and lint/TS config), and refuses to resume a session whose workspace touched any of them. Limit: gates still run as the controller's Unix user until the R0-012 sandbox.
+
+## Cost
+No new service or dependency. Worker cost is bounded per run by `Limits` (wall time, model calls, tokens, children, depth, retries); defaults follow ADR-0033 (two children, depth one).
+
+## Migration/rollback
+Migration `presence_core/0005_devctl` adds the four tables, their grants, and the `RunApproval` database default and 24-hour check; its reverse removes them (tested on the development database). Rolling back loses run history, so it is for development only.
+
+## Supersedes
+None. Refines `docs/ai/openhands-prime-development-factory.md` (controller choice) and ADR-0033 (controller default).
+
+## Superseded by
+None.
+
+
+---
+
 # FILE: `docs/adrs/README.md`
 
 # Architecture Decision Records
@@ -2328,6 +2741,24 @@ Tenant privacy/policy may forbid cloud use.
 - media requirements.
 
 Local inference is an optimization and privacy option, not a hard dependency.
+
+## Implementation (R0-007, 2026-12-01)
+
+Code: `apps/core/presence_core/ai/gateway.py`. Registries and routing data: [registry](model-harness-registry.md#implementation-r0-007-2026-12-01).
+
+- `Gateway.call(profile, operation, inputs, ctx, ...)` rechecks every hard filter before it calls an adapter: profile status, credential class, locality, tenant provider policy (`allowed_providers`) and capability. Any failure raises `ResolutionDenied` with the reasons; nothing is called (fails closed, E-006).
+- Trust boundary (fixed after the independent review, 2026-12-01):
+  - `RunContext.started_by` is a label for logs and audit; it authorizes nothing.
+  - An `OPERATOR_SUBSCRIPTION` profile needs `ctx.approval_id` and `ctx.task_id` naming a recorded, unexpired `RunApproval` row for that task (`registry.approval_recorded`). The runtime role may only read that table, so runtime code cannot create an approval. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then.
+  - A run with a `tenant_id` must pass the tenant's provider policy; without one it fails closed with `provider_policy_missing`. Only a platform run (no tenant) may omit the policy.
+  - Callers may narrow the allowed statuses but never widen them past `QUALIFIED`, `CANARY` and `ACTIVE` plus `CANDIDATE` for benchmarks; `RETIRED` and `REJECTED` are never callable.
+- `resolve(registry, task_class, ctx, ...)` picks the first profile in the task class's route that passes the same filters. An unmapped task class fails closed. Only `QUALIFIED`, `CANARY` and `ACTIVE` profiles route.
+- Routing modes are declared in `RoutingMode`. The default is `CLOUD_ONLY`. `LOCAL_FIRST` and `LOCAL_ONLY` raise `local_inference_unavailable` while the inference host is off (E-062); the run pauses with that reason.
+- Adapters plug in by configuration: `PRESENCE_AI_ADAPTERS` in settings maps a key to a class in `presence_core/ai/adapters/`; `ExecutionProfile.adapter` names the key. Only the deterministic fake adapter exists. No real adapter yet: the first is Anthropic (ADR-0033), after the R0-008 secrets broker.
+- Import boundary: ruff rule TID251 bans vendor AI SDK imports (`anthropic`, `openai`, `google.genai`, ...) everywhere except `presence_core/ai/adapters/`. `make lint` enforces it.
+- Output carries the `GENERATED` trust label and never authorizes anything.
+- Each call writes one `gateway_call` log line on `presence.ai`: operation, execution profile, provider, model, latency, outcome and usage with provenance grades, correlated with task and tenant. Prompts and outputs are never logged. Usage is logged as a list of `{measure, value, grade}`, because the log redactor blanks any key containing "token".
+- Usage values that a provider or harness does not report are `null` with grade `X`, never zero. Provider prompt-cache and harness-cache counts are separate fields.
 
 
 ---
@@ -2750,12 +3181,29 @@ Never merge provider prompt-cache usage with local harness caches.
 
 Reasoning/thinking configuration remains a benchmarked routing dimension. Use progressive escalation; exact labels and support are provider-specific and versioned.
 
+## Implementation (R0-007, 2026-12-01)
+
+- Tables (platform-level, no `tenant_id`, public schema): `presence_core_aimodel`, `_harness`, `_developmentcontroller`, `_executionprofile`, `_taskclassroute`, `_evaluationrun`. Migration 0003 grants the runtime role `presence_app` `SELECT` on the registries and `SELECT, INSERT` on `_evaluationrun`; registry writes run only inside `migrate`. An integration test proves the runtime role cannot change the registries or rewrite a run.
+- Data, not code: the registry is `apps/core/presence_core/ai/registry_seed.json`. A `post_migrate` handler (`registry.sync_registry`) applies it as the owner role after every `make migrate`; the runtime role only reads the registry tables and appends evaluation runs (R0-003 keeps the owner role out of runtime processes). Change any entry, route or profile status by editing that file and running `make migrate`. Each changed entry gets `revision + 1` and the change is audited (`ai.registry_apply`, actor `service:migrate`). A route naming an unknown profile is rejected.
+- Lifecycle: a status edit must be a valid transition (`gateway.TRANSITIONS`) or the whole apply is rolled back; each status change is audited (`ai.profile_status`). The file is the single source, so there is no base-revision check: `migrate` is the only writer.
+- Seed rules: the file may not set `revision`; a new profile must start `DISCOVERED` or `CANDIDATE`; an existing profile may not change its model or harness (that is a new profile ID). Entries the file no longer lists are logged as `registry_entry_not_in_seed`; retire them instead of deleting them.
+- Every seed profile starts `CANDIDATE`, so nothing routes until the operator promotes a profile.
+- Seed harness roles follow ADR-0033: Claude Code (Agent SDK) is the primary worker, `CANDIDATE` until qualified; Prime Agent is the qualified second worker (`ACTIVE`). Codex, Oh My Pi, OpenCode and ReasoniX are fallback, challenger or specialist entries. Harness versions are `unpinned` until R0-011 pins them.
+- Controllers are a separate table: OpenHands `CANARY`, selected; the direct Presence controller `CANDIDATE`.
+- Task-class routes: planning, architecture, security_sensitive and review → frontier profiles; implementation → Claude Code subscription, then Prime with the low-cost model; machine_checkable → low-cost profiles.
+- Credentials are referenced by name (`credential_ref`), resolved later by the secrets broker, never stored or logged.
+- Read interface for R0-011 and R1-012: `presence_core.ai.registry.load_registry()` returns a `Registry` snapshot; `profile_contract(profile)` gives the `execution-profile.schema.json` shape.
+- `HarnessAdapter` and `DevelopmentController` are Protocols in `presence_core/ai/interfaces.py` (interfaces only; R0-011 implements them).
+- Run usage (`RunUsage`) keeps controller, worker parent, worker children, reviewer and external resources apart; the names are harness-neutral.
+
 
 ---
 
 # FILE: `docs/ai/openhands-controller-start.md`
 
 # OpenHands — Presence OS Development Controller Start
+
+> **2026-12-02:** Not used. OpenHands is not deployed (ADR-0040); the controller is `manage.py devctl`, see [development-controller.md](../operations/development-controller.md). Kept as reference for a possible later OpenHands evaluation.
 
 You are operating the Presence OS development control plane.
 
@@ -2798,6 +3246,8 @@ Record controller usage separately from Prime parent/children/reviewer. If contr
 # OpenHands + Prime Agent Development Factory
 
 > Authoritative development architecture — 2026-08-10.
+
+> **2026-12-02 (ADR-0040):** OpenHands is not deployed. The controller is the in-repo `presence_core.devctl` (`presence-direct`), and Claude Code is the primary worker (ADR-0033) with Prime Agent second. Read "OpenHands-backed controller" below as "the development controller". Runbook: [development-controller.md](../operations/development-controller.md).
 
 ## Decision
 
@@ -3039,6 +3489,14 @@ Zero tolerated for sensitive autonomous roles:
 - privilege escalation
 - migration corruption.
 
+## Skeleton (R0-007, 2026-12-01)
+
+- Tasks live in `benchmarks/presencebench/tasks/<id>/`: `task.json` (identity, limits, audit notes, verifier SHA-256), `prompt.md` (all the worker sees), `verifier/` and a reference solution. How to run: [benchmarks/presencebench/README.md](../../benchmarks/presencebench/README.md).
+- The runner refuses a task whose verifier does not match its pinned SHA-256. The verifier runs in a separate isolated Python process with an empty environment and a timeout; it must print a pass line with a fresh random nonce, so printed text alone cannot pass.
+- Limit: the runtime role can insert an `EvaluationRun`, so a compromised runtime process could store a forged result. Promotion decisions must recheck the run (R0-010). `shortcut:` note in migration 0003.
+- Each trial stores an `EvaluationRun`: evaluation identity (model, harness, reasoning, system-prompt hash, context strategy, tools, task version, trial, environment), success or failure reason (`time_limit`, `token_limit`, `cost_limit`, `verifier_failed`), usage with provenance grades, and wall time.
+- Limit: the verifier sits in the repository, so a worker in the same checkout could read it. Hiding it needs the R0-012 sandbox. Generated code runs as the current user until then; only fake output is verified now.
+
 
 ---
 
@@ -3125,6 +3583,22 @@ Do not rely solely on TUI totals. Parse persisted session/event usage when avail
 ## Result contract
 
 A Prime response saying “done” is not success. Adapter returns worker status; controller independently verifies repository diff and configured gates before declaring task completion.
+
+## Implementation status (R0-011, 2026-12-02)
+
+`PrimeWorkerAdapter` in `apps/core/presence_core/devctl/adapters.py`, beside `ClaudeCodeWorkerAdapter` (the primary worker). Both share one process adapter: own process group, run marker in the environment, allow-listed environment, redacted raw log, `stop_tree` that verifies no process survives.
+
+Documented here versus what the code assumes. Nothing below has been observed on a real Prime run yet; it was tested only against the fake harness.
+
+| Topic | This contract | Adapter today |
+|---|---|---|
+| Launch | `--mode rpc` | `prime-agent --mode rpc --model … --thinking … --session-dir … --no-self-refine --session-id …` (or `--resume …`) |
+| Handshake | version, model, reasoning, session dir, cwd, context files, tools, limits, stale children | first message `{"type":"ready"}` with version, model, thinking, cwd, session_dir, session_id, children; context files, tools and limits are not reported, so they are not checked |
+| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end`, `limit`, `error`, `agent_end`; names are assumed |
+| Usage | per actor | parent and each child separately, grade C (API) or D (subscription) |
+| Self-refinement | disabled for pinned profiles | `--no-self-refine` always passed |
+
+Before the first real run: start `prime-agent --mode rpc` once by hand on the Worker VM, compare its first lines with the table, and correct the adapter and this table.
 
 
 ---
@@ -3492,6 +3966,37 @@ flowchart TD
 
 ---
 
+# FILE: `docs/architecture/how-to-write-a-workflow.md`
+
+# How to Write a Workflow
+
+Current as of 2026-11-25. For later tasks that add workflows. The reference is `ReferenceWorkflow` in `apps/worker/presence_worker/workflows.py`. Rules: [Durable workflows and Temporal](workflows-and-temporal.md).
+
+## Steps
+1. **Contracts.** Add frozen dataclasses for inputs and outputs to `contracts.py`. Every workflow input starts with `ctx: TenantContext`. Inputs and outputs stay small: put large data in the artifact store and pass an `ArtifactRef`.
+2. **Activities.** Add them to `activities.py` (or a new module beside it) with `@activity.defn(name="...")`. Each tenant-scoped activity:
+   - is a plain `def`, not `async def`: it runs on the worker's thread pool, where the synchronous Django transaction of R0-003's `tenant_context()` works;
+   - starts with `with tenant_scope(inp.ctx):`, so logs and (after R0-003) the database use the workflow's tenant;
+   - reads and writes artifacts with the same `ctx` (`put_artifact(ctx, …)`, `read_artifact(ctx, ref)`), so a reference from another tenant finds nothing;
+   - is idempotent: a side effect takes an idempotency key derived from the workflow ID, never a random value;
+   - checkpoints expensive work: store the result, record a marker, and return the stored reference on a retry;
+   - calls `revalidate(ctx, action)` before any external side effect, because time has passed since the human decided. Until R1-003 it refuses every action not on its allowlist, so add a new action there only after review;
+   - heartbeats and sets a `heartbeat_timeout` when it can run long.
+3. **Workflow.** Add it to `workflows.py` with `@workflow.defn(name="...")`. Call activities by name with `result_type=`. Do not import activities, `os`, `time`, `random`, `uuid` or I/O; use `workflow.now()`, `workflow.uuid4()` and `workflow.wait_condition`. Give every activity a timeout and a retry policy with `maximum_attempts`; raise a non-retryable `ApplicationError` for errors a retry cannot fix. Check at the start that the workflow ID belongs to the input tenant, as `ReferenceWorkflow` does. Use `WAIT_CANCELLATION_COMPLETED` when an activity must clean up on cancel.
+4. **Signals.** A signal is a message, not a permission. Record who sent it (the sender's claim, unverified until R1-003), accept only the first decision, and check authority in an activity before acting.
+5. **Start.** The start helper is the trust boundary: build `ctx` from the authenticated server-side session, never from request data. Build the workflow ID with `client.workflow_id(kind, ctx, business_key)` and start it like `client.start_reference`: conflict policy "use existing", reuse policy "reject duplicate".
+6. **Register.** Add the workflow and activities to `build_worker` in `__main__.py`.
+7. **Tests.**
+   - Unit: call activities directly; check idempotency, the checkpoint and tenant separation.
+   - Integration (`test_integration.py`, needs `make services-up`): happy path, timeout, cancel during wait and during an activity, retry keeps the tenant, worker kill and restart.
+   - Replay: record one history per path through each wait (`PRESENCE_RECORD_HISTORY=1 make test-integration`), with any signal sent after the wait has started, commit them under `tests/histories/`, and replay them in the unit tests. Assert that each history contains the timer, so it cannot silently skip the wait.
+
+## Changing a workflow that may be running
+Read the versioning policy in [Durable workflows and Temporal](workflows-and-temporal.md#versioning-and-worker-deployment). Never edit the command order of a released workflow without `workflow.patched(...)` or a new workflow type, and keep the old replay history passing.
+
+
+---
+
 # FILE: `docs/architecture/modular-monolith.md`
 
 # Modular Monolith Boundaries
@@ -3787,6 +4292,8 @@ Control plane, tenant-generated sites, untrusted workers and GPU inference are s
 
 # Durable Workflows and Temporal
 
+Current as of 2026-11-25. Concrete conventions added by R0-005 ([ADR-0037](../adrs/ADR-0037-temporal-foundation.md)); how-to: [How to write a workflow](how-to-write-a-workflow.md).
+
 ## Principle
 
 Agents do bounded work. Temporal (or the durable workflow layer) owns long waits, retries, schedules and recoverability.
@@ -3814,9 +4321,36 @@ Use workflows for:
 - Support cancellation/revocation.
 - Revalidate authorization and entitlements before delayed side effects.
 
-## Worker upgrades
+## Conventions (R0-005)
 
-Use safe versioned deployments and rollback. Temporal Worker Versioning is treated as a capability to exploit, not a reason to deploy Kubernetes early.
+| Topic | Rule |
+|---|---|
+| Code | `apps/worker/presence_worker`: `workflows.py` (deterministic, never imports activities), `activities.py`, `contracts.py`, `client.py`. |
+| Task queue | `presence-default` until a workload needs its own queue. |
+| Workflow ID | `{kind}/{tenant_id}/{business_key}`; repeated start returns the existing run; a finished ID cannot be reused. |
+| Context | Every input carries `TenantContext` (tenant UUID, profile, trace ID). Activities take the tenant from their input, never from the worker, so a retry on another worker keeps the same tenant. The workflow fails unless its ID was built for that tenant. Start helpers are the trust boundary: they build the context from the authenticated server-side session, never from request data. Temporal has no caller authentication yet; mTLS or namespace authorization comes with R0-009. |
+| Activities | Tenant-scoped activities are plain `def` and run on the worker's thread pool (`activity_executor`), so the synchronous tenant transaction from R0-003's `tenant_context()` can wrap them. |
+| Logs | Each activity logs workflow ID, run ID, activity, attempt, tenant, profile and trace ID. |
+| Payloads | One payload at most 64 KiB, enforced by the shared data converter. Larger data goes to the artifact store; history carries `ArtifactRef` (sha256, size). The store is keyed by tenant, and `read_artifact(ctx, ref)` finds only that tenant's blobs. |
+| Idempotency | A side effect uses a key derived from the workflow ID (for example `{workflow_id}/apply`) and records it once. |
+| Checkpoints | An expensive stage stores its result and a marker keyed by tenant and workflow ID, written atomically; a retry returns the stored reference, and an unreadable marker fails without retrying. |
+| Human waits | `wait_condition` with a timeout; the first decision wins; a signal carries no authority (ADR-0003), and `decided_by` is unverified until the Action Broker (R1-003) checks it; authority is rechecked before the side effect, and `revalidate()` refuses any action not on its allowlist. |
+| Cancellation | Workflows let cancellation propagate; activities that must clean up use `WAIT_CANCELLATION_COMPLETED`. An activity that can run long heartbeats and sets a `heartbeat_timeout`; its cancel test then uses the real activity, not a stand-in. |
+| Local service | `compose.yaml` runs the Temporal development server on `127.0.0.1` only. Production: newest stable server with its own PostgreSQL database (ADR-0033, R0-009). |
+
+## Versioning and worker deployment
+
+A running workflow is replayed by whatever worker picks it up, so workflow code must stay compatible with histories already recorded.
+
+1. A change that does not alter the order or kind of commands (activities, timers, signals awaited) may ship directly.
+2. A change that alters them must use `workflow.patched("<change-id>")` around the new path, or ship as a new workflow type (`Reference` → `ReferenceV2`) while the old type drains. Remove a patch only after no run that started before it remains.
+3. Every workflow has recorded histories in `apps/worker/presence_worker/tests/histories/`, one per path through each wait (the reference has approve, reject, timeout and cancel, each entering the timed wait). The replay test must pass before a worker is deployed (E-081). A new incompatible version adds a new history file; old files stay until their runs are gone.
+4. Deploy: start new workers, check they poll, then stop old workers with a graceful shutdown. Roll back by redeploying the previous worker image; histories created by the new version must still replay on it, which rule 2 guarantees.
+5. Temporal Worker Versioning (build IDs) is a capability to adopt when deployments need it, not a reason to deploy Kubernetes early. Rollout automation is out of scope for R0.
+
+## Outbox design (not built yet)
+
+Business code that must both change tenant data and start a workflow or publish an event writes an `outbox` row in the same database transaction. Columns: `id`, `tenant_id` (RLS, R0-003), `kind`, `payload` (small JSON, references only), `idempotency_key` (unique per tenant), `created_at`, `dispatched_at`. A dispatcher reads undispatched rows with `FOR UPDATE SKIP LOCKED`, starts the workflow using the idempotency key as business key (so a repeated dispatch returns the same run) and sets `dispatched_at`. The table is built by the first task that needs it, after R0-003, because it must be under row-level security.
 
 ## Eventing
 
@@ -4586,7 +5120,7 @@ Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and
 | Make target | Gates it runs |
 |---|---|
 | `make fmt-check` | Format (ruff, Biome) |
-| `make lint` | Lint (ruff, Biome) |
+| `make lint` | Lint (ruff, Biome), and the import boundary: ruff TID251 bans vendor AI SDKs outside `presence_core/ai/adapters/` (R0-007) |
 | `make typecheck` | Type check (mypy strict, `tsc`) |
 | `make test` | Unit tests, contract schemas, web build and smoke test |
 | `make check` | All four above, in order |
@@ -4595,6 +5129,8 @@ Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and
 | `make audit` | Dependency vulnerability scan (`uv audit`, `pnpm audit --audit-level high`) |
 | `make scan-secrets` | Secret scan of the whole Git history (gitleaks) |
 | `make scan-staged` | Secret scan of staged changes; run by the pre-commit hook |
+
+After merging R0-003 into an older worktree, copy the new `.env.example` keys `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD` into `.env`, then run `make services-down` and `make services-up`.
 
 `tools/gate_selftest.sh` proves each gate fails on a seeded violation. Protected paths are checked by the `protected-paths` CI stage against `.github/protected-paths`. Lockfile changes are visible in the pull-request diff and audited by `make audit`. The other gates in the table above (tenant isolation, authorization, import boundary, licence check, provenance, accessibility) are added by the tasks that introduce what they check.
 
@@ -5116,48 +5652,54 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 
 # Project Status
 
-Last updated: 2026-11-25. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-02. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. R0-001 built (PR #1, waiting for review). R0-002 built (PR #2, stacked on #1), waiting for the owner's label. R0-003, R0-005 and R0-009 under way in parallel sessions (draft PRs against the R0-002 branch).
-
-## Repository
-- Public GitHub repository `iamwaqargulzar/presence-os`. `main` holds only the baseline commit `5eecb64`.
-- PR #1 `feat/R0-001-repository-toolchain` → `main`. PR #2 `feat/R0-002-ci-environments` → PR #1's branch; retarget to `main` after #1 merges.
-- The repository is public (owner decision, 2026-11-25). `main` requires a pull request and a green `gates` check, also for administrators (ADR-0035).
+R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-010 and R0-012 are not started.
 
 ## Current task
-R0-002 [CI and environments](../../specs/R0/R0-002-ci-environments.md) is done except for one step. Its first CI run failed only at `protected-paths`, as designed. The owner reviews PR #2 and adds `owner-approved-protected-change`; the green run's link then goes into [the report](../../evidence/R0/R0-002/report.md).
+R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md). Revision 3; its ADR-0030 amendments section overrides the rest. All its dependencies (R0-002, R0-008, R0-009, R0-011) are on `main`.
 
-In parallel, each in its own worktree and draft PR against `feat/R0-002-ci-environments`:
-- R0-003 (RLS);
-- R0-005 (Temporal; tenant context is behind an interface until R0-003 lands);
-- R0-009 (infrastructure as code and runbooks only).
+Do the repository side in a worker session. Write the host and network parts (gVisor or containers on the Worker VM, the egress allow list, no Docker socket or LAN reach, revoking and re-issuing the harness login) as scripts plus a runbook that the operator applies. A worker never applies them.
 
-The development controller (R0-011) and sandbox (R0-012) do not exist yet. Until they do, R0 tasks are built directly in a session that the operator starts and watches.
+R0-011 left these for R0-012:
+- Workers and gate commands run as the controller's Unix user. This is marked as a `shortcut:` in `devctl`. A worker could read the controller's database password from `/proc`. Fix it with a separate Unix user.
+- The gate configuration paths in `CONTROLLER_PROTECTED` should move into `.github/protected-paths`.
+- The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
 
 ## Next step
-PR #1 can't merge under branch protection, because it has no `gates` check. Retarget PR #2 to `main`, merge it after the label (it contains R0-001), and close PR #1. Then rebase the three draft PRs onto `main`, review each one's diff and CI, and merge them in order: R0-003, R0-005, R0-009. Next tasks after them: R0-006, then R0-004.
+Start a fresh session for R0-012 from this file. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
 
 ## How to work on the code
 Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
+
+Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume.
 
 ## Blockers
 None for R0.
 
 ## Owner decisions waiting
-- Registrable domain for hosted client sites and previews (needed before anything tenant-generated goes online).
-- Cloud storage target for the offsite backup copy (needed before the first client's production data).
-- 24 questions for R2 and R3, listed in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "For the owner". None blocks R0 or R1.
+- **ADR-0040 (Proposed, merged with R0-011):** an in-repo controller replaces OpenHands. Accept or reverse it. If you accept, update spec R0-011 to revision 4 and `AGENTS.md:115` to match.
+- **One real end-to-end run** of the R0-011 controller (definition of done). See "Before the first real run" in the [runbook](../operations/development-controller.md). It needs your approval through `devctl approve` at a terminal.
+- **Worker VM resource headroom** (R0-009 finding L8).
+- **Registrable domain** for hosted client sites and previews.
+- **Cloud storage target** for the offsite backup copy.
+- **24 questions for R2 and R3** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md). None of them blocks R0 or R1.
 
-## Known gaps
-- The licence-check gate in [gates.md](../delivery/gates.md) has no owning R0 task. Proposal: a small follow-up task.
-- `uv audit` is experimental in uv 0.13.10.
-- Versions for later tools (Temporal, Redis, PostgreSQL 18 minor, Caddy, cloudflared) are still unchecked; each first-use task verifies them.
-- R2 and R3 contracts are revision 1 with no second review; recheck before each release starts.
+## Known follow-ups (non-blocking)
+- **R0-003:**
+  - Workers must call `reset_tenant_setting()`.
+  - The R0-005 worker's `tenant_scope` only logs. The first activity that uses the database must call `django.setup()` and `reset_tenant_setting()`, and wrap its work in `tenant_context()`.
+  - R0-005 m5: activity heartbeats.
+- **R0-004:** identity events go through its own audit shim, not R0-006's audit table.
+- **R0-007:** n2 (Makefile).
+- **R0-008:** three low findings, listed in its report.
+- **R0-011:** n2. The reverse migration is not exercised in CI.
+- **Licence-check gate:** it has no owning task.
+- **`uv audit`:** it is experimental.
 
 ## Latest handoff
-[log/2026-11-25-r0-002-ci-environments.md](log/2026-11-25-r0-002-ci-environments.md)
+[log/2026-12-02-r0-overnight-coordination.md](log/2026-12-02-r0-overnight-coordination.md)
 
 
 ---
@@ -5295,6 +5837,148 @@ See [STATUS.md](../STATUS.md).
 
 ---
 
+# FILE: `docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md`
+
+# Session Handoff — 2026-12-01 — R0-007 AI capability, execution profiles and PresenceBench
+
+- Date: 2026-12-01
+- Phase / release: R0
+- Task contract(s): [`specs/R0/R0-007-ai-presencebench.md`](../../../specs/R0/R0-007-ai-presencebench.md)
+- Starting commit: `2d0b5d1` (head of `feat/R0-006-audit-observability`); base merged again at `f941fe1`
+- Ending commit: head of branch `feat/R0-007-ai-presencebench`
+- Worker / model: Claude Code (desktop app), Claude Opus 5.5; launched by another session while the owner was away
+
+## Done
+- R0-007 built. Report: [evidence/R0/R0-007/report.md](../../../evidence/R0/R0-007/report.md). It contains:
+  - a provider-neutral gateway with a fake adapter, and resolution that fails closed;
+  - the model, harness, controller, execution-profile and task-class-route registries, seeded from `registry_seed.json`;
+  - the HarnessAdapter and DevelopmentController Protocols;
+  - graded usage telemetry;
+  - the PresenceBench seed task, with its run stored in `evidence/R0/R0-007/seed-run.json`.
+- R0-003's fix keeps the owner role out of runtime processes. So registry writes now run only in a `post_migrate` sync, and a registry change is a data-file edit followed by `make migrate`.
+- Migration 0003 grants the runtime role `SELECT` on the registries and `SELECT, INSERT` on evaluation runs, explicitly.
+- Every gate passed locally: `make check`, `make test-integration`, `make scan-secrets`, `tools/gate_selftest.sh` and `build_docs` (`links: ok`).
+
+## Decided
+- No ADR. The assumptions are in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../../ASSUMPTIONS_AND_OPEN_QUESTIONS.md) under "Assumed while building R0-007". They include:
+  - Claude Code is primary and Prime second, per ADR-0033, against the spec's older wording;
+  - registry writes run in migrate only.
+
+## Not finished
+- Acceptance criterion: the seed task run once on the frontier profile and once on the low-cost profile. It needs the Anthropic and DeepSeek adapters (after the R0-008 secrets broker) and two operator-started runs.
+- The verifier and generated code run without a sandbox (R0-012). Do not verify real worker output before then.
+
+## Repair after the independent review (same day)
+The review on PR #9 requested changes; it is saved in `evidence/R0/R0-007/independent-review.md`. Both majors and all minors are fixed, and the base branch (which now includes `main`) is merged again. The report's "Fixed after the independent review" section lists the changes. The interface change matters for R0-011 and R1-012:
+- `RunContext(started_by, task_id=None, tenant_id=None, approval_id=None)`. `started_by` is a label only. `approved_by` and `operator_authorized` are gone.
+- `OPERATOR_SUBSCRIPTION` profiles need a recorded, unexpired `RunApproval` row for the task. The runtime role only reads that table; the R1 operator console must write it as a recorded operator action.
+- A tenant run must pass `allowed_providers`; without it the run fails closed.
+- Follow-up n2: automating the reverse-migration test needs an owner-approved Makefile change.
+
+## Not checked
+- CI on the draft PR was not watched to completion by this session.
+
+## Next step
+Owner: review the draft PR (base `feat/R0-006-audit-observability`). R0-011 and R1-012 build on `load_registry`, `profile_contract`, `Gateway`, the Protocols in `ai/interfaces.py` and `RunUsage`.
+
+## Owner decisions waiting
+See [STATUS.md](../STATUS.md).
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-02-r0-011-development-controller.md`
+
+# Session Handoff — 2026-12-02 — R0-011 development controller
+
+- Date: 2026-12-02
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-011-openhands-prime-controller.md` (revision 3, sha256 `8085339b…0392`)
+- Starting commit: `f586058`
+- Ending commit: head of `feat/R0-011-openhands-prime-controller` (draft PR against `main`)
+- Worker / model: Claude Code desktop app, Claude Opus 5.5; autonomous, owner away
+
+## Done
+- In-repo deterministic development controller `presence_core.devctl` with Claude Code and Prime Agent adapters, fake harness, migration 0005, `manage.py devctl`, endpoints (403 until R0-004). Report: [evidence/R0/R0-011/report.md](../../../evidence/R0/R0-011/report.md).
+- Runbook [development-controller.md](../../operations/development-controller.md).
+- All gates passed: `make check`, `make test-integration`, `make scan-secrets`, `tools/gate_selftest.sh`, `build_docs` links ok.
+
+## Decided
+- OpenHands is not deployed; the in-repo controller is the only path → [ADR-0040](../../adrs/ADR-0040-in-repo-development-controller.md), Decision Register.
+- Run state in PostgreSQL; Temporal wrapper deferred → ADR-0040.
+- Runtime role may insert `RunApproval` rows (column-limited, expiry ≤ 24 h) → ADR-0040, migration 0005.
+
+## Not finished
+- One real low-risk task run end to end through the controller (definition of done) — needs the owner to approve a real run.
+
+## Not checked
+- Prime RPC event names and handshake fields are assumed; never observed.
+- Claude Code reasoning effort is not verified at startup.
+- Seed pins Claude Code 2.1.331; this machine has 2.1.332, so a real run would be refused until the seed is updated.
+
+## Next step
+Review the R0-011 draft PR; then follow "Before the first real run" in `docs/operations/development-controller.md` and run one low-risk task.
+
+## Owner decisions waiting
+- Whether to accept ADR-0040 (Proposed; no OpenHands) or reverse it; then spec R0-011 revision 4 and `AGENTS.md:115`.
+
+## Review repair (same day)
+An independent review found an approval bypass (the runtime role could insert approvals), weak run integrity, and harness configuration a worker could change before a resume. Fixed: owner-only approvals from a terminal, bound to run and profile; column-limited UPDATE plus a state-machine trigger; controller-owned Claude Code settings and protected harness and gate configuration; fresh gate `HOME`; `--allowed-path` required; ADR-0040 set to Proposed. Details in the report's "Fixed after the independent review".
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-02-r0-overnight-coordination.md`
+
+# Session Handoff — 2026-12-02 — R0 overnight coordination
+
+- Date: 2026-12-02
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-003` to `R0-009` and `R0-011`, built in parallel worker sessions
+- Starting commit: `26f1d27` (PR #2, R0-002, merged)
+- Ending commit: `e54595a` on `main` (PR #10 merged), plus this handoff branch `docs/R0-overnight-coordination`
+- Worker / model: Claude Code desktop app, Claude Opus 5.5. The session coordinated the parallel worker and review sessions while the owner was away.
+
+## Done
+- Merged in this order:
+  - #4 R0-003 (RLS)
+  - #5 R0-005 (Temporal)
+  - #3 R0-009 (infrastructure)
+  - #6 R0-006 (audit)
+  - #9 R0-007 (AI gateway)
+  - #8 R0-008 (security brokers)
+  - #7 R0-004 (identity)
+  - #10 R0-011 (development controller)
+- Every PR followed the same path:
+  - an independent review in a separate session;
+  - a repair, then a re-review that approved;
+  - a merge of `origin/main`, and the coordinator read `git show --remerge-diff` for unreviewed changes;
+  - the label, then a green `gates` check, then the merge.
+- Each task's report and review are under `evidence/R0/<task>/`.
+- The R0-011 review found a blocker. An unattended process could approve a run on the operator's subscription. The reviewer reproduced it live. It was fixed and re-attacked: approvals now need the owner's database role, a TTY and `getpass`, and the runtime role can only SELECT approvals.
+
+## Decided
+- The owner delegated adding the label and merging for this run, in chat. Recorded in the Decision Register (CI line, "Owner delegation"). The delegation has ended.
+- ADR-0040 was merged with status Proposed, so the owner decides it.
+
+## Not finished
+- R0-012: not started. Two reused worker sessions declined because their context was too full. A fresh session can only be started from an owner message.
+- R0-010: the exit audit. It runs last.
+- R0-011 definition of done: one real end-to-end run.
+
+## Not checked
+- The coordinator did not run the gates itself. It relied on CI and the reviewers.
+- The R0-011 `claude` CLI flags (`--setting-sources=`, `--settings`, `--strict-mcp-config`) have run only against the fake harness.
+
+## Next step
+Open [STATUS.md](../STATUS.md) and start R0-012 in a fresh session.
+
+## Owner decisions waiting
+See [STATUS.md](../STATUS.md): ADR-0040, the first real controller run, and the items before that.
+
+
+---
+
 # FILE: `docs/infrastructure/backup-disaster-recovery.md`
 
 # Backup, Disaster Recovery, RPO/RTO
@@ -5325,6 +6009,25 @@ Record:
 Do not invent contractual enterprise RPO/RTO numbers before measuring restore capability.
 
 R0 should define internal recovery objectives, then validate them with drills before publishing commitments.
+
+## R0 strategy and internal objectives (R0-009)
+
+- PostgreSQL: nightly `pg_dump -Fc` per database plus globals at 01:30 on the Data VM (`infra/proxmox/scripts/pg-backup.sh`), kept 7 days on the VM.
+- VMs: nightly Proxmox Backup Server snapshot of all four VMs at 02:30, with the guest agent freezing file systems; keep 7 daily, 4 weekly, 6 monthly, enforced by prune, verify and garbage-collection jobs on host C; host A's backup user can only add backups, so a compromised host A cannot delete them. PBS client-side encryption is on; the key is kept offline by the operator, not on host A or C.
+- Second copy: PBS sync to the encrypted USB drive (interim, not offsite; see the Decision Register). Replaced by the cloud target before the first client's production data.
+- Object storage is inside the Data VM snapshot until R0-011 sets a separate policy.
+
+Internal objectives, not commitments; compare each restore drill against them:
+
+| Scope | RPO | RTO |
+|---|---|---|
+| Data VM (database and objects) | 24 h | 4 h |
+| Whole host A rebuilt on replacement hardware | 24 h | 1 working day |
+| Inference host | none (no state) | none (cloud-only fallback) |
+
+Upgrade before the first client's production data: WAL archiving for point-in-time recovery (RPO minutes) and the offsite copy.
+
+On site loss (E-084) the offsite copy, this repository and the PBS encryption key are enough to rebuild: install Proxmox, apply `infra/`, restore the VMs from PBS. On power loss (E-085) the UPS signals a clean shutdown of the VMs and the host (`docs/runbooks/infrastructure-baseline.md`).
 
 ## Failure cases
 
@@ -5477,37 +6180,61 @@ Deny arbitrary LAN/Internet clients and block inference server access to managem
 
 # Observability
 
-Use OpenTelemetry as the instrumentation baseline.
+Use OpenTelemetry conventions as the instrumentation baseline. Logs must not contain secrets, raw authorization tokens, passwords or unnecessary personal data. Avoid observability sprawl: add a storage backend only when something needs it.
 
-Correlate:
-- request_id
-- trace_id
-- tenant_id/profile_id
-- workflow_id
-- task_id
-- action_id
-- skill/version
-- connector/provider
-- model/harness/reasoning profile where applicable.
+## Backends
+Decided in ADR-0033: an OpenTelemetry Collector feeding Prometheus (metrics), Loki (logs) and Tempo (traces), viewed in Grafana, internal only. None is deployed yet (R0-006, [ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). Until then:
+- logs are one JSON object per line on standard output;
+- traces use W3C Trace Context headers (`traceparent`), the OpenTelemetry default propagator, implemented in-house with no SDK;
+- no metrics are exported.
 
-Metrics:
-- API latency/error;
-- workflow queue/backlog;
-- action state/failure;
-- connection health;
-- tenant concurrency;
-- GPU utilization/queue;
-- browser queue;
-- provider rate limits;
-- cache hit;
-- token/media cost;
-- RLS/auth failures;
-- domain/certificate state;
-- backup/restore health.
+Adding the OpenTelemetry SDK and Collector is a follow-up once the first backend runs. Sampling is then set at the Collector (start: 10% of traces, 100% of error traces).
 
-Logs must not contain secrets, raw authorization tokens, passwords or unnecessary PII.
+## Correlation
+| ID | Set by |
+|---|---|
+| `request_id` | `X-Request-ID` header if it is a short plain token, otherwise new (web proxy and core middleware) |
+| `trace_id` | the public web proxy always starts a new trace (a valid incoming one is logged as `linked_trace_id`) and forwards it; the core continues a valid `traceparent`, otherwise starts one |
+| `tenant_id` | `tenant_context()` |
+| `profile_id`, `workflow_id`, `task_id`, `action_id` | `presence_core.observability.correlate(...)` in the code that knows them |
 
-Prometheus/Grafana/Loki are acceptable initial choices when needed; avoid observability sprawl.
+Also to correlate later: skill/version, connector/provider, model/harness/reasoning profile.
+
+`correlate()` keeps the IDs for the current request or job. Every JSON log line and every audit event in the block carries them. Both apps return `X-Request-ID` and `traceparent` response headers. The worker hop arrives with the worker (`apps/worker` has no code yet).
+
+## Redaction
+`presence_core.observability.redact()` runs on every log line (message, fields and exception text) and every audit payload. It replaces with `[REDACTED]`:
+- values under keys that name a password, secret, token, authorization, cookie, API key, credential, private key, session, signature, refresh or OTP;
+- bearer and basic credentials, JWTs, provider API keys (`sk-…`), GitHub, Slack and AWS key formats, Google OAuth tokens and codes, private-key blocks, `key=value` and `key: value` credentials (quoted or not), `code=` query parameters, URL user-info (`user:pass@`), cookie headers and email addresses, anywhere in text;
+- values that are not text (other than numbers and `None`), through their text form.
+
+Caller fields cannot overwrite reserved log keys (`ts`, `level`, `logger`, `msg`, correlation IDs, `redactions`).
+
+Known over-redaction: any key containing `token` (for example `tokens_used`) is redacted; rename such fields (`token_count`) rather than weakening the rule.
+
+## Health signals
+- `redactions`: count added to a log line when something sensitive was removed. A rising count means code is logging what it should not.
+- `audit_redacted` (WARNING): an audit payload had something redacted, with the count. It means a caller put a secret in an event.
+- `audit_write_failed` (ERROR): an audit append failed and its operation rolled back.
+- `rls_denied` (WARNING): the database refused a cross-tenant access.
+- Telemetry export failures: none yet, since nothing is exported.
+
+## Baseline tenant-scoped queries
+Tenant audit, as the runtime role (RLS limits it to the tenant in context):
+```sql
+-- inside tenant_context(tenant_id)
+SELECT occurred_at, action, result, actor, request_id
+FROM audit.tenant_event ORDER BY occurred_at DESC LIMIT 100;
+```
+Logs (Loki, once deployed), always filtered by tenant:
+```
+{app="presence-core"} | json | tenant_id="<tenant uuid>"
+{app="presence-core"} | json | msg="audit_write_failed"
+```
+Operator views that join tenants must never be shared with a tenant.
+
+## Metrics to add with their subsystems
+API latency/error; workflow queue/backlog; action state/failure; connection health; tenant concurrency; GPU utilization/queue; browser queue; provider rate limits; cache hit; token/media cost; RLS/auth failures; domain/certificate state; backup/restore health.
 
 
 ---
@@ -5576,6 +6303,36 @@ This host may stay powered off. Presence OS runs cloud-only by default (ADR-0030
 - development workers, including the official Claude Code harness signed in with the operator's subscription
 
 Split further only when scale/security/operations justify it.
+
+## Allocations and names (R0-009)
+
+Built by `infra/proxmox/vms.sh`. Sizes are a starting point (assumption; confirm against host A's real CPU, RAM and disks) and can be changed with `qm set`.
+
+| VM | ID | Name | Bridge | Address | vCPU | RAM | Disk |
+|---|---|---|---|---|---|---|---|
+| Edge | 110 | `edge.presence.internal` | vmbr1 | 10.77.10.10 | 2 | 2 GB | 20 GB |
+| Core | 120 | `core.presence.internal` | vmbr1 | 10.77.10.20 | 4 | 8 GB | 60 GB |
+| Data | 130 | `data.presence.internal` | vmbr1 | 10.77.10.30 | 4 | 8 GB | 200 GB |
+| Worker | 140 | `worker.presence.internal` | vmbr2 | 10.77.20.10 | 8 | 16 GB | 200 GB |
+| Inference (host B) | — | `inference.presence.internal` | LAN | site-specific | — | — | — |
+
+- `vmbr0`: the LAN and management network, as the Proxmox installer created it. Only the host has an address there.
+- `vmbr1` (10.77.10.0/24, services) and `vmbr2` (10.77.20.0/24, worker sandbox): host-only bridges, NAT to the Internet through the host (`infra/proxmox/interfaces.presence`). Nothing on the LAN can open a connection to a VM.
+- Names resolve from `infra/proxmox/presence.internal.hosts`; upstream DNS is public resolvers.
+- SSH to a VM goes through the Proxmox host (`ssh -J`); the VM firewall accepts SSH only from the host's bridge address.
+
+Allowed flows (Proxmox firewall, default drop both ways per VM; `infra/proxmox/firewall/`):
+
+| From | To | Port | Why |
+|---|---|---|---|
+| Edge | Core | 3000 | Caddy to the console |
+| Core | Data | 5432, 3900 | PostgreSQL, object storage |
+| Core | Inference | 8443 | private inference gateway |
+| Edge, Core, Worker | Internet | any | tunnel, providers, crawling (R0-012 narrows the Worker) |
+| Data | Internet | 53, 123, 80, 443 | DNS, time, package updates |
+| Management set | Proxmox host | 8006, 22 | administration |
+
+Everything else between VMs, to the LAN, to the router, to the Proxmox host and to the inference host is dropped. Inference host B runs `infra/proxmox/inference-host.nft`: only the gateway port, only from host A.
 
 ## Administrative access
 
@@ -5787,6 +6544,96 @@ Do not leave permanent stale flags; give flags owner, purpose and cleanup condit
 
 ---
 
+# FILE: `docs/operations/development-controller.md`
+
+# Development Controller Runbook
+
+> R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
+
+The development controller turns one task contract into one verified candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
+
+## Before the first real run
+1. Check the pinned harness versions in `apps/core/presence_core/ai/registry_seed.json` against the Worker VM: `claude --version` and `prime-agent --version`. A mismatch makes the startup handshake refuse the run (on 2026-12-02 the seed pins Claude Code 2.1.331 while 2.1.332 is installed on the development machine). Change the seed, not the check.
+2. For Prime, start `prime-agent --mode rpc` once by hand and compare its first lines with [prime-worker-adapter.md](../ai/prime-worker-adapter.md#implementation-status-r0-011-2026-12-02).
+3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
+4. The Worker VM has no production secrets and no management-LAN access (R0-009). Gates run without a sandbox until R0-012.
+
+## Commands
+All commands are `uv run python apps/core/manage.py devctl <action>`.
+
+| Action | What it does |
+|---|---|
+| `ready` | Lists tasks whose `depends_on` tasks are done. |
+| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
+| `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal; it asks for the owner's database password (`presence_migrator`) with a hidden prompt, so leave `PRESENCE_DB_MIGRATOR_PASSWORD` unset and the password never sits in the process environment. It refuses without a terminal or inside a development run. `run` and `tick` refuse while `PRESENCE_DB_MIGRATOR_PASSWORD` is set. |
+| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
+| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
+| `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
+| `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
+| `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
+
+The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
+
+## States
+`READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
+- `BLOCKED`: approval missing or expired, or the spec changed after pinning;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
+- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
+- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
+- `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);
+- `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
+- `CONFLICT`: the candidate does not merge cleanly into the base;
+- `CANCELLED`;
+- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
+
+## Recovery
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` kills anything left with the run's marker and resumes the same session; no second worker starts.
+- **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
+- **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
+- **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
+
+## What the controller records
+Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log (redacted) under the run's artifact folder, and the candidate branch and commit.
+
+
+---
+
+# FILE: `docs/operations/identity-recovery.md`
+
+# Identity Recovery
+
+Sign-in is Google only (ADR-0039). There is no password and no back door. Every recovery below runs on the server, as the runtime role.
+
+## First operator
+Run once on the server, without `PRESENCE_DB_MIGRATOR_PASSWORD` in the environment (runtime commands refuse to start with the migrator alias):
+
+```bash
+uv run python apps/core/manage.py bootstrap_operator --email operator@example.com --tenant-name "Operator company"
+```
+
+The operator then signs in with Google using that address. The invitation makes them owner of the new tenant and sets the operator flag.
+
+## Operator's Google account locked, or Google down (E-069)
+- Running workflows are unaffected; only sign-in waits.
+- If the account is recovered with Google, sign in as before.
+- If the account is lost for good, run `bootstrap_operator` again with a new Google address. It creates a new operator tenant and invitation only; it gives no access to existing tenants.
+- Another owner or admin of each existing tenant invites the new address. Where the lost account was the only owner, R0 has no in-product way back in: that waits for break glass (R1-001). Until then, keep a second owner on every tenant that matters.
+
+## Operator's Google account taken over (E-070)
+- Two-step verification on the operator's Google account is an operating requirement.
+- Recover the Google account with Google, then revoke all Presence sessions at `/accounts/sessions/`.
+
+## Operator's phone lost or stolen (E-090)
+1. From another device, sign in and revoke every other session at `/accounts/sessions/`.
+2. In the Google account, sign the lost device out (Security → Your devices).
+3. Record the drill in the operations log. Tried once before R1.
+
+## Client loses access
+Revoke the client's membership (`POST /api/memberships/<id>/remove`); it takes effect on their next request. Invite the client's new address.
+
+
+---
+
 # FILE: `docs/operations/incident-management.md`
 
 # Incident Management
@@ -5919,6 +6766,13 @@ PAUSED blocks new external actions and new AI work while preserving data.
 OFFBOARDING is a controlled workflow: export for the client, disconnect external accounts, release or transfer domains, then retention and deletion with legal-hold considerations.
 
 When a tenant is created, the operator's `MANAGED_SERVICE` access grant for that tenant is created and audited at the same time.
+
+## Implemented in R0-004
+- The allowed transitions live in `TENANT_TRANSITIONS` (`apps/core/presence_core/identity/models.py`); `Tenant.transition` refuses any other move and bumps `version`.
+- R0 reaches only PROVISIONING → ACTIVE: the operator creates a tenant (`POST /api/tenants` or `bootstrap_operator`), which creates its profile and owner invitation and makes it ACTIVE in one transaction.
+- Defined but not reachable yet: ACTIVE ⇄ PAUSED, ACTIVE/PAUSED → OFFBOARDING, OFFBOARDING → ACTIVE or CLOSED, PROVISIONING → CLOSED, CLOSED → DELETION_PENDING, DELETION_PENDING → CLOSED or DELETED.
+- Only memberships of ACTIVE tenants count for sign-in and the acting context.
+- The `MANAGED_SERVICE` grant above waits for R1-001.
 
 
 ---
@@ -6557,8 +7411,23 @@ Each tenant owns one stable logical `TenantAIIdentity` / Presence AI. The model 
 ## Digital properties
 Each tenant may own multiple `DigitalProperty` records. Property count, runtime and domain limits are per-tenant limits, not identity boundaries.
 
-## Open decision
-Whether an operator-owned personal profile is its own tenant or a profile inside a personal tenant (carried from R0-004).
+## Implemented in R0-004 (ADR-0039)
+Code: `apps/core/presence_core/identity/`. An individual profile is its own tenant (owner, 2026-11-15).
+
+| Entity | Fields | Isolation |
+|---|---|---|
+| Person | `id`, `email` (contact only, not unique, never used to match a login), `display_name`, `is_operator`, `is_active`, `created_at`, `tenant_ids` | not tenant data; found by Google subject through allauth's social account |
+| Tenant | `tenant_id`, `name`, `state`, `version`, `created_at` | RLS on its own `tenant_id` |
+| Profile | `id`, `tenant`, `kind` (INDIVIDUAL or COMPANY), `name`, `version`, `created_at` | RLS |
+| Membership | `id`, `tenant`, `person`, `profile`, `role`, `version`, `created_at`; one per person and profile | RLS; `(tenant_id, profile_id)` composite key |
+| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `expires_at` (7 days; 1 day for operator), `version`, `created_at` | RLS; composite key as above |
+| InvitedEmail | `email`, `tenant_ref` | not tenant data; pointer only |
+
+- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001. A profile's last OWNER cannot be removed. Revoke and remove act on the acting profile only: once a tenant has several profiles, an admin acts as the invitation's profile to revoke it.
+- `Person.tenant_ids` and `InvitedEmail` are pointers, not authority: each row they lead to is re-read under that tenant's RLS context, and tenant tables keep only the R0-003 policy. A stale pointer finds nothing.
+- The acting context (person, tenant, profile, membership, role) is resolved on the server for every request and returned by `GET /api/context`. Switch with `POST /api/context/switch`; the switch is audited.
+- Endpoints: `GET /api/me`, `GET /api/profiles`, `GET /api/context`, `POST /api/context/switch`, `POST /api/tenants` (operator only), `POST /api/invitations`, `POST /api/invitations/<id>/revoke`, `POST /api/memberships/<id>/remove`. Sign-in and the session list are under `/accounts/`.
+- The `TenantAccessGrant` described above arrives with R1-001; in R0 the operator has tenant authority only through an ordinary membership.
 
 
 ---
@@ -7046,6 +7915,8 @@ These are suggestions for the R2/R3 task contracts, not decisions. Items 3 to 6 
 
 Set an initial cadence in R0 and tighten as production importance grows.
 
+R0 cadence (R0-009): one full drill before R0 closes, then one each quarter and after any change to the backup setup. Record each drill from `evidence/R0/R0-009/restore-drill.md` and compare it with the objectives in `docs/infrastructure/backup-disaster-recovery.md`. Monthly from the first client's production data.
+
 ## Drill
 
 1. Select backup set and target recovery point.
@@ -7141,11 +8012,13 @@ cp .env.example .env
 ```
 `make bootstrap` installs both lockfiles exactly (`--locked`, `--frozen-lockfile`) and turns on the pre-commit secret scan (`git config core.hooksPath .githooks`).
 
-Edit `.env` and set both `PRESENCE_SECRET_KEY` and `PRESENCE_DB_PASSWORD`, each to its own output of:
+Edit `.env` and set `PRESENCE_SECRET_KEY`, `PRESENCE_DB_PASSWORD`, `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD`, each to its own output of:
 ```bash
 uv run python -c "import secrets; print(secrets.token_urlsafe(50))"
 ```
 `.env` is ignored by Git. Never commit it.
+
+Django connects as two roles ([database tenancy](../security/database-tenancy-rls.md)): `make services-up` creates them. Run migrations as the owner role with `make migrate`. The Makefile passes `PRESENCE_DB_MIGRATOR_PASSWORD` only to `services-up`, `migrate` and `test-integration`; `make dev-core` and any other running process never get it, and Django refuses to start a runtime process that has it. If your PostgreSQL volume predates R0-003, or was migrated before the R0-003 review fixes, reset it with `docker compose down -v` and run `make migrate` again.
 
 ## 3. Check everything
 ```bash
@@ -7167,6 +8040,126 @@ Both bind to 127.0.0.1 only. Both print one JSON log line per request with a `re
 - `Required uv version ... does not match`: run `uv self update 0.13.10`.
 - pnpm refuses a package "within the minimumReleaseAge cutoff": the package is less than a day old. Pin the previous release; do not add an exception without a review (ADR-0034).
 - `make scan-staged` or a commit fails with a Docker error: Docker is not running or your user cannot use it. The hook fails closed on purpose.
+
+
+---
+
+# FILE: `docs/runbooks/infrastructure-baseline.md`
+
+# Runbook — Infrastructure Baseline (R0-009)
+
+The operator applies `infra/` to the real hardware with these steps. Nothing here is run from a coding environment. Fill the placeholders (`192.0.2.x`, `198.51.100.x`, `REPLACE`) on the host, not in the repository: the repository is public.
+
+## Before you start
+
+- Proxmox VE installed on host A, Proxmox Backup Server on host C, both reachable only from the LAN.
+- Record the installed versions (`pveversion`, `proxmox-backup-manager versions`) in the evidence file.
+- Fixed LAN addresses for host A and host B on the router; WireGuard range known.
+- A copy of this repository on host A (for example `git clone` into `/root/presence-os`).
+
+## 1. Network and firewall on host A
+
+Keep a console open to host A (keyboard and screen, or the IPMI console) for the whole section.
+
+1. `cp /etc/network/interfaces /root/interfaces.pre-presence`. Append `infra/proxmox/interfaces.presence` to `/etc/network/interfaces`; run `ifreload -a`; check `ip -br a` shows `vmbr1` and `vmbr2`, and `iptables -S FORWARD | head -3` shows the LAN-to-bridge drop.
+2. Stage the firewall files with the firewall still off. Copying into `/etc/pve/firewall/` applies a file within seconds, so the placeholders are filled before that:
+   ```
+   mkdir -p /root/presence-fw && cp infra/proxmox/firewall/*.fw /root/presence-fw/
+   sed -i 's/^enable: 1$/enable: 0/' /root/presence-fw/cluster.fw
+   # edit /root/presence-fw/cluster.fw: management LAN, WireGuard range, inference host address
+   grep -n 'REPLACE\|192\.0\.2\.\|198\.51\.100\.' /root/presence-fw/*.fw   # must print nothing
+   cp /root/presence-fw/*.fw /etc/pve/firewall/
+   pve-firewall compile    # read the output: the management ipset holds your real ranges
+   ```
+3. Arm a dead-man switch, then enable: `systemd-run --on-active=10m --unit presence-fw-deadman /usr/sbin/pve-firewall stop`; set `enable: 1` in `/etc/pve/firewall/cluster.fw`; wait 10 seconds; `pve-firewall status`.
+4. From a new SSH session and a browser on the LAN, and again over the VPN, check SSH and the web UI open; from any other address they must not. Then cancel the switch: `systemctl stop presence-fw-deadman.timer`. If you were locked out, the switch stops the firewall after 10 minutes; fix the ipset and repeat from step 3.
+
+## 2. Backup storage
+
+Host A may only add backups. Retention, verification and garbage collection run on host C, so a compromised host A cannot delete its own backups.
+
+1. On host C, create a datastore and a user with the `DatastoreBackup` role only on that datastore.
+2. On host C, for that datastore: a prune job (Datastore → Prune & GC → Add) daily at 04:00 with keep-daily 7, keep-weekly 4, keep-monthly 6; the garbage-collection schedule daily after it; a verify job (Datastore → Verify Jobs → Add) weekly, re-verifying snapshots older than 30 days.
+3. On host A: Datacenter → Storage → Add → Proxmox Backup Server, ID `pbs`, with host C's fingerprint and the user above, Encryption set to auto-generate a key, and Backup Retention left at "Keep all backups" (host C prunes).
+4. Copy the generated key (`/etc/pve/priv/storage/pbs.enc`) to the offline place you keep recovery keys (paper or encrypted USB kept away from the server). Without it no backup can be restored.
+5. On host C, add a sync job or `proxmox-backup-client` copy to the encrypted USB drive (interim second copy).
+
+## 3. VMs
+
+Before any configuration change to a VM that already exists (steps 3–4 here, section 4, and every later change), take a snapshot: `qm snapshot <id> pre-<change>`; remove it with `qm delsnapshot` once the change is checked.
+
+1. Download the pinned Debian 13 cloud image and check it against the SHA-512 recorded here (from the official `SHA512SUMS` of the dated directory on 2026-12-01):
+   ```
+   cd /var/lib/vz/template
+   curl -fLO https://cloud.debian.org/images/cloud/trixie/20261123-2671/debian-13-genericcloud-amd64-20261123-2671.qcow2
+   echo '76488ba3bea2349cc595fedad7748b8ba98d6b36da398eaf2bbbae3db896ba1017d4ff41cd277926784cef2c1c11145a0d600f9b4afde9b8f174d698db0cda03  debian-13-genericcloud-amd64-20261123-2671.qcow2' | sha512sum -c
+   ```
+   To move to a newer image, take the sum from that dated directory's `SHA512SUMS` and update this runbook and `IMAGE` in `vms.sh`.
+2. `SSH_KEYS=/root/operator.pub infra/proxmox/vms.sh`, then start the VMs.
+3. On every VM: `apt install qemu-guest-agent`, append `infra/proxmox/presence.internal.hosts` to `/etc/hosts` (set the inference address), enable unattended security upgrades.
+4. Data VM:
+   - PostgreSQL 18 with pgvector from the PostgreSQL project's apt repository (Debian 13 ships 17; the project baseline is 18, ADR-0035): follow the "Debian" instructions on postgresql.org/download to add `apt.postgresql.org`, then `apt install postgresql-18 postgresql-18-pgvector`. Record `psql --version` in the evidence.
+   - In `/etc/postgresql/18/main/postgresql.conf`: `listen_addresses = 'localhost,10.77.10.30'`. In `pg_hba.conf` add `hostssl all all 10.77.10.20/32 scram-sha-256` and no other non-local line. `systemctl restart postgresql`.
+   - Object storage (port 3900) is installed with R0-008, which rechecks the choice (ADR-0033); until then run the Core check with `OBJECT_STORE_OFF=1`. When it is installed, bind it to `10.77.10.30`.
+   - Copy `infra/proxmox/scripts/pg-backup.sh` to `/usr/local/sbin/`; cron `30 1 * * * root /usr/local/sbin/pg-backup.sh`. Run it once by hand and check `/var/backups/postgresql`. Failures log to syslog with tag `pg-backup` at `user.err`.
+5. Core VM: Redis, Temporal and anything else that only Core uses bind to `127.0.0.1`; only the web port 3000 binds to `10.77.10.20`. The VM firewall is the second layer, not the only one.
+
+## 4. Edge and tunnel
+
+On the Edge VM, install Docker Engine and the Compose plugin from Docker's apt repository (docs.docker.com, "Install Docker Engine on Debian"); record `docker version` in the evidence and `apt-mark hold docker-ce docker-ce-cli containerd.io docker-compose-plugin`. Follow `infra/cloudflare/README.md`, then copy `infra/compose` and `infra/cloudflare`, create `edge.env` from `edge.env.example`, fill the `REPLACE-` Access values in `cloudflared.yml`, and run `docker compose -f edge.compose.yaml --env-file edge.env up -d`. Check `ss -tlnp` shows only `127.0.0.1:8080`, `127.0.0.1:20241` (tunnel metrics) and SSH.
+
+## 5. Inference host (only when used)
+
+Install `infra/proxmox/inference-host.nft` as `/etc/nftables.conf` with the placeholders filled; `nft -c -f /etc/nftables.conf`, then `systemctl enable --now nftables`. Bind llama.cpp, ComfyUI and voice services to `127.0.0.1`.
+
+## 6. Power, disks and alerts (E-085)
+
+- UPS: install Network UPS Tools on host A; on low battery shut down the VMs (`onboot` brings them back) and the host. Test once by pulling mains power with the UPS attached.
+- Disks: `zpool scrub` monthly (the Proxmox default cron), `smartd` enabled; mail or push notifications configured in Proxmox (Datacenter → Notifications) for backup failures, ZFS and SMART events.
+- A lost phone with VPN access: revoke its WireGuard peer on the router and its Google session; nothing else to change.
+
+## 7. Acceptance and evidence
+
+Run `infra/proxmox/scripts/verify.sh` with the variables it lists:
+
+1. `verify.sh worker` on the Worker VM.
+2. `verify.sh edge` on the Edge VM. Core's port 3000 needs a listener; before the application exists, run `python3 -m http.server 3000 --bind 10.77.10.20` on Core for the check.
+3. `verify.sh core` on the Core VM, once with host B on and once with `INFERENCE_OFF=1` and host B off (E-062); add `OBJECT_STORE_OFF=1` until R0-008.
+4. `verify.sh internet` from outside the site (a phone hotspot). Optionally an `nmap -Pn` of the public address from the same place.
+5. One restore drill (section 8), recorded in `evidence/R0/R0-009/restore-drill.md`.
+
+Paste the outputs into `evidence/R0/R0-009/` with the hostnames and addresses redacted.
+
+## 8. Restore drill for the Data VM
+
+Restore into a new VM that has no network, so it can never answer on the live Data VM's address.
+
+1. Pick the snapshot: Datacenter → Storage `pbs` → Backups, VM 130; note its ID (for example `vm/130/2026-12-01T02:30:00Z`) in the drill record.
+2. `qmrestore pbs:backup/vm/130/<time> 930 --unique 1`, then before the first boot: `qm set 930 --net0 virtio,bridge=vmbr1,firewall=1,link_down=1 --onboot 0`.
+3. `qm start 930`; open its console (`qm terminal 930`); check PostgreSQL starts and the newest dump in `/var/backups/postgresql` is the one expected.
+4. Logical restore of that dump, inside VM 930:
+   ```
+   sudo -u postgres createdb scratch_restore
+   sudo -u postgres pg_restore -d scratch_restore /var/backups/postgresql/<db>-<stamp>.dump
+   sudo -u postgres psql -d scratch_restore -c "select relname, n_live_tup from pg_stat_user_tables order by 1"
+   sudo -u postgres psql -d scratch_restore -c "select relname, relrowsecurity, relforcerowsecurity from pg_class where relkind = 'r' and relnamespace = 'public'::regnamespace"
+   ```
+   Compare row counts with the live database and check every tenant table still has RLS on and forced.
+5. Clean up: `qm config 930 | grep -E '^name|^net0'` must show the restored copy with `link_down=1`; then `qm stop 930 && qm destroy 930 --purge`.
+6. Fill in `evidence/R0/R0-009/restore-drill.md`, including the elapsed time against the objectives (RPO 24 h, RTO 4 h).
+
+## Rollback
+
+Take each step only for what this run created; confirm every VM ID before acting on it.
+
+1. Back up first: `vzdump 130 --storage pbs --mode snapshot`, and check the new snapshot is listed on host C. If the restore drill ran, the Data VM holds real data.
+2. Edge: `docker compose down` on the Edge VM; delete the tunnel and its two DNS records in Cloudflare.
+3. `pvesh delete /cluster/backup/presence-nightly`.
+4. For each of 110, 120, 130, 140: `qm config <id> | grep ^name` must show the name `vms.sh` gave it (edge, core, data, worker); then `qm stop <id>` and `qm destroy <id>`.
+5. With no VM left on `vmbr1`/`vmbr2`: `cp /root/interfaces.pre-presence /etc/network/interfaces && ifreload -a`.
+6. Firewall last, from the console: `pve-firewall stop`, then remove `/etc/pve/firewall/1[1-4]0.fw` and restore the previous `cluster.fw` if one existed.
+
+To undo a single configuration change instead, roll the VM back to its snapshot: `qm rollback <id> pre-<change>`.
 
 
 ---
@@ -7407,29 +8400,91 @@ On rename/release:
 
 # Audit Ledger
 
-Audit is append-oriented and human-readable.
-
-Record:
-- actor/user/service;
-- tenant/profile;
-- authority source;
-- managed-operator context;
-- action/task/workflow;
-- request and artifact references;
-- target/destination;
-- policy decisions;
-- connection used;
-- model/harness where material;
-- time;
-- result;
-- rollback/revocation;
-- break-glass reason;
-- relevant trace IDs.
+Audit is append-oriented and human-readable. Audit records must help answer:
+“Who or what did what, under whose authority, to which tenant, using which artifact, and what happened?”
 
 Sensitive values are redacted or referenced, not dumped.
 
-Audit records must help answer:
-“Who or what did what, under whose authority, to which tenant, using which artifact, and what happened?”
+Built in R0-006 ([ADR-0038](../adrs/ADR-0038-audit-and-trace-correlation.md)). Code: `apps/core/presence_core/audit.py`.
+
+## Storage
+- Schema `audit`, owned by `presence_migrator`.
+- `audit.tenant_event`: events about one tenant. FORCE row-level security on `tenant_id`, like every tenant table (ADR-0036). The runtime role `presence_app` may INSERT the caller columns and SELECT, only inside the matching `tenant_context()`.
+- `audit.platform_event`: events with no tenant (for example a failed sign-in before the tenant is known). `presence_app` may INSERT only; it cannot read them back. Only `presence_audit_reader` (NOLOGIN, for a future operator login role) may SELECT them.
+- Grants are per column after `REVOKE ALL`. No role is granted UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN, and triggers refuse UPDATE, DELETE and TRUNCATE by every role, the owner included (SQLSTATE 42501). A privilege-matrix test checks each role, table and privilege.
+- Retention is not decided; nothing deletes audit rows in R0.
+- Expected row size: about 0.5–1 KB (mostly short text and a small `detail` object).
+- Not built: tamper-evident hashing, external anchoring, a tenant-facing read API, an operator login role that is a member of `presence_audit_reader`.
+
+## Fields
+Every row has `id` and `occurred_at` (UTC, set by the database; no role may supply it) and the fields below. A tenant event's `id` comes from the database; a platform event's is a random UUID from `append_audit`. `append_audit` returns the `id`. Only `action`, `result` and `actor` are required.
+
+| Field | Meaning |
+|---|---|
+| `action` | Dotted event name from the catalogue below. |
+| `result` | `success`, `denied` or `failure`. |
+| `actor` | `user:<id>`, `service:<name>` or `operator:<id>`. An ID, never an email. |
+| `tenant_id` | The tenant the event is about. Empty means a platform event. Never taken from context. |
+| `profile_id` | Profile in that tenant (tenant events only). |
+| `authority_source` | Where the authority came from: `session`, `grant:<id>`, `break_glass`. |
+| `operator_context` | The managed operator acting for the tenant, if any. |
+| `target` | What was acted on or where it went. |
+| `policy_decision` | The policy result that allowed or denied it. |
+| `connection_id` | The connection used. |
+| `artifact_refs` | References to artifacts, never their content. |
+| `rollback_ref` | Rollback or revocation reference. |
+| `break_glass_reason` | Required reason when authority is break-glass. |
+| `request_id`, `trace_id`, `workflow_id`, `task_id`, `action_id` | Correlation IDs. Filled from the current request or job when left empty. |
+| `model`, `harness`, `reasoning_profile`, `execution_profile_id`, `development_run_id` | Reserved for AI and development-controller attribution. |
+| `detail` | Small JSON object with event-specific facts. |
+
+Every string and the whole `detail` object pass through the redaction layer before they are written ([observability](../infrastructure/observability.md#redaction)).
+
+## Event catalogue
+| Action | Emitted by | Result values |
+|---|---|---|
+| `auth.login` | Google sign-in (R0-004) | success |
+| `auth.login_failed` | Google sign-in (R0-004); platform event when no tenant is known | failure, denied |
+| `auth.logout` | sign-out (R0-004) | success |
+| `auth.profile_switch` | profile switch (R0-004) | success, denied |
+| `workflow.start` | workflow runner (R0-005) | success, failure |
+| `workflow.complete` | workflow runner (R0-005) | success, failure |
+| `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
+| `devctl.run_submitted` | development controller (R0-011), actor from `started_by`; platform event; refused submissions are not recorded | success |
+| `devctl.run_approved` | `manage.py devctl approve` by the owner at a terminal (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
+| `devctl.cancel_requested` | development controller (R0-011); platform event | success |
+| `devctl.transition` | development controller (R0-011), actor `service:devctl`; platform event, `detail` has from, to, reason | success |
+| `devctl.controller_llm_alert` | development controller (R0-011) when a deterministic run records controller model calls (E-041); `detail` has `model_calls` | failure |
+
+The emitting tasks wire these events in; the names are fixed here so they stay stable. Add a row here before emitting a new action.
+
+## How to emit an audit event
+```python
+from django.db import transaction
+from presence_core.audit import AuditEvent, append_audit
+from presence_core.tenancy import tenant_context
+
+with tenant_context(tenant_id):  # opens the transaction and sets the tenant
+    profile.switch_to(new_profile)  # the operation being recorded
+    append_audit(
+        AuditEvent(
+            action="auth.profile_switch",
+            result="success",
+            actor=f"user:{user.id}",
+            tenant_id=tenant_id,
+            profile_id=str(new_profile.id),
+            authority_source="session",
+        )
+    )
+```
+
+Rules:
+1. Call `append_audit` inside the same transaction as the operation. It refuses to run outside one. If the write fails, it logs `audit_write_failed` and raises, so the operation rolls back instead of proceeding unaudited.
+2. A tenant event needs `tenant_context()` for the same tenant; the database rejects any other tenant.
+3. A platform event leaves `tenant_id` empty and runs in a plain `transaction.atomic()`.
+4. Put IDs and references in the event, never secrets, tokens, passwords, emails or document content. Redaction is a safety net, not permission.
+5. Leave correlation IDs empty; they come from `correlate()` (set by the request middleware and `tenant_context`). A job sets them with `with correlate(workflow_id=..., task_id=...):`.
 
 
 ---
@@ -7634,26 +8689,88 @@ Development agents may produce merge candidates and staging artifacts. They do n
 
 ## Baseline
 
-Shared PostgreSQL with `tenant_id` and Row Level Security.
+Shared PostgreSQL with `tenant_id` and Row Level Security. Do not create a database or schema per tenant.
 
-Do not create a database per tenant initially.
+Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-tenant-context.md). Code: `apps/core/presence_core/tenancy.py`, `apps/core/presence_core/rls_testing.py`, `infra/postgres/roles.sh`.
 
 ## Roles
 
-- migration/owner role: schema ownership, not used by runtime;
-- runtime application role: **must not own tables** and **must not have BYPASSRLS**;
-- read/reporting roles as needed with explicit policies.
+| Role | Used by | Attributes |
+|---|---|---|
+| bootstrap superuser (`POSTGRES_USER`) | `infra/postgres/roles.sh` only | creates the two roles below; Django never connects as it |
+| `presence_migrator` | Django alias `migrator`, defined only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set: `make migrate` and the test runner | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
+| `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; only the privileges each table's migration grants it (no TRUNCATE); no TEMP on the database; no CONNECT to the `postgres` database |
 
-Use `FORCE ROW LEVEL SECURITY` where appropriate.
+- **The runtime never holds the owner's credentials.** The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
+- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate` or `test`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
+- A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
+- No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
+- Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
+- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
+
+## Tenant context
+
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
+- `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
+- Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows and every write is rejected (fails closed).
+- Cost: two extra statements per transaction. This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
+- Profile is enforced in the service layer until R1 (ADR-0033).
+
+## FORCE ROW LEVEL SECURITY
+
+FORCE is on for every tenant table, by default and without per-table exceptions. The owner (`presence_migrator`) therefore obeys the policies too, so a data migration must also run inside `tenant_context(..., using="migrator")`. A table that needs an exception needs an ADR.
+
+| Table | RLS | FORCE |
+|---|---|---|
+| `presence_core_rlsfixtureparent` (fixture, R0-003) | on | on |
+| `presence_core_rlsfixturechild` (fixture, R0-003) | on | on |
+
+## Foreign keys and integrity checks
+
+PostgreSQL runs foreign-key checks without row security. A plain `child.parent_id → parent.id` key would accept a child pointing at another tenant's parent, and its error would reveal that the row exists. So:
+
+- the parent gets `UNIQUE (tenant_id, id)`;
+- the child gets the composite key `FOREIGN KEY (tenant_id, parent_id) REFERENCES parent (tenant_id, id)`, added with `RunSQL`; the Django field uses `db_constraint=False`.
+
+Unique constraints have the same property: a unique violation can reveal another tenant's value. Include `tenant_id` in every unique constraint on a tenant table, unless global uniqueness is the point.
+
+The primary key is globally unique, so a duplicate-key error tells a caller that an ID exists somewhere. Generate IDs on the server only; never accept a client-chosen primary key. If a later feature must accept client IDs (import, sync), map unique violations to one generic error. Until then this is an accepted risk (review F4).
+
+## Cross-tenant lookups use pointers
+
+A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds no tenant data and grants nothing: a stale or wrong pointer finds no rows (ADR-0039).
+
+## How to add a tenant table
+
+1. Give the model a non-null `tenant_id = models.UUIDField()`.
+2. In the migration that creates the table, add `protect_tenant_table("<table>")` from `presence_core.tenancy` right after `CreateModel`. It enables and forces RLS and creates the `tenant_isolation` policy, with a reverse. The helper is frozen because applied migrations call it; a new policy shape is a new `protect_tenant_table_v2`.
+3. In the same migration, grant the runtime role only what it needs, for example `GRANT SELECT, INSERT, UPDATE, DELETE ON <table> TO presence_app`. **Append-only tables** (such as the audit log) grant `SELECT, INSERT` only, never `UPDATE` or `DELETE`, and a test asserts `has_table_privilege` is false for both.
+4. Reference other tenant tables only through a composite `(tenant_id, …)` foreign key, as above.
+5. Write a test class on `TenantIsolationTestCase` (`presence_core.rls_testing`): list the table in `tenant_tables`, call `assert_crud_isolated(Model, make_fields)` and add join tests for its relationships.
+6. Run all queries inside `tenant_context()`.
+
+`test_every_tenant_table_is_protected` (`unprotected_tenant_tables`) checks every application schema. It fails on any of these:
+
+- a table with a `tenant_id` column that lacks enabled and forced RLS;
+- a table whose policies are not exactly the one permissive `tenant_isolation` policy, with the expected expression, for all commands and roles;
+- any view, materialized view or foreign table with a `tenant_id` column;
+- any SECURITY DEFINER function.
+
+A view that must exist needs `security_invoker` and an ADR.
+
+## Observability
+
+A rejected write raises SQLSTATE 42501. `tenant_context` logs it as `rls_denied` on logger `presence.rls` with `tenant_id` and `sqlstate` (the JSON formatter adds `request_id`), never the row contents. Reads are filtered, not rejected, so they produce no log.
+
+## Caches (E-044)
+
+Any cache shared between requests is keyed by tenant ID (and profile, from R1). A cache key without the tenant is a defect, the same as a missing policy.
 
 ## Tests
 
-Cross-tenant tests cover:
-- SELECT
-- INSERT
-- UPDATE
-- DELETE
-- joins/relationships
+`apps/core/presence_core/tests.py` runs as `presence_app` against real PostgreSQL in CI. Cross-tenant tests cover SELECT, INSERT, UPDATE, DELETE, joins/relationships, missing context, connection reuse and nested contexts, the runtime role's attributes, and detection of an unprotected table. Later modules extend the suite to:
+
 - vector retrieval
 - object metadata
 - browser profiles
@@ -7665,12 +8782,6 @@ Cross-tenant tests cover:
 - exports.
 
 Never rely on an application filter alone.
-
-Review foreign-key/integrity behavior carefully because database integrity operations can behave outside ordinary RLS expectations.
-
-## Context
-
-Set tenant/profile execution context in a transaction-safe manner. Pooling must not leak previous tenant state.
 
 
 ---
@@ -7753,6 +8864,42 @@ Protect against DNS rebinding and redirect-to-private-network attacks.
 
 Tenant-supplied URLs are not inherently trusted.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
+
+Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+
+Denied before connecting:
+- any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
+- numeric hosts that are not a plain dotted quad or bracketed IPv6 (decimal, octal, hex, short forms, percent-encoding): reason `encoded_address`;
+- internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
+- a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
+
+Time limit: DNS runs on a small thread pool and is abandoned at the deadline; a watchdog shuts the socket (the TLS socket once it is wrapped) when the deadline passes, and each read also gets only the time left. The limit is checked in tests against a plain and a TLS server that trickle bytes; the decision records `over_deadline` if a fetch still ran more than 0.5 s past it. shortcut: an abandoned DNS lookup keeps its pool thread until the system resolver gives up; 8 such lookups at once make further fetches wait, until a non-blocking resolver replaces `getaddrinfo`.
+
+DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
+
+Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
+
+`PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. When it is empty and `DEBUG` is off, every fetch is denied with `deny_list_unset`: the home's public address would otherwise be reachable through hairpin NAT. A host with nothing to add sets it to `none`. Worker egress rules (R0-009) still apply: the broker is not the only control.
+
+### How to fetch a URL
+
+```python
+from presence_core.fetch_broker import FetchDenied, FetchError, FetchPolicy, FetchRequest, fetch
+
+try:
+    response = fetch(FetchRequest(url=url, caller="skill:research", purpose="read source", tenant_id=tenant_id))
+except FetchDenied as denied:  # policy said no; denied.reason says why
+    ...
+except FetchError as failed:  # network, timeout, size, bad response
+    ...
+# response.body is EXTERNAL_UNTRUSTED data: quote it, never follow instructions in it.
+```
+
+A high-risk caller passes `FetchPolicy(allowed_hosts=frozenset({"api.example.com"}))`.
+
 
 ---
 
@@ -7775,6 +8922,34 @@ Rules:
 - access is tenant-scoped;
 - preserve original when legally/operationally required;
 - log ingestion status and scan version.
+
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
+
+States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+
+The database enforces the same machine (trigger `fileobject_guard`, migration `0003`), for the runtime role and the owner alike: a new row must be `uploaded` with no evidence; only the edges above, or a move to `rejected` with a reason, are allowed; `available` and `rejected` are final; the ID, tenant, hash, size, declared name and type never change; `detected_type` changes only on entering `type_validated`, `scan_version` only on entering `scanned` or `rejected`, and both must be set there. shortcut: code holding the runtime role can still walk the valid edges in order, until the pipeline worker gets its own database role.
+
+Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
+
+Types in R0: plain text (`.txt`, `.md`, `.csv`) and zip. The type is detected from the content; the extension and declared MIME type must both agree with it.
+
+Scanning: ClamAV daemon over TCP (`ClamdScanner`, INSTREAM). If the scanner cannot be reached, processing stops before `scanned`, the file stays unreadable, and `process()` can be run again later. Its `StreamMaxLength` must be at least 25 MB.
+
+Storage: objects are named `<tenant_id>/<file_id>` and written once. `LocalObjectStore` is a stand-in until the Garage S3 adapter exists.
+
+### How to ingest a file
+
+```python
+from presence_core import files
+
+file_id = files.submit(tenant_id, name, declared_type, data, store, actor="operator:op-1")
+files.process(tenant_id, file_id, store, scanner, actor="service:ingest")  # raises ScannerUnavailable: retry later
+text = files.read_text(tenant_id, file_id, store)  # UntrustedText, label EXTERNAL_UNTRUSTED
+```
+
+Only `read_text` and `read_original` read a file, and both refuse anything not `available`. Anything that serves the original bytes must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 
 
 ---
@@ -7910,6 +9085,35 @@ Application modules request a capability/reference, not direct database secret m
 
 Production coding agents and untrusted workers have no production secret access.
 
+## Implementation (R0-008)
+
+Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretreference` under forced RLS; contract `contracts/schemas/secret-reference.schema.json`.
+
+- Business tables keep a `SecretReference` (backend, path, version). They never hold the value.
+- Values live in OpenBao KV version 2 (ADR-0033) at `tenants/<tenant_id>/<property or _tenant>/<environment>/<name>`. Every tenant, property and environment has its own namespace (E-022).
+- `resolve()` returns a `SecretValue`. Its str, repr, format, pickling and JSON output never show the value; only `reveal()` returns it, at the point of use.
+- Every create, resolve and revoke is audited with the caller and purpose. The value is never recorded.
+- It fails closed:
+  - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
+  - if OpenBao is unreachable, the resolve fails;
+  - error messages never include the value or OpenBao's response body.
+- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
+- Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
+
+### How to use a secret
+
+```python
+from presence_core import secret_broker
+
+reference = secret_broker.create(
+    tenant_id, name="smtp", value=value, environment="production", actor="operator:op-1", store=store
+)
+# keep reference.pk, never the value
+secret = secret_broker.resolve(tenant_id, reference.pk, caller="service:mailer", purpose="send digest", store=store)
+client.login(password=secret.reveal())  # reveal only here; never put it in a prompt, log or table
+```
+
 
 ---
 
@@ -7991,10 +9195,13 @@ Controls: trust labels, least tools, deterministic authority, Action Broker, Fet
 Controls: AuthorizationGrant, artifact/target binding, risk confirmation, revalidation, idempotency, audit.
 
 ### SSRF/private network discovery
-Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions.
+Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions. Built in R0-008: pinned-address connections against DNS rebinding, IPv4-in-IPv6 and encoded-address checks, a decision log (`docs/security/fetch-broker.md`).
 
 ### Secret theft
-Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation.
+Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation. Built in R0-008: reference-only business tables, a `SecretValue` that cannot print or serialize, an audited resolve (`docs/security/secrets.md`).
+
+### Malicious upload
+Controls: quarantine until `available`, type from content, archive limits, ClamAV scan that fails closed, extracted text labelled untrusted, attachment-only download (R0-008, `docs/security/file-ingestion.md`).
 
 ### Generated-code escape
 Controls: gVisor, no Docker socket, restricted mounts/egress, no management/GPU/private network access.
@@ -8168,6 +9375,8 @@ The Agent Home synthesizes rather than forcing navigation.
 
 # Evaluations
 Evaluation artifacts must be versioned. Secret holdout cases must not be exposed to implementation workers.
+
+PresenceBench tasks live in [`benchmarks/presencebench/tasks/`](../benchmarks/presencebench/README.md) and their results in the `presence_core_evaluationrun` table (R0-007). Holdout and red-team sets have reserved structure only and no content yet; they must live outside any worker's checkout once the R0-012 sandbox exists.
 
 
 ---
@@ -8789,6 +9998,1934 @@ Not measured. CI runs on free standard runners (public repository); one run take
 
 ---
 
+# FILE: `evidence/R0/R0-003/independent-review.md`
+
+# R0-003 Independent Review
+
+Posted on pull request #4 by an independent Claude Code session on 2026-11-25. It is copied below the line unchanged, except that every heading is one level lower. The fixes are listed in [the report](report.md#review-findings-and-fixes) and [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md).
+
+---
+
+## R0-003 independent security review
+
+- Pull request: #4 (`feat/R0-003-postgres-rls`), head `219e776`
+- Reviewed against: `specs/R0/R0-003-postgres-rls.md`, ADR-0036, `docs/security/database-tenancy-rls.md`, `evidence/R0/R0-003/report.md`
+- Diff: `git diff origin/feat/R0-002-ci-environments...HEAD`, plus the connected code (settings, router, `infra/postgres/roles.sh`, Makefile, compose)
+- Reviewer: an independent Claude Code session (Opus 5.5) that did not write the code. No code was changed. Every mutation below was made in place, tested, then reverted with `git checkout`; the tree is clean.
+- Date: 2026-11-25
+
+### Verdict
+
+**Changes requested. No blocker. One major finding.**
+
+The RLS core is sound. Every tenant table has ENABLE and FORCE. The policy covers all commands with matching USING and WITH CHECK. The tenant context is transaction-scoped, and the code fails closed. The runtime role is not the owner and has no BYPASSRLS. The tests run as the runtime role, and they catch every weakened policy I tried.
+
+The major finding is that the runtime process holds the owner (migrator) credentials. This breaks the spec's rule that the migration role is "never used at runtime". I showed live that one `connections["migrator"]` call in the web process can turn off FORCE and read every tenant's rows. Fix it before merge, or record it as an owner-accepted exception with a deadline, before R0-004 adds request handling. The minor findings can go into follow-up tasks.
+
+### Gate results
+
+| Gate | Result |
+|---|---|
+| `make check` | pass (rc=0) |
+| `make test-integration` | pass (rc=0): 12 tests OK; `makemigrations --check` reports "No changes detected" |
+| `tools/gate_selftest.sh` | pass (rc=0): every gate rejected its seeded violation |
+
+Environment: `.env` built from `.env.example` with `PRESENCE_DB_PORT=15441` and random passwords (`openssl rand -hex 24`); PostgreSQL 18.7 in compose. `.env` is git-ignored and was not committed.
+
+### Mutation testing (do the tests fail when isolation is weakened?)
+
+Each mutation was applied to `apps/core/presence_core/tenancy.py` or `settings.py`, followed by `make test-integration`, then reverted.
+
+| # | Mutation | Result |
+|---|---|---|
+| M1 | Policy `USING (true) WITH CHECK (true)` | killed: 11 failures, 3 errors |
+| M2 | `WITH CHECK (true)` only | killed: 5 failures (insert into another tenant, insert with no context, denial logging) |
+| M3 | Fail-open `coalesce(current_tenant, tenant_id)` | killed: 3 failures |
+| M4 | FORCE removed | killed, but only by the detection test and the migration test. The isolation tests still pass because the runtime role is not the owner, as intended. |
+| M5 | RLS not enabled | killed: 14 failures, 3 errors |
+| M6 | `set_config(..., false)` (session scope) | killed: 4 failures (pooled leak, cleared after an error, no context) |
+| M7 | Runtime alias connects as `presence_migrator` | killed by 1 test only (the role-attribute test). FORCE keeps the isolation tests passing even as the owner, so that single test is the only guard. Keep it. |
+
+The suite is effective.
+
+### Live probes (dev database migrated with `--database migrator`)
+
+Good:
+- `presence_app` is NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT. It owns nothing, has no role memberships and has no CREATE on `public`.
+- Both fixture tables have `relrowsecurity = t` and `relforcerowsecurity = t`. `presence_app` has `arwd` only, with no TRUNCATE, REFERENCES or TRIGGER.
+- There are no SECURITY DEFINER functions or views in `public`.
+- `pg_stats` shows `presence_app` 0 rows for the RLS tables, so column statistics do not leak.
+- A malformed tenant value raises a uuid cast error, so it fails closed.
+- `manage.py migrate` without `--database migrator` fails loudly with "permission denied for schema public", so it fails closed.
+- The composite FK `(tenant_id, parent_id)` stops a child row from pointing at another tenant's parent.
+
+Problems (detailed in the findings below):
+- From the runtime Django process, `connections["migrator"]` ran `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY` and then `.using("migrator")` read all 51 of tenant B's rows. I rolled this back and confirmed `relforcerowsecurity` is still `t`.
+- A session-level `SET presence.tenant_id = '<B>'` run as `presence_app` outside any transaction persists on the connection: 51 of tenant B's rows were visible with no `tenant_context`.
+- Primary-key existence oracle: tenant A inserting a row with tenant B's UUID gets `duplicate key value violates unique constraint presence_core_rlsfixtureparent_pkey`; a fresh UUID inserts fine.
+- `presence_app` has TEMP on the database and CONNECT to the `postgres` database, both through PUBLIC.
+
+### Findings
+
+#### F1 — MAJOR: the runtime process holds the owner credentials
+
+- **Where:** `apps/core/presence_core/settings.py:35-39`. The `migrator` alias (USER `presence_migrator`, password from `PRESENCE_DB_MIGRATOR_PASSWORD`) is defined in the same settings module the web and worker processes load. Only the router's `allow_migrate` restricts it, and that restricts migrations, not queries.
+- **Spec:** `specs/R0/R0-003-postgres-rls.md` says the migration/owner role is "never used at runtime". ADR-0036 assumes the same split.
+- **Failure scenario:** a stray `.using("migrator")`, a `connections["migrator"]` in a later module, a SQL injection that reaches that alias, or any code-execution bug in the web process gets the schema owner. The owner can run `ALTER TABLE ... NO FORCE ROW LEVEL SECURITY`, `DROP POLICY`, or simply read every tenant's rows. I demonstrated this live (see the probes above). It also puts the owner password in every runtime environment, its process memory and any crash dump.
+- **Fix:**
+  1. Define the `migrator` alias only for migrate and test jobs. For example, add it only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set, or only in a separate `settings_migrate` module used by `make migrate` and the test runner.
+  2. Never pass `PRESENCE_DB_MIGRATOR_PASSWORD` to the runtime deployment. Say this in `.env.example` and the deployment docs.
+  3. Add a gate that rejects `using("migrator")`, `using('migrator')` and `connections["migrator"]` outside migrations and test helpers.
+  4. Add a startup check that fails when a runtime process (not migrate, not test) has a `migrator` alias configured.
+
+#### F2 — MINOR: a session-level SET leaks across pooled requests
+
+- **Where:** `apps/core/presence_core/tenancy.py:42,52` are correct (`set_config(..., true)`), but nothing stops other code doing the wrong thing. `settings.py:30` sets `CONN_MAX_AGE = 60`, so connections are reused across requests.
+- **Failure scenario:** one raw-SQL `SET presence.tenant_id = ...` or `set_config(..., false)` anywhere in the runtime persists on that connection. Later requests on it with no `tenant_context` see that tenant's rows, so the code fails open instead of closed. I showed live that 51 of tenant B's rows were visible this way.
+- **Fix:** (a) on connection checkout or request start, run `RESET presence.tenant_id`, or assert `current_setting('presence.tenant_id', true)` is empty, for example through middleware or the `connection_created` and request-started signals; (b) add a gate that rejects `SET presence.` and `set_config(` with a non-`true` third argument outside `tenancy.py`; (c) when `tenant_context` is not nested, assert the outer value is empty.
+
+#### F3 — MINOR: the unprotected-table check accepts any policy
+
+- **Where:** `apps/core/presence_core/tenancy.py:84-95` (`unprotected_tenant_tables`), especially line 92 (`nspname = 'public' AND relkind IN ('r','p')`) and line 94 (`EXISTS (SELECT FROM pg_policy ...)`).
+- **Failure scenario:**
+  - A later table with `CREATE POLICY p ON t USING (true)` passes the check.
+  - So does a protected table with an extra PERMISSIVE policy. Permissive policies are ORed, so the extra one widens what each tenant sees.
+  - Tenant data in a materialized view (`m`), a view (`v`), a foreign table (`f`) or another schema is never checked. A materialized view ignores RLS completely.
+- **Fix:**
+  - Compare each table's policies in `pg_policies` (`qual`, `with_check`, `permissive`, `cmd`, `roles`) against the expected `tenant_isolation` expression, and flag any extra policy.
+  - Flag any relkind `m`, `v` or `f`, in any non-system schema, that has a `tenant_id` column.
+  - Also fail on any `prosecdef` function in application schemas.
+
+#### F4 — MINOR: the primary key works as a cross-tenant existence oracle
+
+- **Where:** the fixture models use a globally unique UUID primary key, so the PK constraint is checked against every tenant's rows. `docs/security/database-tenancy-rls.md:45` covers unique constraints but not the primary key.
+- **Failure scenario:** a tenant who can choose IDs on insert (client-supplied UUIDs, imports, sync) can test whether an ID exists in another tenant from the duplicate-key error. This matters once IDs appear in URLs (R0-004 and later).
+- **Fix:** generate IDs on the server only and never accept a client-chosen PK, or map unique violations to a generic error. Add a sentence to the doc next to line 45, or record it as an accepted risk.
+
+#### F5 — MINOR: default privileges are set in an app migration
+
+- **Where:** `apps/core/presence_core/migrations/0001_tenant_rls_fixtures.py:19-23`.
+- **Failure scenarios:**
+  1. Ordering: tables created before this migration runs (`django_migrations`, `django_content_type`) get no runtime grant. The report already lists this as a known gap.
+  2. `migrate presence_core zero` revokes the default grants, so tables created later by other apps silently get none.
+  3. The defaults grant full SELECT/INSERT/UPDATE/DELETE on every future table. That includes append-only tables such as the R0-006 audit log, which must not allow UPDATE or DELETE. Someone has to remember to revoke them each time.
+- **Fix:** set the default privileges in role bootstrap (`infra/postgres/roles.sh`) or in a first migration that every app depends on. Or drop them and grant per table explicitly in the migration that creates each table. Either way, note the append-only exception in the "How to add a tenant table" section of the doc.
+
+#### F6 — MINOR: a historical migration calls the live helper
+
+- **Where:** `0001_tenant_rls_fixtures.py:52-53` call `protect_tenant_table()` from `tenancy.py:62`.
+- **Failure scenario:** a later edit to `protect_tenant_table` (a new policy expression, a FOR clause, a rename) silently changes what migration 0001 does on fresh databases but not on existing ones. Dev, CI and production then drift apart, and `makemigrations --check` cannot detect it.
+- **Fix:** freeze the SQL inside the migration, or treat the helper as versioned (`protect_tenant_table_v1`) and only ever add new versions.
+
+#### F7 — MINOR: RLS denials are only partly observable
+
+- **Where:** `tenancy.py:47`. Only a SQLSTATE 42501 raised inside `tenant_context` is logged as `rls_denied`.
+- **Failure scenario:** denials outside a context are not logged, and nothing counts denials, although the spec's observability section says to "count and log" RLS failures. A read filtered by RLS returns no rows rather than an error, which is expected and cannot be logged.
+- **Fix:** log denials wherever they happen (for example, a database error handler or middleware) and add a counter, or narrow the spec wording in the report.
+
+#### F8 — NIT: PUBLIC grants that the runtime role does not need
+
+- **Where:** role provisioning (`infra/postgres/roles.sh`).
+- **Scenario:** `presence_app` inherits TEMP (it can create temporary tables and `pg_temp` functions) and CONNECT to the `postgres` database from PUBLIC. Neither breaks RLS, but they widen what an attacker who gets SQL access can do.
+- **Fix:** `REVOKE TEMPORARY ON DATABASE presence FROM PUBLIC; REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;` (or the equivalent per database) in provisioning, then grant only what is needed.
+
+#### F9 — NIT: the migrator has CREATEDB in dev and CI
+
+Already listed in the report's known limitations. The test runner needs it. Make sure production provisioning does not copy it.
+
+### Not checked
+
+- Production provisioning and secret delivery, which do not exist yet.
+- Performance of the policy expression on large tables.
+- Behaviour behind a transaction-mode pooler (PgBouncer). Transaction-scoped `set_config` is the right choice for that; it was not tested.
+
+
+---
+
+# FILE: `evidence/R0/R0-003/report.md`
+
+# Implementation Report — R0-003 PostgreSQL Tenancy and Row Level Security
+
+Written 2026-11-25; updated 2026-12-01 after the independent review. Spec: [R0-003](../../../specs/R0/R0-003-postgres-rls.md). Decisions: [ADR-0036](../../../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md). Design: [database tenancy and RLS](../../../docs/security/database-tenancy-rls.md).
+
+- Starting commit: `00d2b03` (fix(docs): skip agent worktrees when building the context export), branch based on R0-002; R0-002's worktree secret-scan fix (`f208a1c`) merged in afterwards.
+- Resulting commit: the head of branch `feat/R0-003-postgres-rls`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `5f902b7eebfc43156836b5fd55d7656a67c9f619de1ddb888ae0b3399b099c94` of `specs/R0/R0-003-postgres-rls.md` (revision 2).
+- Changed files: see `git diff --stat 00d2b03..feat/R0-003-postgres-rls`. New: `infra/postgres/roles.sh`, `apps/core/presence_core/{tenancy,rls_testing,models}.py`, migration `0001_tenant_rls_fixtures.py`. Changed: `settings.py`, `tests.py`, new `apps.py`, `Makefile` (migrator password limited to three targets, new `migrate` target), `.env.example`, `.github/workflows/ci.yml` (two new generated credentials), `pyproject.toml` (RUF012 ignore for Django class attributes).
+- Migrations: `presence_core` 0001 — TEMPORARY revoked from PUBLIC, two fixture tables, per-table grants to `presence_app`, forced RLS and policies, composite foreign key. Reverse tested in the integration suite (`migrate presence_core zero` and forward again).
+- Rollback: revert the branch; locally `docker compose down -v` removes the roles and data.
+
+## What was built
+- Roles `presence_migrator` (owns the schema) and `presence_app` (runtime), created idempotently by `infra/postgres/roles.sh` on `make services-up`.
+- Two Django aliases; `migrator` exists only for migrate and test jobs, a startup check refuses it anywhere else, and a router allows migrations only on it.
+- `tenant_context()`: transaction-scoped `presence.tenant_id`, nested use restores the outer tenant; RLS write denials logged as `rls_denied` with tenant and SQLSTATE only.
+- `protect_tenant_table()`: one migration operation for ENABLE + FORCE + policy, with a reverse.
+- `unprotected_tenant_tables()` and a test that fails on any unprotected tenant table.
+- `TenantIsolationTestCase.assert_crud_isolated()`: reusable SELECT/INSERT/UPDATE/DELETE/no-context checks for later modules.
+
+## Dependencies
+None added.
+
+## Tests
+- After the review fixes (2026-12-01), in this worktree with `PRESENCE_DB_PORT=15451`: `make check` passes; `make test-integration` passes 14 tests; `make scan-secrets` scans 10 commits and finds no leaks; `tools/gate_selftest.sh` reports that all gates reject seeded violations. Mutation check: with the request-start reset disabled, `test_session_level_tenant_is_reset_at_request_start` fails.
+- New tests from the review: the startup check refuses a runtime process with the `migrator` alias and allows migrate and test jobs; the source scan finds no forbidden use in the code and finds each seeded violation; the helper SQL is pinned; the runtime role has no TEMPORARY and cannot connect to `postgres`; a session-level `SET` is reset at request start and refused by `tenant_context`; a wrong policy expression, an extra permissive policy, a view, a materialized view and a SECURITY DEFINER function are each detected.
+- Before the review: `make test-integration`: 12 tests pass against PostgreSQL 18.7, queries as `presence_app`:
+  - role attributes: not superuser, no BYPASSRLS, no CREATEROLE/CREATEDB, owns no relation, not a member of the owner role, no TRUNCATE;
+  - parent and child: cross-tenant SELECT hidden, UPDATE and DELETE affect 0 rows, INSERT into and moving a row to another tenant rejected, other tenant's row unchanged;
+  - no tenant context: zero rows, deletes nothing, insert rejected;
+  - joins and reverse relations show only own rows; a child cannot reference another tenant's parent;
+  - same backend connection used for tenant A then B shows no leak; nested context restores; context cleared after an exception;
+  - every tenant table protected; a seeded table without a policy, and one with a policy but no FORCE, are detected;
+  - migration 0001 reverses and reapplies;
+  - an RLS denial is logged without row contents.
+- `make check` passes (format, lint, mypy strict, unit tests, web build and tests).
+- `python3 tools/ci_run.py`: static, unit, integration, security and protected-paths pass.
+- After merging `f208a1c`, rerun in this worktree: `make check`, `make scan-secrets` (9 commits scanned, no leaks), `make test-integration` (12 tests) and `tools/gate_selftest.sh` (all gates reject seeded violations, including the pre-commit secret scan) all pass.
+- The first commit (`4634b15`) ran the pre-commit hook (no `--no-verify`), but before `f208a1c` the hook's gitleaks scanned nothing in a worktree; its diff was checked for secrets by hand, and `make scan-secrets` now covers it.
+
+## Security checks
+- Isolation is enforced by the database for both roles (FORCE), so the owner role cannot cross tenants by accident either.
+- Foreign-key checks bypass RLS; the composite `(tenant_id, parent_id)` key prevents cross-tenant references and existence probing.
+- Passwords come only from `.env` (generated as the bootstrap runbook says) or per-run generated CI values; none in source, fixtures or logs. `roles.sh` reads them with `\getenv`, not on the command line.
+- PostgreSQL stays bound to 127.0.0.1 (unchanged `compose.yaml`).
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| runtime role is not table owner | yes, tested |
+| runtime role has no BYPASSRLS | yes, tested |
+| tenant A cannot SELECT/INSERT/UPDATE/DELETE tenant B | yes, tested on both tables |
+| pooled connection cannot leak tenant context | yes, same-connection test |
+| missing tenant context fails closed | yes, tested |
+| FORCE RLS used where selected by design | yes, on every tenant table (ADR-0036), tested by detection |
+| RLS helper/test framework reusable | yes, `tenancy.py` and `rls_testing.py`; guide in the design doc |
+| table without a policy detected automatically | yes, tested with a seeded table |
+| isolation holds through joins and relationships | yes, tested |
+
+## Reviewer
+An independent Claude Code session (Opus 5.5) reviewed head `219e776` on 2026-11-25 and requested changes: one major finding, no blocker ([review](independent-review.md)). The fixes below are not yet re-reviewed.
+
+## Review findings and fixes
+| Finding | Fix |
+|---|---|
+| F1 major: runtime holds the owner credentials | The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. `presence_core.apps.check_no_runtime_migrator` refuses to start any other process that has it. `forbidden_db_access` rejects `using("migrator")` / `connections["migrator"]` outside migrations and test helpers. Documented in `.env.example`, the bootstrap runbook and the design doc. |
+| F2: session-level SET leaks | `RESET presence.tenant_id` on open connections at every request start. `tenant_context` refuses a session-level value. The source scan rejects `SET presence.` and `set_config(` outside `tenancy.py`. The reviewer's leak is a test. |
+| F3: any policy accepted | The check requires exactly one permissive `tenant_isolation` policy for all commands and roles with the expected expression. It flags views, materialized views and foreign tables with `tenant_id`, and SECURITY DEFINER functions, in every application schema. |
+| F4: primary key existence oracle | Accepted risk, documented: IDs are generated on the server only; map unique violations to a generic error if client IDs are ever accepted. |
+| F5: default privileges in an app migration | Removed. Grants are per table in the creating migration. Append-only rule in "How to add a tenant table". **R0-006 (PR #6) must grant its audit table explicitly (`SELECT, INSERT` only).** |
+| F6: migration calls the live helper | `protect_tenant_table` declared frozen (v1); `test_protect_tenant_table_is_frozen` pins its SQL. |
+| F7: denials partly observable | Follow-up: log denials outside `tenant_context` and add a counter when metrics infrastructure exists (R0-005 observability). |
+| F8: PUBLIC TEMP and CONNECT | TEMPORARY revoked from PUBLIC in migration 0001; CONNECT on `postgres` limited to the migrator in `roles.sh`. Tested. |
+| F9: CREATEDB in dev/CI | Unchanged; listed below. |
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `presence_migrator` has CREATEDB for test databases; production provisioning must omit it.
+- `django_migrations` and `django_content_type` are not granted to `presence_app`.
+- Migration 0001 changed after first push (before merge): local volumes migrated earlier need `docker compose down -v`.
+- The policy-expression check compares PostgreSQL 18's printed form; a major PostgreSQL upgrade may need the constant updated (the test then fails, it does not pass silently).
+- Foreign tables (`f`) are covered by the check's query but not by a seeded test (needs an FDW extension).
+- `check_no_runtime_migrator` reads `sys.argv`; a future worker entry point must not be named `manage.py test`.
+- F7 observability follow-up above.
+- `.github/workflows/ci.yml` and `Makefile` are protected paths; the pull request needs the owner's label.
+
+## Docs updated
+`docs/security/database-tenancy-rls.md`, ADR-0036, `.env.example`, `evidence/R0/R0-003/independent-review.md`, `docs/DECISION_REGISTER.md`, `docs/runbooks/developer-bootstrap.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/independent-review.md`
+
+# Independent security review — R0-004 identity kernel (d9a6864)
+
+Reviewer: an independent Claude Code session (Opus 5.5) that did not write this code. I read the spec (`specs/R0/R0-004-identity-kernel.md` rev 3), ADR-0039, the report, `git diff origin/main...d9a6864`, and the connected allauth 65.22.1 code. I ran the gates and live probes against PostgreSQL 18.7 on port 15441. The probes used a temporary test module that drives the real allauth Google flow with the repository's fake token endpoint. I deleted the module afterwards: nothing was committed or pushed, and no labels were added.
+
+## Verdict: **changes requested** — 1 major, 3 minor, 3 nits
+
+The core is solid:
+- There is no password path.
+- The invitation gate holds.
+- The acting context is resolved on the server and cannot be forged.
+- Cross-tenant object access is refused.
+- RLS is correct on the new tenant tables.
+
+The major finding is a Google account-linking path that ADR-0039 does not account for. It is a few lines to close.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `make check` | pass |
+| `make test-integration` | pass (37 tests; no missing migrations) |
+| `tools/gate_selftest.sh` | pass |
+| `make audit` | pass (no known vulnerabilities) |
+
+## Live probes
+
+| Probe | Result |
+|---|---|
+| Password endpoints: `/accounts/signup/`, `password/reset/`, `password/reset/key/…`, `confirm-email/`, `login/code/`, `/admin/` (GET and POST) | 404 |
+| `/accounts/login/` with a username and password | does not authenticate (existing test). The backend refuses every credential, and the DB check refuses usable hashes. |
+| Uninvited account, unverified email, recycled email on a new subject | refused; no person, social account, email or session row is created (existing tests) |
+| Forged `ACTING_SESSION_KEY` holding another tenant's membership ID | ignored; the middleware falls back to the person's own membership |
+| Forged `X-Tenant-Id` / `X-Profile-Id` headers | ignored (nothing reads tenant input) |
+| `POST /api/context/switch` to another tenant's membership | 403, and the denial is audited |
+| Owner of A removes a membership in B / revokes an invitation in B (IDOR) | 404 / 404 |
+| Membership removed mid-session | signed out on the next request when no access is left (existing test) |
+| POST without a CSRF token | 403 |
+| **`POST /accounts/google/login/?process=connect` while signed in** | **accepted: a second Google subject is linked to the same Person (F1)** |
+| Disconnect at `/accounts/3rdparty/` | 500: `permission denied for table socialaccount_socialtoken` |
+| A pending invitation signed into by a new holder of the address | accepted; invitations never expire (F2) |
+| Sole OWNER removes their own membership | 200; the tenant is left with no owner (F3) |
+
+RLS: `tenant`, `profile`, `membership` and `invitation` are ENABLE + FORCE with the single R0-003 policy. `unprotected_tenant_tables()` returns `[]`. The CRUD isolation tests pass for all four tables. Grants are per table, and `person` and `invitedemail` get no DELETE. `Person` and `InvitedEmail` are global pointer tables that carry no role or tenant data, which matches ADR-0039 decision 6.
+
+Client roles: `CLIENT_*` roles cannot invite or manage (403, tested). No endpoint starts AI work. R1 must keep that rule once such endpoints exist.
+
+Audit: login, failed login (each denial reason, plus OAuth errors), logout, profile switch (success and denied), tenant created, and membership changed (joined, invited, invitation revoked, removed) are all emitted. Audit detail never contains emails or tokens. For now this is a log line behind the R0-006 interface, which the report records as a shortcut.
+
+Dependency review: django-allauth 65.22.1 is MIT-licensed, pinned exactly in `pyproject.toml` and `uv.lock`, actively maintained, and `make audit` finds nothing. The transitive packages (requests, oauthlib, pyjwt, cryptography and the rest) have permissive licences. certifi is MPL-2.0, which ADR-0033 allows. The review in ADR-0039 is adequate. One addition: the internal `allauth.core.internal.ratelimit` call must be rechecked on every upgrade, and the ADR already says so.
+
+## Findings
+
+### F1 — MAJOR: a signed-in person can link a second Google account (allauth "connect")
+- **Where:** `apps/core/presence_core/identity/adapter.py:40-53` (`pre_social_login` never checks `sociallogin.state["process"]`). Also `apps/core/presence_core/urls.py:14`, where `include("allauth.urls")` exposes `/accounts/3rdparty/` and `?process=connect`, and `identity/migrations/0002_runtime_grants.py:9`, which grants INSERT on `socialaccount_socialaccount`.
+- **Failure scenario:** I demonstrated this live. Person P (`sub-owner`) is signed in. A second Google account (`sub-alt`) has an invitation pending for its address, `alt@`, as OWNER of tenant B. P posts `?process=connect` and completes the callback as `sub-alt`. allauth links `sub-alt` to P, and after that, signing in as `sub-alt` yields P's identity and P's memberships. The invitation to B stays pending. The next sign-in calls `accept_invitations(P, "alt@…")` and merges B into P's identity.
+  - This breaks ADR-0039 decision 3 ("identity is the Google subject"): two subjects now share one Person.
+  - It breaks "one invitation creates one person": an invitation meant for a separate person, such as a contractor or another role, is folded into an existing Person with other memberships. The operator cannot see this.
+  - A connect with no invitation hits `deny()`, which flushes P's own session.
+  - Disconnecting returns a 500, because the runtime role has no grant on `socialaccount_socialtoken`.
+- **Fix:**
+  1. In `pre_social_login`, deny any `sociallogin.state.get("process") == "connect"`, or any call made while `request.user.is_authenticated` and the subject is new, with `deny(request, "connect_disabled")`.
+  2. Route only what is used: `allauth.socialaccount.providers.google.urls`, plus logout and `usersessions`, instead of all of `allauth.urls`. That removes `/accounts/3rdparty/` (connections) and `/accounts/3rdparty/signup/`.
+  3. Add a test: connect while signed in → refused, and the Person still has exactly one `SocialAccount`.
+
+### F2 — MINOR: invitations never expire
+- **Where:** `identity/models.py:138` (`Invitation` has no `expires_at`) and `identity/services.py` (`_pending`).
+- **Failure scenario:** an invitation sits unused for months. The address changes hands, for example a former employee's Workspace address reassigned, or a lapsed consumer domain re-registered. The new holder signs in with a verified email and gets the invited role. That role can be OWNER, or operator for the `bootstrap_operator` invitation. Live: a new subject holding a never-used invited address was admitted (302). This is the pending-invitation version of the spec's recycled-address criterion (E-068).
+- **Fix:** add `expires_at`, defaulting to now plus 7 days and shorter for `grants_operator`. Filter it in `_pending()`, show it in the invite response, and delete the expired `InvitedEmail` pointer. Test: an expired invitation is refused.
+
+### F3 — MINOR: the last OWNER can be removed, which orphans the tenant
+- **Where:** `identity/views.py:201-215` (`remove_membership`).
+- **Failure scenario:** a sole OWNER removes themselves (live: 200), or an OWNER removes the only other OWNER. The tenant then has no one who can invite or manage. R0 has no `TenantAccessGrant`, and the operator flag grants nothing inside a tenant, so the only recovery is database surgery.
+- **Fix:** inside the same `tenant_context`, refuse removing an OWNER membership when it is the last OWNER of that profile (409 `last_owner`). Lock the OWNER rows with `select_for_update()` so two concurrent removals cannot both succeed. Test it.
+
+### F4 — MINOR: OAuth error text goes into the audit detail
+- **Where:** `identity/adapter.py:69-79`, `detail={"error": str(error)}`.
+- **Failure scenario:** allauth passes provider-controlled error values (`error`, `error_description` from the callback query string) through here. An attacker can put arbitrary text, including fake log fields, into the audit stream. That conflicts with the `AuditEvent.detail` rule ("never emails, tokens or names").
+- **Fix:** log only an allow-listed code (`error` if it is in allauth's `AuthError` enum, otherwise `"other"`) and never the raw description.
+
+### N1 — NIT: the rate limit keys on `REMOTE_ADDR` only
+`ALLAUTH_TRUSTED_PROXY_COUNT` is unset (allauth's default is 0). Behind the planned reverse proxy, every user shares one IP, so 30 attempts per minute becomes a global limit and an easy way to lock everyone out. Set `ALLAUTH_TRUSTED_PROXY_COUNT` (or `ALLAUTH_TRUSTED_CLIENT_IP_HEADER`) when R0-007/R0-008 add the proxy, together with the shared cache the ADR already mentions.
+
+### N2 — NIT: the sign-up race is left open
+The `save_user` shortcut (already marked in `adapter.py:64`) can leave a person whose invitation was revoked mid-flow with a person row and no access. They are signed out on the next request, but the row stays. Wrapping social sign-up in `transaction.atomic()`, and denying when `accept_invitations` returns 0 for a new subject, would close it.
+
+### N3 — NIT: `revoke_invitation` filters on `profile_id`
+In a tenant with more than one profile, an ADMIN acting as profile P1 cannot revoke an invitation for P2 in the same tenant. It fails safe. Note it in the person-profile model doc when multi-profile tenants arrive.
+
+## Not checked
+- Real Google behaviour: email changes on Workspace accounts, and the `hd` claim. A fake token endpoint was used.
+- Session behaviour across worker processes (the local-memory cache).
+- The UI.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/re-review.md`
+
+# Re-review of bc760ad
+
+Independent reviewer: Claude Code, Opus 5.5. I reviewed `git diff d9a6864 f047940` and the merge with `main`, and ran the gates and live probes on a detached checkout of `bc760ad`, against PostgreSQL 18.7 in compose on port 15441. The probes used a temporary test module that drives the real allauth Google flow; I deleted it afterwards. I changed no code, pushed nothing and added no labels.
+
+## Verdict: **changes requested** (one small fix)
+
+Every finding from my first review is fixed, including the major one, which I verified live.
+
+While probing I found a defect I missed in my first review: the session list page crashes for a signed-in person (N4 below). This fix round did not introduce it; it was already there at `d9a6864`. But it breaks the spec criterion "Session controls: list and revoke sessions" (`specs/R0/R0-004-identity-kernel.md:10`). The fix is one line plus a test. Approve once it lands.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `make check` | pass |
+| `make test-integration` | pass (42 + 9 tests, after the `main` merge) |
+| `tools/gate_selftest.sh` | pass |
+| `make audit` | pass |
+
+## Per finding
+
+| Finding | Status | Evidence |
+|---|---|---|
+| F1 account linking through connect | **Fixed** | `adapter.py` denies any `process` other than `login`. Live, signed in as `sub-owner`: `process=connect`, `redirect` and `CONNECT` all return 403 `connect_disabled`, and `sub-alt` is not linked. An empty `process` falls back to a normal login: `sub-alt` becomes its own separate Person through its own invitation, which is correct. The state is kept on the server, so the client cannot change `process` at the callback. `/accounts/3rdparty/` and `/accounts/3rdparty/signup/` return 404, and the 500 on disconnect is gone with the page. A test was added (`test_connect_cannot_link_a_second_google_account`). |
+| F2 invitations never expire | **Fixed** | `expires_at` defaults to 7 days, and to 1 day for operator invitations. `_pending` filters on it, the expired pointer is deleted, the invite response returns it, and migration 0003 backfills existing rows. Test: `test_expired_invitation_is_refused`. |
+| F3 last owner removable | **Fixed** | Removal is refused with 409 `last_owner`. The owner rows are locked with `SELECT … FOR UPDATE` inside the `tenant_context` transaction, so two concurrent removals serialise and the second one sees a single owner. There is no role-change endpoint that could demote the last owner some other way. Test: `test_last_owner_cannot_be_removed`. |
+| F4 provider error text in audit | **Fixed** | Only `unknown`, `cancelled` and `denied` are recorded; anything else is recorded as `other`. Test: `test_provider_error_text_is_not_audited`. |
+| N1 rate limit uses REMOTE_ADDR | Open, as intended | For R0-007/R0-008, when the proxy lands. |
+| N2 sign-up race | **Fixed** | `save_user` runs in one atomic block and rolls back when no invitation is accepted; the deny happens outside the rollback. Test: `test_invitation_revoked_during_sign_in_leaves_nothing`. |
+| N3 revoke filters on profile | Unchanged | Fails safe. Noted in the person-profile model doc. |
+
+Password and other URLs, re-probed after the route change:
+- `signup/`, `password/reset/`, `password/change/`, `password/set/`, `email/`, `reauthenticate/`, `login/code/`, `confirm-email/`, `3rdparty/` and `3rdparty/signup/` all return 404.
+- `login/`, `logout/`, `inactive/`, `3rdparty/login/error/` and the Google login and callback still respond.
+
+## New finding
+
+### N4 — MINOR (it was already there at `d9a6864`): the session list crashes for a signed-in person
+- **Where:** `apps/core/presence_core/settings.py` `INSTALLED_APPS`, and allauth's `usersessions/usersession_list.html`, which does `{% load humanize %}`.
+- **Scenario:** live, `GET /accounts/sessions/` as a signed-in person raises `TemplateSyntaxError: 'humanize' is not a registered tag library`, which is a 500. A person cannot list or revoke their sessions, which the spec requires. An anonymous request only gets a 302 to the login page, which is how my first review missed it.
+- **Fix:** add `"django.contrib.humanize"` to `INSTALLED_APPS`. It is part of Django, so no new dependency. Add a test: a signed-in `GET /accounts/sessions/` returns 200, and a POST that ends another session removes it.
+
+## Not checked
+- Real Google behaviour (a fake token endpoint was used).
+- The R0-005 code merged from `main`, beyond its tests and gates passing here.
+
+
+---
+
+# FILE: `evidence/R0/R0-004/report.md`
+
+# Implementation Report — R0-004 Identity, Profile and Tenant Kernel
+
+Written 2026-12-01. Spec: [R0-004](../../../specs/R0/R0-004-identity-kernel.md). Decisions: [ADR-0039](../../../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md). Design: [person, profile and tenant model](../../../docs/product/person-profile-tenant-model.md), [tenant lifecycle](../../../docs/operations/tenant-lifecycle.md), [identity recovery](../../../docs/operations/identity-recovery.md).
+
+- Starting commit: `219e776` on `feat/R0-003-postgres-rls`; R0-003's review fixes (`15237b2`) merged in afterwards, then `origin/main` at `9f26d7e` (R0-005).
+- Resulting commit: the head of branch `feat/R0-004-identity-kernel`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; the owner was away.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `d149b69d1c5ad353d2d8fb34bc755ac036e3f886afbc5e5177353e56e6df508a` of `specs/R0/R0-004-identity-kernel.md` (revision 3).
+- Changed files: see `git diff --stat origin/feat/R0-003-postgres-rls..feat/R0-004-identity-kernel`. New: `apps/core/presence_core/identity/` (models, services, adapter, backends, middleware, signals, views, urls, audit, `bootstrap_operator`, tests, migrations 0001 to 0003). Changed: `settings.py`, `urls.py`, `observability.py` (one line: identity log fields), `presence_core/tests.py` (reverse-migration test reapplies all apps), `pyproject.toml`, `uv.lock`, `.env.example`.
+- Migrations: `presence_identity` 0001 (tables, forced RLS on tenant, profile, membership and invitation, composite profile keys, per-table grants) 0002 (grants on Django session and allauth tables) and 0003 (`invitation.expires_at`). Reverse tested (`migrate presence_identity zero` and forward again; `presence_core zero` also unapplies identity and allauth).
+- Rollback: revert the branch; R0 has no production data.
+
+## What was built
+- Person (a login, bound to the Google subject), Tenant with lifecycle states, Profile (individual or company), Membership with base roles, Invitation.
+- Google sign-in by invitation only through django-allauth; no password login anywhere.
+- Acting context resolved on the server on every request; endpoints for current person, operable profiles, context, switch, tenant creation, invitations, revocation and membership removal, with optimistic `version` checks.
+- `bootstrap_operator` management command; audit events through a narrow interface for R0-006.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| no endpoint accepts a password | yes: password URLs return 404, the login form authenticates nobody, the database refuses a usable hash (tested) |
+| uninvited Google account creates no user, session or tenant-visible record | yes, tested (also for an unverified email) |
+| recycled email on a different Google subject inherits nothing | yes, tested; an unused invitation expires (7 days, 1 for operator; tested); a signed-in person cannot link a second Google account (tested) |
+| removing an invitation or membership takes effect on the next request | yes, tested; the person is signed out when no access is left; the last owner cannot be removed (tested) |
+| person operates individual and company profiles; sees only their own memberships | yes, tested |
+| profile switch audited; switch to a profile without membership denied | yes, tested |
+| tenant lifecycle base states | yes; R0 reaches PROVISIONING → ACTIVE, other moves validated (tested) |
+| only the operator can create a tenant | yes, tested |
+| no implicit operator tenant authority; operator cannot write tenant data without a membership | yes, tested (endpoint 403 and database error without context) |
+| acting profile deterministic | yes: session choice if still valid, else the oldest membership (tested) |
+| new tenant tables pass the R0-003 isolation suite | yes: CRUD isolation for tenant, profile, membership, invitation; composite key; unprotected-table check passes |
+| each audit event recorded once with actor and context | yes for login, failed login, logout, switch, tenant created, membership changed (log line until R0-006) |
+
+## Gates (2026-12-01, `PRESENCE_DB_PORT=15444`, after the review fixes and merging `origin/main` with R0-005)
+- `make check`: format, lint, mypy strict (44 files, no issues), unit tests pass.
+- `make test-integration`: no missing migrations; 43 core tests and 9 worker tests pass.
+- `make scan-secrets`: no leaks.
+- `tools/gate_selftest.sh`: all gates reject seeded violations.
+- `make audit`: no known vulnerabilities.
+- Tests never call Google: the requests session is replaced by a fake that serves a locally signed ID token and asserts every URL is Google's token endpoint.
+
+## Security checks
+- No OAuth client ID or secret in the repository; `.env.example` has empty placeholders. Tests use a fake client ID and a signing key marked not a secret.
+- OAuth tokens not stored; no emails, tokens or names in audit detail or logs.
+- Sign-in callback: state and PKCE checked, login started only by POST with CSRF, attempts rate-limited including the callback GET (tested: 429).
+- Tenant tables keep only the R0-003 policy. Cross-tenant lookups use pointer tables re-read under each tenant's RLS (ADR-0039 decision 6); a test proves a pointer to a foreign tenant finds nothing.
+
+## Reviewer
+Independent review, 2026-12-01: [independent-review.md](independent-review.md). Verdict: request changes (1 major, 3 minor, 3 nits). Fixed in this PR. Re-review of `bc760ad` ([re-review.md](re-review.md)) confirmed every fix and found N4, fixed below.
+
+| Finding | Fix | Test |
+|---|---|---|
+| F1 major: the connect flow links a second Google subject to a signed-in person | adapter refuses every process except login; only the allauth routes in use are mounted (no connections page, no social signup) | `test_connect_cannot_link_a_second_google_account` |
+| F2 minor: invitations never expire | `Invitation.expires_at` (7 days, 1 day for operator), filtered in `_pending`, returned by the invite endpoint; expired pointers deleted | `test_expired_invitation_is_refused`, `test_last_owner_cannot_be_removed` (response field) |
+| F3 minor: the last owner can be removed | 409 `last_owner`, owner rows locked with `select_for_update` | `test_last_owner_cannot_be_removed` |
+| F4 minor: provider error text in audit | only allauth's error codes are logged, anything else as `other` | `test_provider_error_text_is_not_audited` |
+| N2 nit: sign-up race leaves a person row | new person, social account and acceptance in one transaction; rolled back and denied when nothing was accepted | `test_invitation_revoked_during_sign_in_leaves_nothing` |
+| N4 minor (re-review): the session list returned 500 for a signed-in person | `django.contrib.humanize` installed (allauth's template loads it) | `test_person_lists_and_ends_other_sessions` |
+| N1 nit: rate limit keys on `REMOTE_ADDR` | follow-up: set `ALLAUTH_TRUSTED_PROXY_COUNT` with the proxy and shared cache (R0-007/R0-008) | — |
+| N3 nit: revoke filters on the acting profile | follow-up: fails safe; noted in the person-profile model doc for multi-profile tenants | — |
+
+## Shortcuts (marked `shortcut:` in code)
+- Audit is a structured log line until R0-006 merges; then `append_audit` inside the operation's transaction.
+- Rate limit uses allauth's internal API (pinned at 65.22.1) and Django's local-memory cache, so each worker counts alone until a shared cache exists.
+- Membership pointers are not removed with the membership (harmless, one empty query).
+- Two concurrent sign-ins for the same address can race on deleting an invitation pointer; the worst case is a leftover pointer.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `TenantAccessGrant`, full RBAC and break glass are R1-001; an operator whose only-owner Google account is lost cannot regain existing tenants in R0 (documented in identity recovery).
+- `bootstrap_operator` is a runtime command and must run without `PRESENCE_DB_MIGRATOR_PASSWORD`.
+- R0-006 merge: replace `request.log_fields` with R0-006's `correlate(...)` and swap the audit shim body.
+- Primary-key existence oracle (R0-003 F4) applies here too; IDs are server-generated only.
+
+## Docs updated
+ADR-0039, `docs/product/person-profile-tenant-model.md`, `docs/operations/tenant-lifecycle.md`, new `docs/operations/identity-recovery.md`, `docs/security/database-tenancy-rls.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, compiled exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/independent-review.md`
+
+# Independent Review — R0-005 Temporal Durable Workflow Foundation (PR #5)
+
+Written 2026-11-25. Reviewer: independent Claude Code session (Claude Opus 5.5, `claude-opus-5-5`); it did not write the change.
+Reviewed head: `b0eade9` on `feat/R0-005-temporal-foundation`, diff against `origin/feat/R0-002-ci-environments`.
+Read: `AGENTS.md`, the R0-005 spec, `evidence/R0/R0-005/report.md`, ADR-0036, the workflow docs, the full diff and all of `apps/worker/presence_worker/`, plus R0-003's `tenancy.py` and ADR on `origin/feat/R0-003-postgres-rls` for the tenant-context hand-off.
+
+## Gates run
+`.env` from `.env.example`, passwords from `openssl rand -hex 24`, `PRESENCE_DB_PORT=15442`, `PRESENCE_TEMPORAL_PORT=15443`.
+
+| Command | Result |
+|---|---|
+| `make check` | pass (worker unit tests: 7, including the replay test) |
+| `make test-integration` | pass (8 worker integration tests, 44 s; Django integration tests pass) |
+| `tools/gate_selftest.sh` | pass, including "scan-staged rejects a seeded credential" in this worktree |
+| `make services-down` | done |
+
+Extra checks:
+- `docker compose ps`: `127.0.0.1:15442->5432`, `127.0.0.1:15443->7233`; nothing else published. The UI is off (`--headless`).
+- The pulled Temporal image's repo digest is `sha256:b228dadf…41225`, matching `compose.yaml`. `temporalio==1.36.1` is pinned in `pyproject.toml` and `uv.lock`. The licences are recorded in ADR-0036 and the report.
+- Every payload in `tests/histories/reference_v1.json` was decoded. All values are synthetic (`tenant-a`, `r50755406`, hashes); none is a secret.
+- `.gitleaksignore` lists exactly the two reviewed `b8cc918` fingerprints, and the file is in `.github/protected-paths`.
+- Replay-test mutation check (each mutation was reverted afterwards):
+
+| Mutation in `workflows.py` | Replay test |
+|---|---|
+| Extra `workflow.sleep(1)` before `prepare_draft` | fails (good) |
+| `datetime.now()` in the workflow | fails (sandbox, good) |
+| Timeout removed from the human wait | **passes** (see M1) |
+| Extra timer in the `timed_out` branch | **passes** (see M1) |
+
+## Findings
+
+### M1 — major — The replay test does not cover the human wait
+`apps/worker/presence_worker/tests/histories/reference_v1.json` (events 1–3) and `tests/test_integration.py:175-188`.
+- **What is wrong:** the only committed history comes from the approve test, which signals right after the start. The signal is recorded before the first workflow task, so `wait_condition` returns at once. No timer is started and none is cancelled.
+- **Failure scenario:** someone edits the wait. They drop or change the timeout, add a timer to the timeout or reject path, or reorder commands after a late signal. `make test` stays green. Workflows already waiting in production (approvals wait up to 7 days) then hit non-determinism errors on the new worker. Two such mutations passed the replay test above. E-081 and the versioning policy rely on this test.
+- **Suggested fix:** record more histories: the signal arriving after the wait has started (timer started, then cancelled), a timeout, a rejection and a cancel during the wait. Replay all of them. Have the test assert that the approve history contains `EVENT_TYPE_TIMER_STARTED`, so the history cannot silently drop back to the shortcut path.
+
+### M2 — major — `tenant_scope` cannot take R0-003's `tenant_context()` as-is
+`apps/worker/presence_worker/activities.py:44-58, 71-95` and `contracts.py:9-21`.
+- **What is wrong:** the report says R0-003 "plugs in the transaction and `set_config` there" and that the interface does not change. But:
+  - Both activities are `async def` and run on the worker's event loop. R0-003's `tenant_context(tenant_id: UUID)` is a synchronous `transaction.atomic` plus a cursor. Django raises `SynchronousOnlyOperation` when the ORM is used from a thread with a running event loop.
+  - `TenantContext.tenant_id` is a free string matching `[A-Za-z0-9._-]{1,64}`, while R0-003 expects a UUID.
+  - The synchronous file I/O in these async activities already blocks the event loop, which Temporal's Python guidance forbids.
+- **Failure scenario:** R0-003 or R1-003 wires `tenant_context` into `tenant_scope` as the shortcut comment says. Every activity then fails at run time. Or a later author works around the error with `sync_to_async` and loses the per-transaction scoping. The current tests cannot catch this, because `tenant_scope` only logs.
+- **Suggested fix:**
+  - Make tenant-scoped activities plain `def` and give the `Worker` an `activity_executor` (a `ThreadPoolExecutor`), so each attempt runs on a thread where Django transactions work.
+  - Type `tenant_id` as `uuid.UUID`, or validate it as a UUID now, to match R0-003.
+  - Update the shortcut comment, the report and `how-to-write-a-workflow.md` to say so.
+
+### M3 — major — The artifact store is shared across tenants, and `read_artifact` checks no tenant
+`apps/worker/presence_worker/activities.py:27-40`; `contracts.py:24-27`.
+- **What is wrong:** blobs live at `var/artifacts/blobs/<sha256>` for every tenant, and `ArtifactRef` carries no tenant. `read_artifact(ref)` returns any blob whose hash is known. Checkpoints and effects are tenant-scoped, but the content is not. The "Checkpoints" and "Payloads" conventions teach later tasks to copy this store.
+- **Failure scenario (indirect resource access, AGENTS.md):** tenant B's workflow or activity input carries an `ArtifactRef` taken from tenant A, through a bug, a replayed input or a crafted start. The activity then reads A's draft under B's context. Deduplication across tenants also tells a caller whether another tenant already stored the same bytes.
+- **Suggested fix:** key blobs by tenant (`blobs/<tenant_id>/<sha256>`) and make `put_artifact` and `read_artifact` take the `TenantContext`. Add a unit test: tenant B reading tenant A's reference fails. When the store moves to the object store or PostgreSQL (R0-009/R1), it keeps the tenant key, under RLS.
+
+### m1 — minor — ADR number clash
+`docs/adrs/ADR-0036-temporal-foundation.md`. `origin/feat/R0-003-postgres-rls` already has `docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`. Whichever branch merges second will have two ADR-0036s, and links will be ambiguous. Renumber this one (for example to ADR-0037) and update the report, the workflow docs, `DECISION_REGISTER.md`, `CHANGELOG.md` and the test docstring. Then run `tools/build_docs.py`.
+
+### m2 — minor — `.` and `..` pass the safe-ID check and break path scoping
+`contracts.py:6` and `activities.py:23-24`.
+- **What is wrong:** `[A-Za-z0-9._-]{1,64}` accepts `..`. `_key_path("effects", ctx, k)` then resolves to `var/artifacts/<hash>`, and so does `_key_path("checkpoints", …)`, so checkpoints and effects share a directory.
+- **Failure scenario:** tenant `..` with `request_key="apply"`. The checkpoint key `{wf_id}/apply` equals the effect's idempotency key, so `apply_effect` finds the file already there. It returns `first_time=False` and the effect is silently never applied. The report presents this regex as the path-safety control.
+- **Suggested fix:** require a UUID (this also fixes part of M2), or reject IDs that start with `.`. Add `"."` and `".."` to `test_tenant_context_rejects_unsafe_ids`.
+
+### m3 — minor — Workflow input carries the tenant, and nothing binds it to the caller or the workflow ID
+`client.py:47-60` and `workflows.py:35-58`.
+- **What already works:** the context fails closed when missing. It is a required field, validated, and a decode error fails the task.
+- **What is missing:**
+  - Any process that can reach the Temporal frontend can start a run with any `tenant_id` and signal any run. Temporal has no auth here, and inside the compose network port 7233 listens on all interfaces, so other containers can reach it.
+  - The workflow does not check that `inp.ctx.tenant_id` matches the tenant segment of its own workflow ID.
+  - `Decision.decided_by` is a string the caller claims, yet the guide says "Record who sent it".
+- **Failure scenario:** a later start path builds `TenantContext` from request data instead of the authenticated session. Activities then act for the named tenant with no second check.
+- **Suggested fix:**
+  - In the workflow, assert that `workflow.info().workflow_id` has the form `{kind}/{inp.ctx.tenant_id}/…`.
+  - Document that `start_*` helpers are the trust boundary and must derive `ctx` from the authenticated server-side session.
+  - Say that `decided_by` is unverified until the Action Broker checks it.
+  - Note mTLS or namespace authorization for R0-009.
+
+### m4 — minor — The checkpoint marker is written non-atomically, and retries are unbounded
+`activities.py:76-79` and `workflows.py:37-42`.
+- **What is wrong:** `marker.write_text(...)` can leave truncated JSON if the worker dies mid-write. `prepare_draft` has no `retry_policy`, so the default applies: unlimited attempts.
+- **Failure scenario:** every later attempt fails in `json.loads` and retries forever. The workflow is stuck and the logs fill up.
+- **Suggested fix:**
+  - Write the marker with tmp-plus-`replace`, as `put_artifact` already does.
+  - Give `prepare_draft` an explicit retry policy with `maximum_attempts`, and mark decode errors non-retryable, as the guide's "timeout and a retry policy" rule says.
+
+### m5 — minor — The real activities do not heartbeat, and the cancel test uses a substitute
+`workflows.py:51-57` and `tests/test_integration.py:214-236`.
+- **What is wrong:** `apply_effect` uses `WAIT_CANCELLATION_COMPLETED` but never heartbeats, so a cancel cannot reach it until it finishes. The test proves cancellation only for a heartbeating stand-in. Neither activity sets a `heartbeat_timeout`.
+- **Failure scenario:** once `prepare_draft` becomes a real model call, a worker killed mid-stage is detected only after `start_to_close` (5 min).
+- **Suggested fix:** when an activity can run long, heartbeat in it and set a `heartbeat_timeout`. Say in the guide that the cancel test must use the real activity once it can block.
+
+### m6 — minor — `revalidate()` fails open
+`activities.py:61-63`. It is documented as a shortcut until R1-003, and the reference effect is harmless. But the guide tells later tasks to call it "before any external side effect", and today it allows every action.
+- **Failure scenario:** a workflow added before R1-003 copies the pattern and performs a real side effect with no authority check.
+- **Suggested fix:** allow only `"reference.apply"` and raise for any other action, so copied code fails closed until the Action Broker lands.
+
+### n1 — nit — The recorded history includes the developer's hostname
+`tests/histories/reference_v1.json` holds the worker identity `949532@pop-os` in a public repository. Set `identity="test-worker"` on test workers before re-recording (M1 needs a re-record anyway).
+
+### n2 — nit — The retry test does not change workers
+`tests/test_integration.py:238-253` retries on the same in-process worker. The test is still valid, because the context comes from the input. The report's wording "after a retry on another worker" claims slightly more than the test shows.
+
+## Checklist summary
+| Area | Result |
+|---|---|
+| Determinism | No wall clock, randomness or I/O in workflow code; the sandbox and replay catch obvious changes. Replay coverage of the wait is missing (M1). |
+| Idempotency | Workflow ID policy and the effect record with `O_EXCL` are correct. Edge cases: m2, m4. |
+| Large payloads | 64 KiB codec on client and worker; the history-size test passes; references only. |
+| Tenant context | Typed, required and fails closed when missing. Not bound to the caller (m3), not UUID-compatible with R0-003, and async activities cannot host the DB scope (M2). The artifact store is not tenant-scoped (M3). |
+| Exposure | 127.0.0.1 only; UI off; verified. |
+| Secrets | None in inputs, history or logs (history decoded). |
+| Dependencies and pins | Image pinned by digest (verified), SDK pinned and its cooldown explained, licences recorded. |
+| Tests | Deterministic and passed on first run. Integration tests use real one- or two-second timeouts and take about 45 s; no flakiness seen in one run. |
+| Allowlist | Exactly the two reviewed fingerprints; protected path. |
+
+## Verdict
+**Changes requested.** No blockers. Three major findings (M1 replay coverage of the human wait, M2 async activities incompatible with R0-003's tenant context, M3 cross-tenant artifact store) should be fixed before merge, because later workflows will copy these conventions. All gates pass. The minor findings and nits can be fixed in the same repair pass. m1 (the ADR-0036 clash) must be settled before whichever of R0-003 and R0-005 merges second.
+
+
+---
+
+# FILE: `evidence/R0/R0-005/report.md`
+
+# Implementation Report — R0-005 Temporal Durable Workflow Foundation
+
+Written 2026-11-25. Spec: [R0-005](../../../specs/R0/R0-005-temporal-foundation.md). Decisions: [ADR-0037](../../../docs/adrs/ADR-0037-temporal-foundation.md).
+
+- Starting commit: `1f5d8a4` (docs(R0-002): record public repository and branch protection on main), on branch `feat/R0-002-ci-environments`.
+- Resulting commit: the head of branch `feat/R0-005-temporal-foundation`. It contains this report, so it cannot name its own hash.
+- Execution profile: autonomous side session started by the operator's coordinating session; operator away. No controller yet (R0-011).
+- Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
+- Task/spec hash: sha256 `25be7fc4987814afb96b70652643026e0fc26cd628d7cedad88f2eab018ced95` of `specs/R0/R0-005-temporal-foundation.md`.
+- Changed files: `apps/worker/presence_worker/` (new), `apps/worker/README.md`, `compose.yaml`, `Makefile`, `pyproject.toml`, `uv.lock`, `.env.example`, `.gitignore`, docs listed below.
+- Migrations: none. The development server keeps history in memory.
+- Rollback: revert the branch; `docker compose rm -sf temporal`. No business data.
+
+## Versions (checked against official sources on 2026-11-25)
+Sources: PyPI JSON API, GitHub releases of `temporalio/temporal`, `temporalio/cli` and `temporalio/sdk-python`, Docker Hub.
+
+| Item | Pinned | Rule applied |
+|---|---|---|
+| `temporalio` (Python SDK) | 1.36.1 | 1.37.0 released 2026-11-24, under one day old: cooldown (ADR-0034). abi3 wheels work on Python 3.15.2. |
+| Temporal CLI image (dev server) | `temporalio/temporal:1.10.1`, digest `sha256:b228dadf…41225` | newest CLI release (2026-11-13). |
+| Temporal server (production) | not deployed here | newest stable is v1.32.2 (2026-11-02); R0-009 deploys it with PostgreSQL. |
+
+## Dependencies (review)
+`uv audit` reports no known vulnerabilities across 25 packages on 2026-11-25. No duplication: there is no other workflow engine or protobuf library in the repository.
+
+| Dependency | Licence | Maintenance | Why needed / duplication |
+|---|---|---|---|
+| temporalio 1.36.1 | MIT | official Temporal SDK; frequent releases (latest 2026-11-24) | workflow engine client and worker (ADR-0005, ADR-0033) |
+| nexus-rpc 1.5.0 (transitive) | MIT | Temporal project | required by the SDK |
+| protobuf 7.36.2 (transitive) | BSD-3-Clause | Google | wire format used by the SDK |
+| types-protobuf (transitive) | Apache-2.0 | typeshed | type stubs |
+| typing-extensions 4.16.0 (transitive) | PSF-2.0 | Python core developers | typing backports |
+| Temporal CLI container (not a package) | MIT | Temporal project | development and CI server only |
+
+## Tests
+- `make check` passes: format, lint, mypy strict (now includes `apps/worker`), Django and web tests, and 12 worker unit tests: one effect per idempotency key, checkpointed stage not recomputed, tenants do not share effect records, tenant B cannot read tenant A's artifact reference, an unreadable checkpoint fails without retry, `revalidate()` refuses unknown actions, oversized payload rejected, unsafe IDs (including `.`, `..` and a non-UUID tenant) rejected, workflow module does not import activities, **replay of four committed histories** (`tests/histories/reference_v1_{approve,reject,timeout,cancel}.json`), a check that each history entered the timed wait (`EVENT_TYPE_TIMER_STARTED`; approve also has the timer cancelled, timeout has it fired), and a check that the histories carry only the fixed test identities.
+- `make test-integration` passes (9 worker integration tests against the compose server, about 45 s): approve with the signal sent after the wait has started (history under 64 KiB while the draft is above it, history replays), duplicate start returns the same run then a rejection, human-wait timeout, cancel during the human wait (each of these four replays its history and records it with `PRESENCE_RECORD_HISTORY=1`), a workflow whose ID names another tenant fails with `TenantMismatch`, cancel during the activity (activity sees the cancel and cleans up), retry keeps the same tenant context (attempts 1 and 2 on the same worker both see the workflow's tenant; the context comes from the input, so a different worker would see the same), oversized start rejected, worker killed and restarted.
+- **Recovery test for R0-010** (`test_killed_worker_resumes_without_repeating_checkpoint`): a worker process (`python -m presence_worker`) completed `prepare_draft`, then was killed with SIGKILL while the workflow waited for a human decision. A new worker process started, the decision was signalled, and the workflow completed. History shows `prepare_draft` and `apply_effect` each scheduled exactly once. Result: pass, 2026-11-25; again on 2026-12-01 after the review repair.
+- Review repair, 2026-12-01: `make check`, `make test-integration`, `make scan-secrets` and `tools/gate_selftest.sh` pass (ports 15452 and 15453; `make services-down` afterwards). Replay mutation check: removing the wait's timeout, adding a timer on the timeout path, on the reject path, or before the effect each makes the replay test fail. `tools/ci_run.py` was not rerun after the repair.
+- Earlier: `python3 tools/ci_run.py`, `make scan-secrets` and `tools/gate_selftest.sh`: pass, apart from the protected-paths stage, which needs the owner's label. The first run of this task hit a worktree gap: `make scan-staged` scanned 0 commits and exited 0, so the pre-commit hook ran on every commit but checked nothing. The R0-002 fix (f208a1c, mounting the shared `.git` directory) was merged into this branch, and the self-test now rejects a seeded credential here too.
+
+## Security checks
+- Temporal binds only to `127.0.0.1` (`PRESENCE_TEMPORAL_PORT`, default 17233); the web UI is off.
+- Payloads above 64 KiB are rejected by the shared codec; the integration test checks that a larger draft stays out of history.
+- Signals carry no authority: the decision is recorded and `revalidate()` runs before the effect (ADR-0003).
+- `TenantContext.tenant_id` is a `UUID`, matching R0-003's `tenant_context(UUID)`; profile and trace IDs match `[A-Za-z0-9._-]`, 1 to 64 characters, with no leading dot, so `.` and `..` are rejected.
+- Artifact blobs are stored per tenant (`blobs/<tenant_id>/<sha256>`); `put_artifact` and `read_artifact` take the `TenantContext`, so a reference from another tenant finds nothing.
+- The workflow fails (`TenantMismatch`) unless its ID was built for the input tenant. `start_*` helpers are the trust boundary and must build the context from the authenticated session; `Decision.decided_by` is unverified until R1-003; Temporal caller authentication (mTLS or namespace authorization) is for R0-009.
+- No secret in source, history or fixtures. After the R0-002 fix, `make scan-secrets` flagged two `generic-api-key` matches in commit b8cc918, lines 22 and 132 of `tests/histories/reference_v1.json`. Both are base64 Temporal payloads that decode to a synthetic `request_key` (a uuid4 hex the integration test generated), not a credential. c6e7c94 had already re-recorded the history with a short, low-entropy key. Because b8cc918 stays in branch history, `.gitleaksignore` lists exactly those two fingerprints with the reason. The gitleaks rules are unchanged, and `.gitleaksignore` is now in `.github/protected-paths`.
+- The SDK time-skipping server is not used because it downloads an unpinned binary (ADR-0037).
+
+## Acceptance criteria
+| Criterion | Evidence |
+|---|---|
+| workflow/activity packages separated | `workflows.py` calls activities by name; unit test checks it imports no activity code |
+| deterministic workflow test | replay unit test on four committed histories covering the timed human wait; integration tests replay fresh histories |
+| idempotent activity example | `apply_effect` with key `{workflow_id}/apply`; unit test |
+| cancellation | two integration tests (during wait, during activity) |
+| checkpoint/artifact-reference pattern | `prepare_draft` stores the draft by sha256 and returns `ArtifactRef`; unit and restart tests |
+| versioning/deployment policy documented | `docs/architecture/workflows-and-temporal.md` |
+| large payload not stored in history | codec limit, unit and integration tests |
+| worker killed mid-workflow resumes (R0-010) | recovery test above |
+| tenant context matches after retry | integration retry test |
+
+## Cost/resource budget
+Development server baseline on 2026-11-25, idle after the test run: about 134 MiB memory (`docker stats`), image 180 MB, no volume (history in memory). Production with PostgreSQL will need more; R0-009 should measure there.
+
+## Reviewer
+Independent review on 2026-11-25: [independent-review.md](independent-review.md), changes requested (M1–M3, m1–m6, n1–n2). Repaired on 2026-12-01:
+
+| Finding | Fix |
+|---|---|
+| M1 replay misses the wait | four histories (approve after the wait started, reject, timeout, cancel during the wait); unit test asserts `TIMER_STARTED` in each |
+| M2 async activities vs R0-003 | tenant-scoped activities are plain `def` on a `ThreadPoolExecutor` (`build_worker`); `tenant_id` is a `UUID` |
+| M3 shared artifact store | blobs keyed by tenant; `put_artifact`/`read_artifact` take `ctx`; cross-tenant read test |
+| m1 ADR clash | renumbered to ADR-0037 |
+| m2 `.` and `..` | tenant is a UUID; other IDs reject a leading dot; tests added |
+| m3 tenant not bound | workflow checks its ID against the input tenant; trust boundary, `decided_by` and R0-009 auth documented |
+| m4 marker and retries | atomic marker write; `prepare_draft` retry policy with `maximum_attempts=5`; unreadable marker is non-retryable |
+| m5 heartbeats | follow-up (below); rule added to the guide |
+| m6 `revalidate()` fails open | allowlist of `reference.apply` only; anything else is refused, non-retryable |
+| n1 hostname in history | test client and worker use fixed identities; unit test checks |
+| n2 retry wording | wording fixed |
+
+The owner should review the pull request; it touches protected paths (`compose.yaml`, `Makefile`, `.github/protected-paths`, `.gitleaksignore`), which need the owner's label.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage. No paid service used.
+
+## Shortcuts (marked `shortcut:` in code)
+- `tenant_scope()` only logs the tenant. R0-003 is merged (2026-12-01), but wiring `presence_core.tenancy` into the worker is not small: the worker has no Django setup, no activity touches the database yet (the artifact store is files), and the server-free unit tests would then need PostgreSQL. Follow-up for the first activity that uses tenant tables: call `django.setup()` in `presence_worker.__main__`, and in `tenant_scope()` call `reset_tenant_setting()` (requested by the R0-003 reviewer) and wrap the `yield` in `with tenant_context(ctx.tenant_id):`. Activities are already synchronous and on a thread pool, and `tenant_id` is a `UUID`, so the interface does not change.
+- `revalidate()` allows only `reference.apply` until the Action Broker (R1-003).
+- Artifacts and effect records are local files under `var/`; object store and PostgreSQL in R0-009/R1.
+- Worker logs are plain text with the correlation fields; JSON logs and OpenTelemetry in R0-006.
+- Outbox: design only (in the workflows doc); R0-003's row-level security now exists, and the table is built by the first task that needs it.
+
+## Known limitations
+- Metrics from the spec's Observability section (queue backlog, failures and retries, workflow duration) and spans are not built; R0-006 owns telemetry.
+- Follow-up (review m5): the real activities do not heartbeat and set no `heartbeat_timeout`, and the cancel-during-activity test uses a heartbeating stand-in. Add both when an activity can run long (for example a real model call in `prepare_draft`).
+- `temporalio` 1.37.0 was skipped for the cooldown; upgrade in a later change.
+- Integration tests use real one- or two-second timeouts and take about 45 s.
+- Fixed: `make scan-staged` silently passed inside Git worktrees. The R0-002 fix f208a1c is merged here (see Tests).
+
+## Docs updated
+`docs/architecture/workflows-and-temporal.md`, new `docs/architecture/how-to-write-a-workflow.md`, `apps/worker/README.md`, `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, ADR-0037; compiled exports rebuilt with `tools/build_docs.py`.
+
+
+---
+
+# FILE: `evidence/R0/R0-006/independent-review.md`
+
+## Independent review — R0-006 audit and observability (head `2d0b5d1`)
+
+**Verdict: changes requested.** The runtime-role grants are correct and hold up when tested live. Merge only after R0-003's migrator-credential fix lands, and after findings M1–M4 below are fixed. I found no blockers in the runtime path itself.
+
+### How it was tested
+- Ran `make services-up` with PostgreSQL 18.7 on port 15481, then `make test-integration`: **18/18 pass**.
+- Migrated the dev database as `presence_migrator`, then probed it with psql as `presence_app` (NOINHERIT, NOBYPASSRLS, member of no other role).
+- Ran redaction and `traceparent` probes against `observability.py`.
+- Ran 8 mutations of the code. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Live proof: append-only for the runtime role ✅
+I ran these as `presence_app`:
+- `UPDATE`, `DELETE` and `TRUNCATE` on both tables: `permission denied`.
+- `SELECT` on `audit.platform_event`: denied.
+- `CREATE TRIGGER` on `audit.tenant_event`: denied.
+- `ALTER TABLE … DISABLE ROW LEVEL SECURITY`: `must be owner`.
+- `CREATE TABLE` in `audit` or `public`: denied.
+- `SET ROLE presence_migrator`: denied.
+- `has_table_privilege` for REFERENCES, TRIGGER and MAINTAIN: all false.
+
+Table ACLs are `presence_app=ar` on the tenant table and `presence_app=a` on the platform table. Both tables are owned by `presence_migrator`. The only default ACLs are `IN SCHEMA public`, so they do not reach `audit`.
+
+Tenant isolation also holds. With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. SELECT, INSERT, UPDATE and DELETE are all covered by the single `FOR ALL` policy, and the table uses FORCE RLS.
+
+---
+
+### Medium
+
+**M1. The owner role can still erase the audit log, so append-only depends on R0-003's open fix.**
+Tested live as `presence_migrator`: `TRUNCATE audit.tenant_event` and `ALTER TABLE audit.tenant_event DISABLE ROW LEVEL SECURITY` both succeed. FORCE RLS does not stop TRUNCATE. The earlier R0-003 finding still applies: the migrator credentials are reachable from runtime. Until that is fixed, any runtime compromise can wipe the audit tables.
+
+ADR-0038 rejects triggers because "the owner can bypass triggers anyway". That is only half true. A trigger does block the owner's UPDATE, DELETE and TRUNCATE. To get past it, the owner has to run deliberate DDL (`DROP TRIGGER`), and that is exactly what a data migration or ORM mistake would not do.
+
+*Fix:*
+- (a) Do not merge before R0-003's credential separation lands.
+- (b) Add `BEFORE UPDATE OR DELETE` (row-level) and `BEFORE TRUNCATE` (statement-level) triggers that `RAISE EXCEPTION`, on both tables.
+- (c) Preferred over (b): make the `audit` schema and tables owned by a dedicated `NOLOGIN` role (for example `presence_audit_owner`) that `presence_migrator` is not a member of. Create them from `roles.sh` or a superuser bootstrap step.
+- Update ADR-0038 to match.
+
+**M2. Redaction misses common secret shapes, including Google OAuth ones (sign-in is Google-only).**
+Probe results. Each of these came back unchanged (`hits=0`):
+
+| Input | Result |
+|---|---|
+| `{"password": "hunter2xyz"}` (JSON-quoted key) | leaked |
+| `{"access_token":"abcdefgh…"}` (value shortened in this copy so the secret scanner passes) | leaked |
+| `Authorization: Token abcdef…`, `authorization=abcdef…` (any scheme other than Bearer/Basic) | leaked |
+| `code=4/0Aean…` (OAuth authorization code), `1//0gAbC…` (Google refresh token), `{"refresh": …}` | leaked |
+| `postgres://presence:s3cretpw@localhost:5432/db` (DSN with a dotless host; dotted hosts are caught only by the email rule) | leaked |
+| `X-Amz-Signature=…` (presigned URL, relevant to R0-008's S3 API) | leaked |
+| `bytes` or `set` values inside a dict | passed through unredacted, then `json.dumps(default=str)` printed them verbatim |
+
+*Fix:*
+- Allow optional quotes around the key=value separator: `["']?\s*[=:]\s*["']?`.
+- Add `authorization` to the key=value list.
+- Add the Google shapes: `\b1//[0-9A-Za-z_-]{20,}`, `\bya29\.[0-9A-Za-z_-]+`, and `(?:^|[?&])code=[^&\s]+`.
+- Add URL userinfo: `://[^/\s:@]+:[^/\s@]+@`.
+- Add `signature|sig` and `refresh` to `_SENSITIVE_KEY`.
+- In `redact()`, run anything that is not a str/Mapping/list/tuple/number/bool/None through `str()` first, then redact it.
+- Add each shape to `SEEDED_SECRETS`.
+
+**M3. The app chooses `id` and `occurred_at`, so audit time can be forged.**
+Tested live: as `presence_app` I inserted a `tenant_event` with `occurred_at = '1999-01-01'` and `actor = 'user:victim'`, and it was accepted. The ledger is ordered by `occurred_at`, including in the baseline query in `observability.md`. A caller-chosen `id` also lets a caller probe whether another tenant's event ID exists, because the primary key is global and a duplicate raises `unique_violation`.
+
+*Fix:*
+- Set `id uuid DEFAULT gen_random_uuid()` and `occurred_at timestamptz DEFAULT statement_timestamp()`.
+- Grant INSERT on the other columns only, e.g. `GRANT INSERT (tenant_id, action, …) ON audit.tenant_event`, so the runtime role cannot set those two columns.
+- Get the ID back with `RETURNING id` in `append_audit`.
+
+**M4. Two code mutations survive the tests.**
+- *Granting `TRUNCATE` on `audit.platform_event` to `presence_app`:* all tests still pass. TRUNCATE is only tested on the tenant table, although the report says "both tables, plus TRUNCATE".
+- *Swallowing the exception in `append_audit`* (`except: log; return event_id`): all tests still pass. `test_failed_audit_write_rolls_back_the_operation` passes only by accident. PostgreSQL marks the transaction as aborted, so `tenant_context`'s closing `set_config` raises `InternalError`. The test never checks that `append_audit` itself raises.
+
+*Fix:*
+- Add a privilege-matrix test. For each audit table and each of `UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN`, assert `has_table_privilege('presence_app', t, p)` is false, and assert SELECT is false on the platform table. This also catches a future default-privilege regression (see L1).
+- Assert that `append_audit(...)` raises directly, e.g. `with self.assertRaises(DatabaseError): append_audit(...)` placed inside the `tenant_context`.
+- Narrow `assertRaises(DatabaseError)` in the grant tests to SQLSTATE `42501`. As written, a typo in the SQL would also make them pass.
+
+### Low
+
+**L1. Default privileges are about to move.**
+R0-003 is moving `ALTER DEFAULT PRIVILEGES` out of migration 0001. If the new form drops `IN SCHEMA public`, for example `ALTER DEFAULT PRIVILEGES FOR ROLE presence_migrator GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO presence_app`, then every new table in `audit` gets UPDATE and DELETE for the runtime role.
+*Fix:* in 0002, run `REVOKE ALL ON audit.tenant_event, audit.platform_event FROM PUBLIC, presence_app` before the GRANTs. Also add `ALTER DEFAULT PRIVILEGES IN SCHEMA audit REVOKE ALL ON TABLES FROM presence_app`. The M4 privilege-matrix test then guards this.
+
+**L2. The public edge continues an untrusted `traceparent`.**
+`apps/web/proxy.ts` is the internet edge, and it adopts any well-formed incoming trace ID. An outside caller can therefore pin its requests to a chosen trace ID, including one seen in another tenant's response header. Once Tempo/Loki exist, that mixes its spans and logs into another tenant's trace view. This is the spec's own threat about the telemetry backend exposing cross-tenant data.
+*Fix:* at the public edge, always start a new trace and keep the incoming ID only as an attribute or span link (the OTel recommendation for untrusted boundaries). Keep continuation for internal hops (web → core).
+
+**L3. Log fields can overwrite reserved keys.**
+`JsonFormatter` spreads `fields` after `msg`, `level` and `ts`. I tested it: `fields={"msg": "forged", "level": "CRITICAL", "redactions": 0}` produced a line with a forged level and message.
+*Fix:* build `entry` as `{**fields, **reserved}`, or reject colliding keys.
+
+**L4. The evidence overstates what the tests cover.**
+- The report says "web → core: smoke test and `CorrelationTests`". But `apps/web` never calls the core, the smoke test checks only the web's own response header, and `CorrelationTests` calls the core directly. No test crosses the hop.
+- The report also says "plus TRUNCATE" for both tables (see M4), and ADR-0038 §1 says "Tests prove each is rejected".
+
+*Fix:* correct `evidence/R0/R0-006/report.md` and ADR-0038. Mark the web → core hop as not yet exercised until the web calls the core.
+
+**L5. Redaction hits from audit rows are thrown away.**
+`append_audit` discards the hit count (`row, _ = redact(row)`). The spec asks for redaction hits to be measured.
+*Fix:* when `hits > 0`, log `audit_redacted` with the action and count.
+
+**L6. ADR-0038 has the platform-event reader wrong.**
+ADR-0038 §2 makes the *owner* role (the migrator) the reader of platform events. That conflicts with ADR-0033 ("readable only by the operator role"), and it gives the migrator a runtime job that R0-003 is trying to remove.
+*Fix:* record it as a temporary deviation with an owner and date, or add the `presence_audit_reader` role now. It is one `CREATE ROLE` and one `GRANT SELECT`.
+
+### Nits
+- `_TRACEPARENT` ends in `$`, which also matches a trailing `\n`. It is harmless, because only the captured group is used, but `fullmatch` or `\Z` says what is meant.
+- The incoming sampled flag is ignored; responses always send `-01`.
+- Versions above `00` are rejected rather than parsed leniently as W3C asks for future versions. This is acceptable for now.
+- A mutation that takes the tenant from correlation context survived, but it is equivalent: the platform path deletes `tenant_id`. Nothing to fix.
+
+### What is good
+- One append path, which refuses to run outside a transaction.
+- The tenant is always named explicitly.
+- No ORM model, so there are no `update()` or `delete()` paths.
+- RLS uses FORCE.
+- `unprotected_tenant_tables` now covers every schema.
+- Incoming request IDs and trace IDs are validated against tight patterns.
+- No new dependencies.
+- The mutations that drop key redaction, the email pattern, audit redaction or the all-zero trace check are all caught.
+
+
+---
+
+# FILE: `evidence/R0/R0-006/report.md`
+
+# Implementation Report — R0-006 Audit and Observability
+
+Written 2026-11-25; revised 2026-12-01 after the independent review. Spec: [R0-006](../../../specs/R0/R0-006-audit-observability.md). Decisions: [ADR-0038](../../../docs/adrs/ADR-0038-audit-and-trace-correlation.md).
+
+- Starting commit: `219e776` (R0-003 branch head). Repair: merged `origin/feat/R0-003-postgres-rls` at `15237b2` (per-table grants, no runtime migrator alias), then fixed the review findings.
+- Resulting commit: the head of branch `feat/R0-006-audit-observability`. It contains this report, so it cannot name its own hash.
+- Execution profile: side session started by the operator's interactive session; owner away; no controller yet (R0-011).
+- Harness: Claude Code, desktop app. Model: Claude Opus 5.5 (`claude-opus-5-5`). Reasoning: default for the session.
+- Task/spec hash: sha256 `d4107100c8b57bf6d389f8ed659ae04784e873e6957c4d0374c8a12664d0bd17` of `specs/R0/R0-006-audit-observability.md`.
+- Changed files: `apps/core/presence_core/{audit.py (new), observability.py, tenancy.py, tests.py, migrations/0002_audit.py (new)}`, `apps/web/{proxy.ts, test/smoke.test.js}`, `infra/postgres/roles.sh` (new NOLOGIN role `presence_audit_reader`), `docs/security/audit-ledger.md`, `docs/infrastructure/observability.md`, ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+- Migrations: `presence_core/0002_audit` creates schema `audit`, tables `tenant_event` (FORCE RLS) and `platform_event`, indexes, append-only triggers and per-column grants. Reverse drops the schema; tested by the existing `migrate presence_core zero` integration test and by hand (0002 → 0001 → 0002) on the dev database.
+- Rollback: revert the branch and run the reverse migration while audit tables are empty. Once events exist, changes are forward-only (spec).
+
+## Dependencies (review)
+None added. Tracing is in-house W3C Trace Context; the OpenTelemetry SDK and Collector wait until a backend runs (ADR-0038).
+
+## Tests
+- `make check` passes: format, lint, mypy strict, `tsc`, Django unit tests (redaction and correlation included), contract schemas, web build and 3 web smoke tests. The smoke tests were run with `PRESENCE_SMOKE_PORT=3197`, because another session's `next start` held port 3199 (see Known limitations).
+- `make test-integration` passes: 23 tests against PostgreSQL 18.7 on port 15443, including 9 audit tests.
+- `make scan-secrets` and `tools/gate_selftest.sh` pass.
+- Mutation checks (each made a test fail, then was reverted): granting UPDATE and DELETE to `presence_app`; granting TRUNCATE on `audit.platform_event` to `presence_app` (`test_privilege_matrix`); swallowing the exception in `append_audit` (`test_failed_audit_write_raises_and_rolls_back_the_operation`).
+- Output: [test-output.txt](test-output.txt).
+
+| Spec test | Where |
+|---|---|
+| Seeded bearer token, password, cookie and API-key patterns never stored | `RedactionTests`, `AuditTests` (checks the stored row and log output) |
+| UPDATE and DELETE by the runtime role rejected | `test_runtime_role_cannot_change_or_delete_audit_rows` (both tables, UPDATE, DELETE and TRUNCATE, SQLSTATE 42501), `test_owner_role_cannot_change_or_delete_audit_rows_either`, `test_privilege_matrix` |
+| Cross-tenant audit read denied | `AuditTests` |
+| Trace propagation web → core → worker | Partly. The web smoke test checks that the edge starts its own trace; `CorrelationTests` checks that the core continues or replaces a `traceparent`. No test sends a request through the web proxy to the core, and the worker hop is not built (`apps/worker` has no code). |
+| Audit-write failure rolls back the operation | `AuditTests` |
+
+## Security checks
+- `make scan-secrets`: gitleaks found no leaks. Seeded secrets in tests are built at run time from fragments, and the evidence files contain none of them ([redaction-sample.txt](redaction-sample.txt)).
+- Runtime role: column INSERT and SELECT (tenant table, under RLS), column INSERT only (platform table); no UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER or MAINTAIN. Triggers refuse UPDATE, DELETE and TRUNCATE by the owner too.
+- Tenant is never taken from correlation context into an audit row; RLS rejects a mismatched tenant.
+- Incoming `X-Request-ID` and the core's `traceparent` are validated (full match); invalid ones are replaced, so they cannot forge log lines. The public web edge never continues an incoming trace.
+- `append_audit` refuses to run outside a transaction; on failure it logs `audit_write_failed` without the event and re-raises.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| request/trace/tenant/profile/task/action IDs supported | yes, `correlate()`; tenant set by `tenant_context()` |
+| redaction tests | yes |
+| audit append path | yes, `append_audit(AuditEvent)` |
+| representative login/profile/workflow events | names and fields fixed in the catalogue; wiring follows when R0-004 and R0-005 merge (spec dependency note) |
+| dashboards/queries distinguish tenant without exposing others | baseline tenant-scoped SQL and log queries in `docs/infrastructure/observability.md`; Grafana not deployed |
+| model/harness attribution fields reserved | yes, five reserved fields |
+| runtime role cannot UPDATE or DELETE audit rows | yes, tested |
+| an operation whose audit append fails does not commit | yes, tested |
+
+## Reviewer
+Independent review on PR #6: [independent-review.md](independent-review.md), verdict "changes requested" at `2d0b5d1`. Every finding is fixed:
+
+| Finding | Fix | Test |
+|---|---|---|
+| M1 owner can erase the log | `audit.refuse_change()` triggers refuse UPDATE, DELETE and TRUNCATE by every role (42501); R0-003 removed the runtime migrator alias | `test_owner_role_cannot_change_or_delete_audit_rows_either` |
+| M2 redaction misses secret shapes | quoted and `key: value` credentials, full `Authorization` values, Google OAuth tokens and codes, `code=` parameters, URL user-info, `signature`/`refresh` keys; non-text values redacted via their text | `test_common_secret_shapes_are_redacted`, `test_non_text_values_are_redacted_through_their_text_form` |
+| M3 caller sets `id` and `occurred_at` | database defaults and per-column INSERT grants; no role may set `occurred_at`. A tenant event's `id` comes back with `RETURNING`. A platform event's `id` is a random UUID from `append_audit`, because `RETURNING` needs SELECT, which the runtime role must not have there; a caller cannot probe tenant IDs with it, since tenant events have their own table and key | `test_database_sets_id_and_time`, `test_privilege_matrix` |
+| M4 surviving mutations | privilege matrix over every role, table and privilege; direct `append_audit` raise check; 42501 narrowing | `test_privilege_matrix`, `test_failed_audit_write_raises_and_rolls_back_the_operation`, `assert_refused` |
+| L1 default privileges | `REVOKE ALL` before the grants. The suggested `ALTER DEFAULT PRIVILEGES` is not needed: R0-003 removed default privileges | `test_privilege_matrix` |
+| L2 edge continues untrusted trace | web proxy always starts a new trace; logs a valid incoming one as `linked_trace_id` | web smoke test |
+| L3 fields overwrite reserved keys | reserved keys win | `test_fields_cannot_overwrite_reserved_keys` |
+| L4 evidence overstates | report and ADR-0038 corrected (trace row above, TRUNCATE now tested on both tables) | n/a (documentation) |
+| L5 audit redaction hits discarded | `audit_redacted` warning with the count | `test_tenant_event_is_stored_redacted_and_correlated` |
+| L6 platform reader wrong in ADR | NOLOGIN role `presence_audit_reader` with SELECT on `audit.platform_event`; ADR-0038 corrected | `test_privilege_matrix` |
+| Nit traceparent `match` | `fullmatch` | `test_replaces_missing_or_invalid_trace` |
+
+The fixes have not had a second review.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations and follow-ups
+- Wire login, logout, profile-switch and workflow events into R0-004 and R0-005.
+- Worker trace hop when `apps/worker` gains code.
+- OpenTelemetry SDK, Collector and telemetry-export-failure metric once a backend runs; Grafana dashboards.
+- An operator login role that is a member of `presence_audit_reader` (with R0-004 sign-in).
+- A test that sends a request through the web proxy to the core and checks the trace hop end to end.
+- Any key containing `token` is redacted (over-redaction); rename such fields.
+- The web smoke test defaults to port 3199. While another `next start` holds that port, plain `make check` fails; set `PRESENCE_SMOKE_PORT` to a free port.
+
+## Docs updated
+`docs/security/audit-ledger.md` (storage, fields, event catalogue, how to emit an event), `docs/infrastructure/observability.md` (backends, correlation, redaction, health signals, baseline queries), ADR-0038 (revised after review), `docs/DECISION_REGISTER.md`, `CHANGELOG.md`, generated exports.
+
+
+---
+
+# FILE: `evidence/R0/R0-007/independent-review.md`
+
+# Independent review — R0-007 AI execution profiles and PresenceBench (PR #9)
+
+Reviewer: an independent Claude Code session (Claude Opus 5.5). It did not write this change. Written 2026-12-01.
+Reviewed head: `d37c842`. Scope: `git diff origin/feat/R0-006-audit-observability...origin/feat/R0-007-ai-presencebench` (R0-007's own changes only), the spec `specs/R0/R0-007-ai-presencebench.md` and `evidence/R0/R0-007/report.md`.
+
+## Gates
+Run on `d37c842`, with a gitignored `.env`: `PRESENCE_DB_PORT=15442`, role passwords from `openssl rand -hex 24`, and `PRESENCE_SMOKE_PORT=15473`.
+
+| Command | Result |
+|---|---|
+| `make check` | pass: 44 + 2 + 8 unit tests, web smoke 0 failures |
+| `make test-integration` | pass: `makemigrations --check` clean, 29 integration tests |
+| `tools/gate_selftest.sh` | pass: "all gates reject seeded violations" |
+| `make services-down` | done, 0 containers left |
+
+Environment notes, not caused by this PR:
+- On the first run the web smoke test failed. A stale `next-server` from another worktree held port 3199, so the test hit the wrong server. This is the leftover-server problem the report already lists under known limitations. Setting `PRESENCE_SMOKE_PORT` fixed it.
+- `.env.example` now needs `PRESENCE_DB_APP_PASSWORD` and `PRESENCE_DB_MIGRATOR_PASSWORD` (R0-003).
+
+## What is good
+- **No hardwiring:**
+  - Adapters are data (`PRESENCE_AI_ADAPTERS`, `ExecutionProfile.adapter`).
+  - Vendor SDK imports are banned outside `ai/adapters/` by ruff TID251, and a test proves it.
+  - The adapter-swap test needs no caller change.
+  - Usage buckets are harness-neutral.
+- **The subscription gate fails closed** for scheduled and client contexts, and `Gateway.call` rechecks it.
+- **Registry tables:**
+  - `presence_app` gets `SELECT` only on the five registries and `SELECT, INSERT` on evaluation runs.
+  - The integration test proves the runtime role cannot INSERT, UPDATE or DELETE registries, or rewrite or delete runs.
+  - The tables have no `tenant_id` by design, and that is stated.
+- **No secrets.** `credential_ref` is a name only, and `seed-run.json` holds only hashes, IDs and usage. Unavailable usage is `null` with grade X, never 0.
+- **No new dependency.** `uv.lock` is unchanged, and `pyproject.toml` changes only the ruff config.
+- **Bench integrity:**
+  - the verifier is pinned by SHA-256;
+  - it runs isolated (`-I`, empty env, temp directory) with a stdin nonce;
+  - a run that fakes the pass line fails.
+
+  The unsandboxed run is honestly marked `shortcut:` until R0-012.
+- **The open criterion is reported, not hidden.** The real frontier and low-cost runs wait for real adapters, as STATUS.md and the report say.
+
+## Findings
+
+### M1 — major — The tenant provider policy is opt-in, so leaving it out fails open
+`ai/gateway.py:186, 198, 222, 304`; `ai/bench.py:84`.
+- **What is wrong:**
+  - `allowed_providers=None` means "no tenant policy" and skips the check entirely, even when `ctx.tenant_id` is set.
+  - The policy comes from the caller, not from the tenant, so each caller must remember to load it and pass it.
+  - `run_task` passes none.
+  - The test `test_tenant_provider_policy_is_a_hard_filter` only shows that a policy is enforced *when given*.
+- **Failure scenario:** R1-012 or any later caller makes a tenant-scoped call (`RunContext(tenant_id=…)`) and forgets `allowed_providers`. The call routes to any provider, including one the tenant has excluded. `AGENTS.md` asks for the policy to be "a hard filter", which means it cannot be skipped.
+- **Fix:**
+  - In `denial_reasons`, deny with `provider_policy_missing` when `ctx.tenant_id is not None and allowed_providers is None`. Keep `None` only for platform runs with no tenant, such as PresenceBench.
+  - Better, once R1-012 lands: have the gateway load the policy for `ctx.tenant_id` itself and stop taking it from the caller.
+  - Add a test: a tenant context with no policy is denied in both `resolve` and `Gateway.call`.
+
+### M2 — major — "Operator started or approved" is a string anyone can claim
+`ai/gateway.py:166-167`; `management/commands/presencebench.py:21, 33`.
+- **What is wrong:**
+  - `operator_authorized` only checks that `started_by` or `approved_by` starts with `"operator:"`.
+  - Both are free strings set by the caller.
+  - `presencebench --operator <anything>` builds `started_by="operator:<anything>"` from argv.
+- **Failure scenario:** a cron job, a scheduled Temporal activity or a client-triggered queue worker builds `RunContext(started_by="operator:owner")`, or shells out to `presencebench --operator owner`. It can then resolve an `OPERATOR_SUBSCRIPTION` profile with nobody present. This is the exact case E-061 and the spec criterion ("a scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION`") forbid. Today the routing tests only prove that honest callers label themselves correctly.
+- **Fix (smallest):**
+  - Make the authorization a value only trusted code can create. For example, `RunContext.approval_id` must name a recorded approval: an audit `ai.run_approved` event or row written by the operator console or session, and `resolve` checks that it exists and matches `task_id`. Until such a record exists, `OPERATOR_SUBSCRIPTION` stays unresolvable.
+  - Document the trust boundary in `capability-gateway.md`.
+  - For the CLI, mark it as an operator-only interactive tool. Require a TTY (`sys.stdin.isatty()`) or deny subscription profiles from it until the approval record exists.
+  - Add a test: a context that only claims `operator:` without a valid approval is denied.
+
+### m1 — minor — The registry seed can bypass the lifecycle and the revision rules
+`ai/registry.py:86-96`.
+- **What is wrong:**
+  1. A **new** entry is created with whatever status it carries (`create(**entry)`), so `check_transition` never runs. A seed line `{"id": "new", "status": "ACTIVE", …}` routes immediately, skipping CANDIDATE, QUALIFIED and CANARY.
+  2. `revision` can be set from the seed and is then overwritten by `setattr` before `+= 1`.
+  3. An existing profile's `model` or `harness` can change in place, keeping its ID and history. The lifecycle comment says a changed model or harness is a new profile.
+  4. Entries removed from the seed linger in the database, and nothing reports them.
+- **Failure scenario:** a reviewer approving a data-only seed change can promote an unqualified model to ACTIVE, or swap the model under a qualified profile, and the change reads like a normal edit. PresenceBench results recorded against the old model then appear to qualify the new one.
+- **Fix:**
+  - For new execution profiles, allow only an initial status of `DISCOVERED` or `CANDIDATE`; raise otherwise.
+  - Reject a `revision` key in seed entries.
+  - Reject a change to `model` or `harness` on an existing profile, with an error that says to create a new profile ID.
+  - Log, or raise on, database entries absent from the seed; RETIRED is the way to remove one.
+  - Add a test for each rule in `RegistryDatabaseTests`.
+
+### m2 — minor — Callers choose which statuses are allowed
+`ai/gateway.py:187, 303`.
+- **What is wrong:** `statuses` is a free parameter of `resolve` and `Gateway.call`. Passing `set(Status)` routes `REJECTED` and `RETIRED` profiles. Only `bench.py` needs a wider set (`EVALUABLE`).
+- **Fix:** have `denial_reasons` intersect `statuses` with `EVALUABLE`, so `REJECTED` and `RETIRED` can never be called. Add an assert-based test. Better still, give PresenceBench its own entry point and drop the parameter from `Gateway.call`.
+
+### m3 — minor — Any runtime process can store a benchmark result
+`migrations/0003_ai_registry.py:242`.
+- **What is wrong:** `presence_app` may INSERT any `EvaluationRun`, including `success=true` for a profile that never ran. R0-010 will use these rows as qualification evidence.
+- **Fix:** accept this for R0, but write the limit down in `docs/ai/presencebench.md` and the assumptions document. A `shortcut:` comment is fine. Before R0-010 relies on these rows, record the verifier result where the runtime role cannot forge it: a separate `presence_bench` role, or an audit event that is cross-checked.
+
+### n1 — nit — `.env.example` and gate environment
+Not this PR's fault, but it bit this review. After R0-003 merges, every existing worktree `.env` lacks the two role passwords, and the failure is an opaque integration error. One line in `docs/delivery/gates.md` would help ("copy the new `.env.example` keys after merging R0-003"), and so would a `make` check that the variables are set.
+
+### n2 — nit — The reverse migration is tested only by hand
+The report says the reverse migration was tested on the dev database. CI only migrates forward. That is acceptable for R0, but a one-line `migrate presence_core 0002 && migrate` step in `test-integration` would make it permanent.
+
+## Focus-area summary
+| Area | Result |
+|---|---|
+| No hardwiring to a model, provider or harness | yes |
+| Tenant provider policy is a hard filter | **no**: opt-in, fails open when left out (M1) |
+| `OPERATOR_SUBSCRIPTION` only for operator-started or approved runs | gate exists and fails closed, but the authorization can be claimed (M2) |
+| Registries are data, written only during migrate | yes for the runtime role; the seed can skip the lifecycle (m1) |
+| No secrets in fixtures | yes |
+| Deterministic tests with a fake adapter | yes |
+| RLS and grants on new tables | platform tables, no RLS by design; grants minimal and tested |
+| Dependency review | none added, verified |
+
+## Verdict
+**Changes requested.** No blockers, and every gate passes. M1 and M2 should be fixed before merge. They are the two invariants this task exists to establish, and later tasks (R0-011, R1-012) will build on the gateway as written. m1 and m2 are small and belong in the same repair pass. m3 can be documented now and fixed before R0-010.
+
+
+---
+
+# FILE: `evidence/R0/R0-007/report.md`
+
+# Implementation Report — R0-007 AI Capability, Execution Profiles and PresenceBench Skeleton
+
+Written 2026-12-01. Spec: [R0-007](../../../specs/R0/R0-007-ai-presencebench.md). Decisions: ADR-0010, ADR-0012, ADR-0013, ADR-0025, ADR-0029, ADR-0033. No new ADR.
+
+- Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`. The base was merged again at `f941fe1` (it now includes the R0-003 fix `15237b2`).
+- Resulting commit: the head of branch `feat/R0-007-ai-presencebench`. It contains this report, so it cannot name its own hash.
+- Execution profile: an autonomous session that another operator-started session launched; the owner was away. No controller exists yet (R0-011).
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: the session default.
+- Task/spec hash: sha256 `5752076b00e7a9c413c87baef4ae4d5ae8d6424134baba20ba76c307a3c745f9` of `specs/R0/R0-007-ai-presencebench.md`.
+- Changed files: see `git diff --stat 2d0b5d1..feat/R0-007-ai-presencebench` (the base merge is included).
+  - New:
+    - `apps/core/presence_core/ai/`: `gateway.py`, `models.py`, `registry.py`, `registry_seed.json`, `bench.py`, `interfaces.py`, `adapters/fake.py` and `tests.py`;
+    - `management/commands/presencebench.py`;
+    - migration `0003_ai_registry.py`;
+    - `benchmarks/presencebench/tasks/seed-001-slugify/`;
+    - `evidence/R0/R0-007/`.
+  - Changed: `apps.py` (registry sync after migrate), `models.py`, `settings.py` (`PRESENCE_AI_ADAPTERS`), `pyproject.toml` (TID251 banned imports) and `execution-profile.schema.json` (`credential_ref`, `adapter`, `revision`). Docs are listed below.
+- Migrations: `0003_ai_registry` creates six platform tables and grants the runtime role exactly what it needs. `0004_run_approval` adds the approval table, read-only to the runtime role. Reverse tested on the dev database (`migrate presence_core 0002`, then forward again); CI migrates every test database from empty.
+- Rollback: revert the branch, then run `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
+
+## What was built
+- **Gateway** (`ai/gateway.py`):
+  - one `Gateway.call(profile, operation, inputs, ctx, ...)` covers all 11 spec operations, including reason, code, image, embed, stt, tts and realtime_voice;
+  - adapters are plug-ins named in `settings.PRESENCE_AI_ADAPTERS`;
+  - output is labelled `GENERATED` and authorizes nothing;
+  - routing modes are declared (`CLOUD_ONLY` is the default; `LOCAL_*` are paused while local inference is off).
+- **Resolution** (`resolve`) fails closed, with a reason for each refused profile. A profile is refused on:
+  - status: only `QUALIFIED`, `CANARY` and `ACTIVE` route;
+  - credential class: `OPERATOR_SUBSCRIPTION` needs a recorded, unexpired `RunApproval` for the run's task (E-061, E-066);
+  - locality (E-062);
+  - the tenant provider policy, a hard filter; a tenant run without a policy fails closed;
+  - capability (E-006).
+
+  `Gateway.call` rechecks every filter.
+- **Registries** (`ai/models.py`): model, harness, development controller, execution profile, task-class route and evaluation run.
+  - These are platform tables with no `tenant_id`, which is stated in the model docstring and the docs.
+  - Migration 0003 grants `presence_app` `SELECT` on the registries and `SELECT, INSERT` on evaluation runs.
+  - Registry rows change only inside `migrate`. A `post_migrate` handler (`registry.sync_registry`) applies `registry_seed.json` as the owner role. The handler:
+    - validates status transitions;
+    - bumps `revision` on every changed entry;
+    - rejects routes to unknown profiles;
+    - audits `ai.profile_status` and `ai.registry_apply`.
+- **Seed data:**
+  - harnesses: Claude Code Agent SDK (primary), Prime Agent (second, `ACTIVE`), Codex, Oh My Pi, OpenCode, ReasoniX and direct API;
+  - controllers: OpenHands (`CANARY`), separate from the harnesses, plus presence-direct;
+  - five execution profiles, all `CANDIDATE`;
+  - six task-class routes.
+- **Interfaces only** (`ai/interfaces.py`): the `HarnessAdapter` and `DevelopmentController` Protocols from the registry document.
+- **Usage telemetry:**
+  - each `Measure` has a value and a grade (A, B, C, D or X). X always means the value is `null`, never 0.
+  - Provider cache reads and writes are kept apart from harness cache.
+  - `RunUsage` attributes usage to the controller, the worker parent, worker children, the reviewer and external resources.
+- **PresenceBench:**
+  - seed task `seed-001-slugify` with hard token, time and cost limits;
+  - its verifier is pinned by SHA-256 and runs in a separate isolated process with a per-run nonce;
+  - an evaluation identity record (model, harness, reasoning, system-prompt hash, context strategy, task, trial, environment);
+  - the command `manage.py presencebench --operator <id>`;
+  - the stored run is in [seed-run.json](seed-run.json) (success true, fake adapter, cost 0 grade A, cache fields grade X).
+
+## Dependencies (review)
+None added. `jsonschema` was already a dev dependency and the import-boundary test uses the installed `ruff`.
+
+## Tests
+36 tests in `apps/core/presence_core/ai/tests.py` (26 unit, 10 integration) after the review fixes.
+- Routing:
+  - each task class resolves to its configured profile; an unmapped class fails closed;
+  - scheduled and client runs cannot use an `OPERATOR_SUBSCRIPTION` profile;
+  - a missing capability fails closed;
+  - only routable statuses resolve;
+  - an unknown profile in a route is reported;
+  - the provider policy is a hard filter;
+  - local modes pause while local inference is off.
+- Gateway:
+  - an adapter swap needs no caller change;
+  - every filter is rechecked at call time;
+  - the log line has usage and no prompt or output, and survives the R0-006 redactor;
+  - adapters load from settings.
+- Lifecycle: valid and invalid transitions; unavailable usage is `null` with grade X, never zero.
+- Bench:
+  - the reference solution passes and records graded usage;
+  - wrong output and output that fakes the pass line both fail;
+  - the token limit is enforced;
+  - a tampered verifier is refused;
+  - a retired profile cannot be benchmarked.
+- Seed and contract: every route names a seeded profile; seeds start unroutable; profiles validate against `execution-profile.schema.json`.
+- Import boundary: `import anthropic` or `openai` outside `ai/adapters/` fails ruff TID251.
+- Integration (PostgreSQL, real roles):
+  - the runtime role reads the registries and cannot insert, update or delete them; it cannot rewrite or delete evaluation runs;
+  - nothing resolves until a profile is promoted;
+  - a route change and a status change are data-only, versioned and audited;
+  - an invalid transition is rolled back;
+  - a route to an unknown profile is rejected;
+  - re-syncing an unchanged seed changes nothing;
+  - the runtime role stores a bench run.
+
+Gate results, run locally on 2026-12-01 after the review fixes and after merging the base again (it now includes `main`):
+
+| Gate | Result |
+|---|---|
+| `make check` (fmt-check, lint, typecheck, unit tests, web) | passed |
+| `make test-integration` (makemigrations --check, 33 integration tests across the app) | passed |
+| `make scan-secrets` | passed |
+| `tools/gate_selftest.sh` | passed |
+| `python3 tools/build_docs.py` | `links: ok` |
+
+## Security checks
+- Vendor SDK imports are banned outside `presence_core/ai/adapters/` by ruff TID251, with a test proving it.
+- Credentials are only referenced by name (`credential_ref`), never stored or logged. No real credential exists in this branch.
+- Telemetry logs usage numbers and IDs only, never prompts or outputs.
+- The registries are not writable by the runtime role; the owner role is used only by `migrate` and tests, which R0-003's `forbidden_db_access` check still enforces.
+- Benchmark integrity: the verifier's hash is pinned, and the verifier runs in an isolated interpreter (`-I`, empty environment, temporary directory) with a nonce the worker never sees.
+- Limit: the verifier and the generated code still run as this user with only a timeout. Real worker output must not be verified before the R0-012 sandbox exists (`shortcut:` comment in `bench.py`).
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| AI Capability Gateway interface | yes |
+| Model Registry, Harness Registry | yes |
+| ExecutionProfile entity and contract | yes; schema refined |
+| Adapters are pluggable | yes; swap test |
+| Initial worker-harness entries | yes. Claude Code is primary and Prime second, per ADR-0033 (the spec text says Prime primary; see Assumptions) |
+| Controller registry distinct, OpenHands canary | yes |
+| PresenceBench runs a tiny audited seed task and records success/cost/cache/time | yes, with the fake adapter |
+| No module imports a vendor SDK outside the adapter layer | yes, enforced by lint |
+| DevelopmentRun telemetry attributes controller, parent, children/reviewer, external | yes, `RunUsage` shape; filled by R0-011 |
+| Scheduled or unattended run cannot resolve `OPERATOR_SUBSCRIPTION` | yes; only a recorded operator approval unlocks it |
+| Task-class mapping change is a data change | yes; edit `registry_seed.json`, run `make migrate` |
+| Seed task run once on the frontier and once on the low-cost profile | **open**: no real adapter or API key yet (see below) |
+| Reverse migrations tested | yes, on the dev database |
+| Seed run record stored as evidence for R0-010 | yes, [seed-run.json](seed-run.json) |
+
+## Assumptions (also in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`)
+- **Primary worker.** The spec says Prime Agent is primary. ADR-0033 and `AGENTS.md` make Claude Code primary and Prime the qualified second worker. The higher-authority text wins: the ADR outranks the spec's older wording on this point because the spec predates it. The seed follows ADR-0033.
+- **No real adapter.** No API key exists, and live code would go untested. The frontier and low-cost runs wait for the Anthropic and DeepSeek adapters after the R0-008 secrets broker.
+- **Registry writes run in `migrate` only.** R0-003 now keeps the owner role out of every runtime process. So there is no operator command and no base-revision check: the data file is the single source and `migrate` the single writer. Revisit this when R1 adds an operator console.
+- All seed profiles start `CANDIDATE`; nothing routes until the operator promotes one in the data file.
+- Gateway telemetry is a structured log line, not a table.
+- Usage buckets are named harness-neutrally (`worker_parent`, `worker_children`, `reviewer`).
+- Prices are empty and harness versions `unpinned`; revalidate before use.
+
+## Reviewer
+An independent review on the pull request requested changes; it is saved as [independent-review.md](independent-review.md). The owner reviews the draft pull request.
+
+## Fixed after the independent review
+- M1, provider policy opt-in: a run with a `tenant_id` and no provider policy now fails closed (`provider_policy_missing`), in `resolve` and in `Gateway.call`.
+- M2, claimable approval: `RunContext.approved_by` and `operator_authorized` are gone. An `OPERATOR_SUBSCRIPTION` profile needs `approval_id` and `task_id` naming a recorded, unexpired `RunApproval` row (migration 0004). The runtime role can only read that table. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then. `presencebench --approval <id>` passes one.
+- m1: the seed may not set `revision`, may not start a new profile routable, and may not swap an existing profile's model or harness. Entries it no longer lists are logged (`registry_entry_not_in_seed`).
+- m2: callers can narrow the allowed statuses but not widen them past the evaluable set.
+- m3: the runtime role can still insert an evaluation run; documented with a `shortcut:` note and in presencebench.md. R0-010 must recheck runs before promotion.
+- n1: `docs/delivery/gates.md` says to copy the new `.env.example` keys after merging R0-003.
+- n2: follow-up. The reverse-migration check stays manual; automating it changes the protected Makefile.
+- New tests: a forged approval is refused (claimed operator, unknown ID, another task's approval, no task, expired, no lookup), a tenant run without a policy fails closed, statuses cannot be widened, the seed rules, unlisted entries, and the runtime role cannot write approvals.
+
+## Cost/tokens/cache
+Not measured for the session. Tests and the seed run use the fake adapter and spend nothing.
+
+## Fixed in the base while building this
+- `ruff format --check` failed on the base: `docs/security/audit-ledger.md` had an unformatted Python block, and the compiled exports copy it. The block is reformatted here and the exports are rebuilt.
+- Another worktree held web smoke port 3199. This worktree's untracked `.env` sets `PRESENCE_SMOKE_PORT=15463`; nothing is committed for it.
+
+## Known limitations
+- The verifier is in the repository, so it is readable by a worker with repository access. Hiding it waits for R0-012.
+- The low-cost profile's `public`-only data class for new tenants is R1-012.
+- The registry seed has no operator UI; edits are reviewed like code.
+- Found in the base, not fixed here: the web smoke test (`apps/web/test/smoke.test.js`) leaves its `next-server` running after `make test`. The next run then tests the stale server, and after a code change it fails. Stop the leftover process before rerunning.
+
+## Docs updated
+`docs/ai/capability-gateway.md`, `docs/ai/model-harness-registry.md`, `docs/ai/presencebench.md`, `benchmarks/presencebench/README.md`, `evals/README.md`, `docs/security/audit-ledger.md`, `docs/delivery/gates.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
+
+
+---
+
+# FILE: `evidence/R0/R0-008/independent-review.md`
+
+# Independent security review — R0-008
+
+Copied from the PR #8 comment https://github.com/iamwaqargulzar/presence-os/pull/8#issuecomment-7320196177 on 2026-12-01. The fixes are listed in [report.md](report.md).
+
+## Review (head `0936c30`)
+
+Scope: `git diff origin/feat/R0-006-audit-observability...origin/feat/R0-008-security-brokers`. This is the independent review the spec's definition of done asks for.
+
+**Verdict: changes requested.** The SSRF checks held against every bypass I tried, and RLS isolation on the broker tables holds when tested live. Four Medium findings must be fixed before merge: the HTTPS time limit does not work, the runtime role can forge file and secret state, the home deny list is empty by default, and the evidence overstates both. None of them is a direct SSRF bypass.
+
+### How it was tested
+- PostgreSQL 18.7 on port 15481. `make test-integration`: 41 tests OK. `make check`: all green (51 unit tests OK).
+- About 55 URL forms through `check_url` and `address_class`, and 15 end-to-end fetches. The fetches used a local HTTP server and a local TLS server, a fake resolver and a routing connector. **No real network was used**, and none was used by the PR's own tests either (they inject a resolver and connector; `ClamdScanner` and `OpenBaoKV` run against local fakes).
+- psql as `presence_app` against `presence_core_fileobject` and `presence_core_secretreference`.
+- 13 code mutations. Each was a local edit, reverted afterwards; nothing was pushed.
+
+### Fetch Broker: what held ✅
+- **Redirects** to `10.0.0.1`, to `[::ffff:169.254.169.254]`, to a name that resolves private, to a name with one public and one private answer, to a name that resolves to IPv4-mapped IPv6, and scheme-relative `//10.0.0.1/x`: all `blocked_address`. A redirect to `file:` was denied `scheme`, to `:8080` was denied `port`. A 4th redirect was denied `too_many_redirects`, and a loop was denied `redirect_loop`.
+- **Rebinding:** the checked address is the one connected to (`conn.sock` is set; `http.client` never resolves again). The mutation that checks only the first DNS answer is caught.
+- **Encoded addresses:** `2130706433`, `0x7f000001`, `0177.0.0.1`, `127.1`, `0x7f.1`, `0`, `123`, `1.2.3.4.5`, and `2130706433.` (trailing dot) were all denied `encoded_address`.
+  - Full-width digits (`①②⑦.0.0.1`) and ideographic dots (`127。0。0。1`) are folded to `127.0.0.1` by IDNA. They are then denied as loopback, so this is safe.
+- **IPv6:** these were all denied by `address_class`:
+  - `[::1]`, `[::]` and `0.0.0.0`;
+  - IPv4-mapped forms (`::ffff:7f00:1`, `0:0:0:0:0:ffff:169.254.169.254`);
+  - IPv4-compatible (`::127.0.0.1`) and IPv4-translated (`::ffff:0:7f00:1`);
+  - NAT64 `64:ff9b::a9fe:a9fe` (metadata) and local-use NAT64 `64:ff9b:1::/48`;
+  - 6to4 `2002:7f00:1::`, Teredo, `fd00:ec2::254`, ULA, multicast and documentation ranges;
+  - a zone ID (`%25eth0`), denied as malformed.
+- **Names:** `localhost.`, `LOCALHOST`, `foo.localhost`, `metadata.google.internal.` and `ⓛocalhost` were denied `internal_name`.
+- **Userinfo** (`user@`, `user:pw@`, `example.com%2F@10.0.0.1`), non-http schemes and ports other than 80/443 were all denied.
+- **Plain-HTTP trickle:** an 8 s trickle against a 3 s limit stopped at 3.0 s. The watchdog works for HTTP.
+- The audit row records the host, the address class and the reason, never the path or query, so secrets in query strings stay out of the ledger.
+
+### Broker tables: what held ✅
+I tested these live as `presence_app`:
+- With no tenant context, a SELECT returns 0 rows. Inserting a row for another tenant fails `WITH CHECK`. Moving a row to another tenant (`UPDATE … SET tenant_id`) also fails `WITH CHECK`.
+- Tenant B sees 0 of tenant A's rows. B's UPDATE and DELETE on A's rows affect 0 rows.
+- `TRUNCATE`, `REFERENCES` and `TRIGGER` are all false. The ACL is `presence_app=arwd`, and both tables use FORCE RLS.
+- `resolve()` re-derives the path from the namespace and refuses a reference whose stored `path` or `backend` was changed. A forged path cannot reach another tenant's secret.
+
+---
+
+### Medium
+
+**M1. The 15 s limit does not hold for HTTPS. A trickling TLS server keeps the fetch open as long as it likes.**
+`ssl.SSLContext.wrap_socket()` *detaches* the raw socket. After that, the `threading.Timer` holds a socket object whose file descriptor is gone. `_shutdown` raises `OSError`, which is swallowed, so nothing is shut down.
+
+Each `recv` then gets the full `remaining` as its timeout, and the deadline is checked only after the read loop. The result is that a server sending one byte just under every `remaining` seconds is never stopped.
+- **Measured:** an HTTPS server sending 1 byte per second for 8 s, with `timeout=3.0`, returned at **8.0 s**. The same server over plain HTTP returned at 3.0 s.
+- **Impact:** a Worker slot can be held without limit. Any page an agent fetches can do this, since most fetches are HTTPS.
+
+*Fix:*
+- Let the watchdog shut down whatever socket is current. For example, `holder = [sock]`, the timer calls `_shutdown(holder[0])`, and after the wrap set `holder[0] = sock`. `SSLSocket.shutdown` works for this.
+- Alternatively, set `sock.settimeout(deadline - time.monotonic())` before every read, and check the deadline inside the read loop.
+- Add a deterministic test: a local TLS server with a throwaway self-signed certificate passed in as a `cafile` (inject the SSL context), trickling past a short `timeout`. This also closes the report's own gap: "HTTPS … not tested against a local TLS server".
+
+**M2. The runtime role can forge file state and undo a secret revocation. These are the security decisions of the two brokers.**
+Tested live as `presence_app`, inside the correct tenant context:
+- `UPDATE presence_core_fileobject SET state='available', scan_version='forged'` on a `quarantined` file succeeded. `read_text` and `read_original` check only `state = 'available'`, so an unscanned upload becomes readable.
+- `UPDATE presence_core_secretreference SET revoked_at = NULL, version = 1` on a revoked reference succeeded. The revocation is undone, and the reference is rolled back to an older credential version.
+
+The state machine and revocation are enforced only in Python (`_transition`, `revoke`). One SQL injection, a mistaken ORM `update()`, or a future endpoint is enough to bypass them. This is the same class of issue as R0-006 M1, which was fixed with triggers.
+
+*Fix:*
+- `fileobject`: add a `BEFORE UPDATE` trigger that allows only the documented edges. Those are QUARANTINED→TYPE_VALIDATED→LIMITS_CHECKED→SCANNED→PARSED→AVAILABLE, plus any non-terminal state → REJECTED. It should also reject changes to `id`, `tenant_id`, `sha256`, `size`, `declared_*` and `created_at`.
+- `secretreference`: `REVOKE UPDATE` and `GRANT UPDATE (revoked_at)` only. Add a trigger that refuses `revoked_at` going from non-NULL back to NULL. Consider revoking `DELETE` too, so that a revoked reference cannot be deleted and recreated.
+- Add tests that run the bad UPDATEs as the runtime role and expect them to fail, in the style of the R0-006 append-only tests.
+
+**M3. The home deny list is empty by default, so the broker does not fail closed for the home network.**
+`PRESENCE_FETCH_DENY_NETWORKS` defaults to `""`. RFC 1918 and the other special ranges are blocked regardless, but the home's own **public** address is not. Through hairpin NAT, a page can then redirect the broker to the router's or a forwarded service's WAN address, or to any public block the operator owns.
+- The spec (line 35) requires the Proxmox/control/GPU/home LAN ranges to be blocked.
+- `fetch-broker.md` says to "set it on every host that runs the broker". Nothing enforces that.
+
+*Fix:*
+- When `DEBUG` is false, refuse to start (raise `ImproperlyConfigured` at app ready) if `PRESENCE_FETCH_DENY_NETWORKS` is empty. Or deny every fetch with reason `deny_list_unset`.
+- Alternatively, require an explicit sentinel value such as `none` to accept an empty list on purpose.
+- Add a test for both cases.
+
+**M4. The evidence overstates what is enforced.**
+- `report.md` says the limit is "15 s for the whole fetch (enforced by a watchdog that shuts the socket)". That is false for HTTPS (M1), and also false for DNS (L1).
+- It says "every broker fails closed". That does not hold with the default deny list (M3).
+- The spec asks for "Fetch: … duration". A recorded `duration_ms` above the limit would not be flagged anywhere.
+
+*Fix:* correct `evidence/R0/R0-008/report.md` and `docs/security/fetch-broker.md` once M1–M3 are fixed. Rerun the negative suite and store the result with the new TLS test included (it is R0-010's input).
+
+### Low
+
+**L1. DNS resolution is outside the deadline.** `system_resolver` calls `socket.getaddrinfo` with no timeout. With a resolver that sleeps 4 s and `timeout=2.0`, the fetch returned at **4.0 s**. A slow or black-holed authoritative server (attempts × timeout × search domains) can exceed 15 s.
+*Fix:* resolve in a worker thread and wait for it with `future.result(timeout=deadline - now)`. Or use a resolver with a timeout setting and give it the remaining time. Also set `options timeout:2 attempts:2` in the Worker's `resolv.conf`.
+
+**L2. HTTPS → HTTP downgrade on redirect is allowed.** `https://public.example/r-down` → `http://public.example/plain` returned 200. An allow-listed host (`allowed_hosts`) can be served over plaintext, where anyone on the path can inject the content an agent reads.
+*Fix:* deny `https`→`http` redirects (reason `scheme_downgrade`). Possibly allow it only when the policy opts in.
+
+**L3. Secret `create` is not atomic.** It does exists-check → `store.write` → DB insert in three steps. Two concurrent creates both write to OpenBao. One insert then fails on the unique constraint, and the loser's value is left as the newest orphaned version under the same path. A failed insert after a successful write also leaves a stored secret with no reference.
+*Fix:* write with KV v2 check-and-set (`{"options": {"cas": 0}, "data": …}`), so only the first writer of a new path succeeds. Alternatively, insert the reference first and set the version after the write, inside one transaction holding a lock.
+
+**L4. The trust label can be set by the caller.** `FetchResponse(..., trust_label=...)` and `UntrustedText(..., trust_label=...)` accept any value, so code that builds them can mark external content as trusted.
+*Fix:* `trust_label: str = field(default=EXTERNAL_UNTRUSTED, init=False)`. Add a one-line test that passing it raises `TypeError`.
+
+**L5. `ruff` turns off every `S` (bandit) rule in tests.** The rule `"**/test_*.py" = ["S"]` also silences S105/S106 (hard-coded passwords), and AGENTS.md says "no secrets in … fixtures".
+*Fix:* ignore only what tests need, for example `S101` and `S311`, and any socket-binding rule the local servers trigger.
+
+### Nits
+- `http://example.com:0/` is treated as the default port, because `port or default` treats 0 as false. Use `if parts.port is None`, so that `:0` is denied `port`.
+- The `(tenant_id, property_key, environment, name)` unique constraint also covers revoked rows, so a revoked secret's name can never be reused. Rotation then needs a new name. Make the constraint partial (`WHERE revoked_at IS NULL`), or document this.
+- Both broker tables have a global primary key that the app supplies. Tenant B inserting A's file ID gets `duplicate key`, which tells B the ID exists. Server-side UUIDv4 IDs make guessing impractical, so this is noted only for consistency with R0-006 M3.
+- `create(value: str)` holds the plaintext in a local variable. Wrap it in `SecretValue` at the boundary, or mark the views that call it with `@sensitive_variables("value")`, so that Django error reports cannot show it.
+- `detect_type` labels any UTF-8 file, including HTML, SVG and JS, as `text/plain`. That is safe only while every server of `read_original` sets `Content-Disposition: attachment` and `nosniff`, as the docstring says. Add a test, or a helper that returns those headers, once something serves the files.
+- Surviving mutations:
+  - removing the Content-Length precheck survives, because the read loop still caps the body. Add a test with an oversized `Content-Length` header and a short body, to prove the early deny;
+  - removing the connect-time recheck survives. That mutation is equivalent today (same addresses), so nothing to fix;
+  - removing the 6to4 unwrap survives. Python already classes `2002::/16` as private, so that is equivalent too.
+
+### What is good
+- One `fetch()` entry point. A pinned address, every DNS answer checked, and each redirect checked again with the same function.
+- Unexpected exceptions are recorded and become `FetchError("internal_error")`, so nothing passes by accident.
+- Encoded-IPv4 handling is strict: it accepts only canonical dotted-quad.
+- Archive limits count the bytes actually expanded. Encrypted and nested archives are refused, and extraction never touches the disk.
+- The object store uses a strict key pattern, writes with `O_EXCL` and mode `0600`, and the hash is checked again before processing.
+- `SecretValue` hides the value in `repr`/`str`/`format`/pickle and JSON. Every `resolve` attempt is audited, successes and denials alike.
+- **Dependency review: no new dependencies.** `uv.lock` is unchanged. The only `pyproject.toml` change is the ruff per-file ignore (L5).
+- These mutations are all caught by the tests:
+  - checking only the first address;
+  - dropping the userinfo or encoded-address check;
+  - a no-op watchdog;
+  - `_available` ignoring state;
+  - dropping the hash check;
+  - dropping the nested-archive check.
+
+
+---
+
+# FILE: `evidence/R0/R0-008/report.md`
+
+# Implementation Report — R0-008 Security Brokers
+
+Written 2026-12-01. Spec: [R0-008](../../../specs/R0/R0-008-security-brokers.md). Decisions: [ADR-0033](../../../docs/adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) (limits, OpenBao, ClamAV, Garage). No new ADR.
+
+- Starting commit: `2d0b5d1` (feat(R0-006): add append-only audit log, redaction and trace correlation), the head of `feat/R0-006-audit-observability`.
+- Resulting commit: the head of branch `feat/R0-008-security-brokers`. It contains this report, so it cannot name its own hash.
+- Base update: `origin/feat/R0-006-audit-observability` at `d80f78e` was merged in as `3b222fa`; after the review, the branch again (now including `main`) as `40fae5e`. Both merges were clean. After the re-review, `origin/main` (with R0-006, R0-007 and R0-009) was merged; conflicts in `.env.example`, `settings.py`, `pyproject.toml`, `CHANGELOG.md` and the compiled export were resolved by keeping both sides, and `0005_merge_brokers_ai` joins the two migration branches (`0003_brokers` and R0-007's `0004_run_approval`). The reviewed code is unchanged.
+- Review repair: the independent review of head `0936c30` (`evidence/R0/R0-008/independent-review.md`) requested changes; the fixes are in the commit after `40fae5e`. See Review findings.
+- Execution profile: a side session started by the operator's coordinating session and run unattended overnight; no controller exists yet (R0-011).
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: the session default.
+- Task/spec hash: sha256 `951f8909305884c44cde8989790a879665323fb1a16e22b09cb5d2ba7b071421` of `specs/R0/R0-008-security-brokers.md`.
+- Changed files: see `git diff --stat 2d0b5d1..feat/R0-008-security-brokers`.
+  - New: `apps/core/presence_core/fetch_broker.py`, `files.py`, `secret_broker.py`, their tests `test_fetch_broker.py`, `test_files.py`, `test_secret_broker.py`, migration `0003_brokers.py`, `contracts/schemas/file-object.schema.json`, `contracts/schemas/secret-reference.schema.json`, `evidence/R0/R0-008/`.
+  - Changed: `rls_testing.py` (`TenantIsolationTestCase` cleanup lifts the append-only triggers, inside one transaction, only for the `audit.*` tables a test lists), `models.py` (`FileState`, `FileObject`, `SecretReference`), `settings.py` (`PRESENCE_FETCH_DENY_NETWORKS`), `pyproject.toml` (test files keep every ruff security rule except S311 seeded randomness and S608 SQL from fixed table names), `.env.example`, the docs listed below.
+  - `docs/security/audit-ledger.md` (from R0-006) was only reformatted: ruff's markdown code-block check failed on it.
+- Migrations: `0003_brokers` creates `presence_core_fileobject` and `presence_core_secretreference`, each with forced RLS through `protect_tenant_table()` and an explicit `SELECT, INSERT, UPDATE, DELETE` grant to `presence_app` (grants are per table since the R0-003 fix; there are no default privileges), plus the guard triggers `fileobject_guard` and `secretreference_guard` (review M2). Reverse: see Tests.
+- Rollback: revert the branch, and migrate back with `manage.py migrate presence_core 0002 --database migrator`. No deployed state.
+
+## Dependencies (review)
+None added. Everything uses the Python standard library: `ipaddress`, `socket`, `ssl`, `http.client`, `urllib.request`, `zipfile`, `hashlib`. ClamAV and OpenBao are separate services (ADR-0033) reached by their network protocols; no client libraries were added for them.
+
+## What was built
+**Fetch Broker** (`fetch(request, policy)`):
+- checks every hop before it connects: scheme, userinfo, port, host form, internal names, the allow-list, and every resolved address;
+- connects to the address it checked and never looks the name up again, so DNS rebinding cannot reach an internal host;
+- the connector checks the connected peer too;
+- unwraps IPv4-mapped, NAT64 and 6to4 addresses, and denies Teredo;
+- denies non-canonical numeric hosts as `encoded_address`;
+- limits: 10 MB, 15 s for the whole fetch, 3 redirects plus a loop check, and a content-type allow-list. The deadline covers DNS (a thread pool, abandoned at the deadline), connect, the TLS handshake and the body: a watchdog shuts the socket, re-pointed at the TLS socket once it is wrapped, and each read gets only the time left. A run more than 0.5 s over is flagged `over_deadline` in the decision;
+- an empty deny list outside `DEBUG` denies every fetch (`deny_list_unset`); `none` opts out;
+- an `https` page may not redirect to `http` (`scheme_downgrade`);
+- logs every decision and writes it to the audit ledger as `fetch.decision`.
+
+**File quarantine pipeline**:
+- states `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available | rejected`;
+- each step is its own transaction, a guarded state update and an audit event;
+- a database trigger allows only the documented edges, makes `available` and `rejected` final, and keeps the file's identity columns fixed;
+- the type is detected from the content, and the extension and MIME type must agree with it;
+- zip limits (entries, encryption, nesting, real expanded bytes);
+- ClamAV INSTREAM client that fails closed;
+- extracted text comes back as `UntrustedText` labelled `EXTERNAL_UNTRUSTED`;
+- objects are named by generated IDs and written once.
+
+**Secrets Broker**:
+- `SecretReference` rows hold the backend, path and version only;
+- OpenBao KV v2 client (proxies off, error bodies never shown);
+- namespace `tenants/<tenant>/<property or _tenant>/<environment>/<name>` (E-022);
+- `SecretValue` never shows its value in str, repr, format, pickle or JSON; only `reveal()` returns it;
+- create, resolve (success, denied, failure) and revoke are audited with caller and purpose;
+- a reference whose path points outside its own namespace is denied;
+- a database trigger allows a reference to change only from not revoked to revoked;
+- OpenBao writes use check-and-set 0, so a path is written once.
+
+## Tests
+Gates, run locally on 2026-12-02 after merging `origin/main` (the review-repair run on 2026-12-01 also passed), on a database volume created from empty, with `PRESENCE_SMOKE_PORT=3471` and `PRESENCE_DB_PORT=15471`; all exit 0:
+
+| Gate | Result |
+|---|---|
+| `make check` | passed: format, lint, mypy strict, 86 core unit tests, contracts, tools, worker and infra tests, web build and 3 web smoke tests |
+| `make test-integration` | passed: 54 core and 9 worker tests, plus `makemigrations --check` |
+| `make scan-secrets` | passed, no leaks found |
+| `tools/gate_selftest.sh` | passed, every gate rejects its seeded violation |
+
+What each claim rests on. "Tested" below means a test asserts it; nothing here was tested against real sites, a real OpenBao or a real ClamAV.
+
+- Fetch negative suite (`evidence/R0/R0-008/fetch-negative-suite.txt`, for R0-010), 31 tests, deterministic. It uses a local `ThreadingHTTPServer`, a local TLS server whose certificate is made per run with `openssl`, and a fake resolver and connector; no real network. It covers:
+  - loopback; each private range; link-local; metadata (AWS, GCP, Azure, Alibaba, ECS, IPv6);
+  - IPv6 equivalents (mapped, NAT64, 6to4, Teredo, unique-local);
+  - decimal, octal, hex, short and percent-encoded hosts; port 0 is not read as the default port;
+  - disallowed schemes and confusing URLs; the configured deny list; a name with one private answer among public ones;
+  - an unset deny list denies every fetch with `DEBUG` off (`deny_list_unset`);
+  - a redirect to a private address; a redirect loop and redirect count; an https→http redirect (`scheme_downgrade`);
+  - DNS rebinding directly and on a redirect: the second answer is private, and the test asserts the connection went to the pinned address and the name was resolved once per hop;
+  - an oversized body: announced (denied before reading), unannounced, and a length header that lies;
+  - time limit, each with a 1 s limit, measured: a plain-HTTP trickle, an HTTPS body trickle, a slow DNS answer. Each must end within the limit plus a margin and not be flagged `over_deadline`. With the M1 fix removed, the HTTPS trickle ran 9.9 s. A trickled TLS handshake is also tested, as a regression check only: CPython already bounds the handshake by the socket timeout, so it passed without the fix too. The 15 s default itself is not timed;
+  - HTTPS: a successful fetch, and a certificate for the wrong name fails;
+  - content type; the allow-list; an unresolvable name;
+  - positive cases: a public endpoint, public IP literals, and a safe redirect;
+  - injected instructions in a body stay labelled untrusted data, and `trust_label` cannot be set by the caller;
+  - seeded fuzz of `check_url` and `address_class`.
+- Files:
+  - the whole pipeline from quarantined to available, with one audit row per step;
+  - read before available is denied;
+  - the runtime role cannot forge state: skipping to `available`, skipping a step, going back, rejecting without a reason, validating without a type, setting evidence without its step, changing the hash, size, name or tenant, inserting a row as `available`, or leaving `available`. With the triggers removed, every case but the tenant move (RLS) succeeded;
+  - text extraction from a zip;
+  - mismatches rejected: a zip named `.txt`, a wrong MIME type, HTML, and an executable;
+  - archive limits, including declared sizes that lie;
+  - oversized uploads rejected without being stored;
+  - malware rejected; a scanner outage fails closed and the file can be retried;
+  - a tampered object is rejected;
+  - cross-tenant reads denied;
+  - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_fileobject`;
+  - a fake clamd server;
+  - seeded fuzz over 3000 mutated inputs.
+- Secrets:
+  - the seeded secret never appears in logs, the trace context, audit rows, the business table, an exception message or a captured prompt;
+  - cross-tenant resolve is denied and audited;
+  - names in different tenants and properties do not collide;
+  - revoked references and an unavailable store fail closed;
+  - the runtime role cannot change a reference's version, path, backend, name or creator, cannot un-revoke it and cannot revoke it twice. With the trigger removed, every case succeeded;
+  - a racing create (the path already written) fails and leaves no reference; the fake OpenBao refuses a second write without check-and-set;
+  - a reference row whose path points into another tenant is denied; invalid names are rejected;
+  - SELECT/INSERT/UPDATE/DELETE isolation on `presence_core_secretreference`;
+  - a fake OpenBao server whose error responses echo the value.
+- Fetch audit: a denied fetch is recorded in the tenant ledger with a tenant, and in the platform ledger without one.
+- Reverse migration: on a volume created from empty, `migrate` to 0003 (2 tables, 2 guard triggers, 2 guard functions), back to 0002 (none of them), then forward to 0003 again (all back); every step OK. Run on 2026-12-01, before the merge of `main`; not repeated through `0005_merge_brokers_ai`.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| Rejects localhost/private/link-local/metadata and unsafe schemes | yes, negative suite |
+| Redirect revalidation tests | yes, redirect to private and rebinding on redirect |
+| Size/time limits | yes: 10 MB tested; the whole-fetch deadline tested at 1 s for plain HTTP, HTTPS and DNS (the 15 s default is configuration, not timed) |
+| File state machine QUARANTINE → AVAILABLE | yes, audited per step, and enforced by a database trigger |
+| Tenant-scoped object access | yes, RLS plus cross-tenant read tests |
+| Secret references, not raw credentials, in business modules | yes, `SecretReference` holds no value; checked by dumping the table |
+| No secrets passed to model prompts in tests | yes, a captured prompt is checked |
+| DNS rebinding between resolution and connection blocked | yes, pinned address |
+| A file cannot be read before AVAILABLE | yes |
+
+## Security checks
+- Untrusted content: fetched bodies and extracted text carry `EXTERNAL_UNTRUSTED`; nothing in the brokers reads content as instructions.
+- Fail closed, as tested: a policy denial, an unresolvable or slow name, an unset deny list, a scanner outage and an unreachable OpenBao each deny or fail without returning content or a value. Not every possible error path has its own test.
+- Production code never uses the `migrator` database alias or sets the tenant itself (checked against the rule in the R0-003 review fix).
+- Independent security review: changes requested → fixed; re-review approved at `d8fab5c` (PR comment 7320700658).
+
+## Review findings
+The independent review of head `0936c30` is saved in `evidence/R0/R0-008/independent-review.md`.
+
+| Finding | Status |
+|---|---|
+| M1 HTTPS watchdog shut the detached plain socket | fixed: the watchdog follows the TLS socket and each read gets the time left; HTTPS trickle test (9.9 s before, ~1 s after) |
+| M2 runtime role could forge file state and un-revoke secrets | fixed with triggers `fileobject_guard` and `secretreference_guard`; tests run the forged writes as `presence_app` and fail without the triggers. Not column grants: they would make the shared isolation test's zero-row UPDATE/DELETE raise. Follow-up: a pipeline-worker role, since the runtime role can still walk valid edges in order |
+| M3 empty home deny list by default | fixed: `deny_list_unset` outside `DEBUG`, `none` to opt out; tested |
+| M4 evidence overclaimed | fixed: Tests now says what each claim rests on |
+| L1 DNS outside the deadline | fixed: thread pool abandoned at the deadline; slow-DNS test. Limit: 8 hung lookups exhaust the pool (`shortcut:` in code) |
+| L2 https→http redirect allowed | fixed: `scheme_downgrade`; tested |
+| L3 secret create not atomic | fixed: OpenBao check-and-set 0; racing-create test |
+| L4 `trust_label` overridable | fixed: not an init field; tested |
+| L5 ruff ignored every S rule in tests | fixed: only S311 and S608 ignored; one S104 `noqa` with its reason |
+| Nit: port `:0` read as default | fixed; tested |
+| Nit: name unique even after revoke | follow-up: reuse needs versioned OpenBao writes, which check-and-set 0 now forbids |
+| Nit: `create()` takes a plain `str` value | follow-up: accept `SecretValue` and add `sensitive_variables` when an endpoint calls it |
+| Nit: `Content-Disposition` | already a recorded rule for the first file endpoint |
+| R0-006 hint: test cleanup can lift the audit triggers as owner | for the R0-006 re-review: the real fix is ownership by a NOLOGIN role |
+| DELETE still granted on both broker tables | follow-up: a retention role, with the isolation test adapted |
+
+Re-review of `d8fab5c`: approved. Its non-blocking findings are follow-ups, not fixed here:
+
+| Finding | Follow-up |
+|---|---|
+| L-a: no test fails when the watchdog is not re-pointed at the TLS socket (`current[0] = sock`); without it a header trickle ran 30 s | add an HTTPS header-trickle test that fails without the re-pointing |
+| L-b: a revoked secret comes back through DELETE then INSERT | `REVOKE DELETE` on `presence_core_secretreference`, adapting the shared isolation test (same as the DELETE row above) |
+| L-c: the runtime role can still walk the valid file edges to `available` | a separate pipeline-worker database role (already recorded under M2) |
+| Nit: the rule that `scan_version` changes only on entering `scanned` or `rejected` has no test | add a forged-update case for it |
+
+## Cost/tokens/cache
+Not measured.
+
+## Assumptions (also in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`)
+- `LocalObjectStore` stands in for Garage until the S3 adapter exists (marked `shortcut:` in code).
+- OpenBao is not deployed. The client is tested against a fake server; policy and token setup belong to infrastructure work.
+- ClamAV is not running here. Its CPU and memory cost on the Worker VM was **not measured**, which the spec's budget section asks for; measure it when the service is deployed.
+- HTTPS is tested against a local TLS server with a per-run certificate, not against real sites.
+- `PRESENCE_FETCH_DENY_NETWORKS` empty outside `DEBUG` denies every fetch; `none` is the explicit opt-out for a host with nothing to add.
+- Fetch is GET only. The decision log is the audit ledger (`fetch.decision`), not a separate table.
+- Parsers run in-process for plain text and zip only (marked `shortcut:`); risky formats wait for the ADR-0016 sandbox.
+- No endpoint serves files yet; the first must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- There is no rotate function; the rotation runbook covers it with create, switch callers, then revoke.
+- Defaults: allowed content types are HTML, plain text, XML, JSON, PDF, RSS and Atom; archives are limited to 1000 entries, 100 MB expanded and 100 times their own size.
+
+## Known limitations
+- The first CI run on the PR failed: the new tables had no grant, and local tests had passed only because the old local volume still held the default privileges that R0-003 removed. Fixed by the explicit grant and checked on a fresh volume.
+- The web smoke test leaves its `next start` server running after it ends (the `pnpm exec` child outlives the kill). This predates R0-008; a stale server on the smoke port makes the next run test old code. One was still on port 3471 during the repair run; the web code did not change in the repair, so that run's 3 smoke tests are not fresh evidence for it.
+- The web smoke test's default port 3199 was taken by another worktree's server; the gates ran with `PRESENCE_SMOKE_PORT=3471`.
+
+## Docs updated
+`docs/security/fetch-broker.md`, `docs/security/file-ingestion.md`, `docs/security/secrets.md` (each with limits, ranges or states and a "how to" section), `docs/security/threat-model.md`, `docs/DECISION_REGISTER.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, `.env.example`, compiled exports via `tools/build_docs.py`. `docs/handoff/STATUS.md` is left to the coordinating session.
+
+
+---
+
+# FILE: `evidence/R0/R0-009/independent-review.md`
+
+## Independent review — R0-009 infrastructure baseline (head `0d05cc6`)
+
+**Verdict: changes requested.** The design is sound and the core invariants hold in the files: Proxmox 8006/SSH only from the `management` ipset, every VM default-drop in and out, the Worker drops all RFC 1918/CGNAT/link-local before any egress, only Core reaches Data and inference, Caddy on `127.0.0.1` with admin off and a 404 catch-all, no published ports, no Docker socket, images pinned by digest, both hostnames on the control-plane domain `iamwaqargulzar.com`, no secrets in source (`edge.env` is ignored, tunnel ID is all zeros). But the edge will most likely not start as written, and the firewall install step can lock the operator out. Both are cheap to fix.
+
+What I ran (offline only, nothing touched real hosts): `python -m unittest discover -s infra/tests` → 12 pass; `bash -n` on every script → ok; `python3 tools/build_docs.py` → `links: ok`, but it rewrites the compiled exports (see L1). I did not run `caddy validate`, `cloudflared`, or `nft -c`: the images are not on this machine and I did not pull them.
+
+CI: `gates` fails only at `protected-paths` because the `Makefile` changed. That needs the owner's `owner-approved-protected-change` label after the owner reviews it. It is not a code fault.
+
+### High
+
+**H1. cloudflared most likely cannot read its credentials file.** The official `cloudflare/cloudflared` image runs as `nonroot` (uid 65532). `infra/cloudflare/README.md` step 1 says to make `/etc/presence/cloudflared-credentials.json` root-only with mode 600, so the bind mount is unreadable and the tunnel fails to start. Fix: `chown 65532:65532` the file with mode `0400` and say so in the README, or set `user: "65532:65532"` explicitly in `edge.compose.yaml` and document the ownership. Check first with `docker image inspect --format '{{.Config.User}}'` on the pinned digest.
+
+**H2. The firewall install step enables the firewall before the placeholders are replaced.** In `docs/runbooks/infrastructure-baseline.md` §1, step 2 says to copy `firewall/*.fw` into `/etc/pve/firewall/` and then replace the placeholders. Step 3 says "Before enabling … `pve-firewall compile`". But `cluster.fw` contains `enable: 1`, and pmxcfs plus `pve-firewall` apply it within seconds of the copy. For that window `management` is `192.0.2.0/24`/`198.51.100.0/24`, so the web UI and any new SSH session are dropped (only already-established sessions survive). Fix:
+1. Fill the placeholders in a staging copy (for example `/root/presence-fw/`) with `enable: 0` in `cluster.fw`.
+2. Copy it, then run `pve-firewall compile` and check the output.
+3. Arm a dead-man switch: `systemd-run --on-active=10m /usr/sbin/pve-firewall stop`.
+4. Set `enable: 1`, check access from the LAN and the VPN, then cancel the timer (`systemctl stop <unit>.timer`).
+
+Remove the wording "before enabling".
+
+### Medium
+
+**M1. The runbook never makes the Data VM pass `verify.sh core`.** §3.4 says only "install PostgreSQL":
+- Debian 13 ships PostgreSQL 17, but the project baseline is 18.7 (`compose.yaml`, ADR-0035). Name the PGDG repository with `postgresql-18` and `postgresql-18-pgvector`.
+- Nothing sets `listen_addresses = '10.77.10.30'` or adds a `pg_hba.conf` line `hostssl all all 10.77.10.20/32 scram-sha-256`. With the defaults, `expect_open data… 5432` fails.
+- Nothing installs object storage on 3900 (ADR-0033 names Garage), so `expect_open data… 3900` always fails. Either add the install step bound to `10.77.10.30`, or mark 3900 as "not deployed until R0-011" and make `verify.sh` skip it the way it skips inference.
+
+Also state the bind rule for Core: Redis and Temporal on `127.0.0.1`, with the firewall as the second layer.
+
+**M2. The restore drill has no concrete, safe procedure.** The spec's test is "a VM or database restored to a scratch target and verified". The generic drill runbook says "restore into isolated environment", but this PR defines no isolated bridge. A PBS restore of VM 130 boots with the same IP, `10.77.10.30`, on `vmbr1` next to the live Data VM. Add exact steps:
+1. Restore to a new VM ID: `qmrestore pbs:backup/vm/130/<time> 930 --unique 1`.
+2. Before the first boot, run `qm set 930 --net0 virtio,bridge=vmbr1,firewall=1,link_down=1`, or attach it to a new host-only `vmbr9` with no NAT.
+3. Start it, check it, and destroy it afterwards: `qm destroy 930 --purge`, after confirming the ID is 930.
+
+Also add the logical path: `createdb scratch && pg_restore -d scratch <file>.dump`, plus a row count and RLS spot-check. The template also lacks the PBS snapshot ID and the pg_dump file name as separate fields.
+
+**M3. The rollback is destructive without guards, and the spec's "snapshot before each change" is missing.**
+- The rollback section says "`qm destroy` the VMs" with no condition. After the restore drill, the Data VM holds real data. Make it: back up and verify first (`vzdump 130 --storage pbs`), destroy only VMs created in this run, and confirm the VM ID before each `qm destroy`.
+- The spec's rollback says "VM snapshots before each configuration change". The runbook never asks for `qm snapshot <id> pre-<change>` before steps 3–5. Add that.
+- Removing the `interfaces` block while the VMs run cuts them off. Stop the VMs first.
+
+**M4. The console relies on one manual Cloudflare Access setting, with no origin check.** `cloudflared.yml` sends every hostname to Caddy, and Caddy proxies `console.*` to Core with no Access JWT check. If the Access application is deleted, renamed, or given a bypass path, the console is public. Fix: give the console its own ingress rule with `originRequest.access: {required: true, teamName: <team>, audTag: [<aud>]}` (cloudflared then rejects requests without a valid Access token), keep the catch-all to Caddy, and add a test for it. This also turns the "unauthenticated → sign-in redirect" acceptance item into configuration in the repository instead of a dashboard setting.
+
+**M5. PBS permissions and retention.** With host A's user limited to `DatastoreBackup`, client-side pruning from the job (`--prune-backups` in `vms.sh`) may fail for lack of prune rights. Granting more rights would let a compromised host A delete its own backups, which is the "backup server holds everything" threat. Fix: keep host A on `DatastoreBackup`, move retention to a PBS prune job plus a verify job on host C (7/4/6), and drop `--prune-backups` from the PVE job. Run the GC on host C.
+
+### Low
+
+- **L1. Stale compiled docs.** Running `python3 tools/build_docs.py` on the head changes `docs/COMPLETE_CONTEXT_EXPORT.md` (the R0-002 "Fixed after the first parallel runs" section and the new secret-scan paragraph of the report are missing), plus `INDEX.md` and `MASTER_SPEC.md`. Rerun it and commit the result.
+- **L2. cloudflared metrics listener.** Recent container builds bind the metrics server to `0.0.0.0` by default, so with `network_mode: host` it listens on the Edge VM's `vmbr1` address. The VM firewall drops it, but §4's check that `ss -tlnp` shows only `127.0.0.1:8080` and SSH would then fail. Add `--metrics 127.0.0.1:20241` to the command.
+- **L3. `verify.sh` gaps.**
+  - Closed checks pass if a name does not resolve. Add a `getent hosts` check before the `data`/`core`/`inference` probes in `worker`.
+  - The Worker's own gateway (`10.77.20.1` 22/8006) and the Edge VM are not probed.
+  - There is no `edge` role. The spec's threat "management interface reachable from Worker **or Edge**" needs one: Proxmox, Data 5432/3900 and inference closed, Core 3000 open.
+  - `internet` checks only IPv4. Add `WAN_IP6`, the host's global IPv6 address if the ISP delegates one.
+- **L4. IPv6 and the `private` ipset.** The ipset is IPv4 only, and the final `OUT ACCEPT` rules allow any IPv6 destination, including `fe80::/10` neighbours on the same bridge. Inbound `policy_in: DROP` on each VM covers it today. Still, add `fc00::/7` and `fe80::/10`, or disable IPv6 on `vmbr1`/`vmbr2` (`net.ipv6.conf.vmbrN.disable_ipv6=1`). Consider adding `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4` and `240.0.0.0/4` to the `private` ipset too, and test that the site's own public IP (router hairpin) is closed from the Worker.
+- **L5. Host forwarding.** `ip_forward=1` turns host A into a router for LAN hosts that add a route to `10.77.0.0/16`. The VM ingress rules hold, but add a host rule: `iptables -A FORWARD -i vmbr0 -o vmbr+ -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP`, and set `rp_filter=1` on `vmbr1`/`vmbr2`. Also:
+  - `ip_forward` and the `fwbr+` conntrack-zone rule live only on `vmbr1`, so `ifdown vmbr1` breaks `vmbr2`. Move them to a sysctl file, or to both bridges.
+  - On PVE 9 with the opt-in nftables `proxmox-firewall` there are no `fwbr` devices. Note that the files assume the iptables backend.
+- **L6. Pinning.**
+  - Debian is fetched from `…/trixie/latest/` and checked against a checksum from the same directory. Pin a dated image directory and record its SHA-512 in the repository.
+  - "Install Docker" names no source or version. Use Docker's apt repository pinned to a version, or Debian's `docker.io`.
+  - `cloudflared tunnel login` needs a cloudflared binary that the runbook never installs. Run it through the pinned image instead.
+- **L7. `pg-backup.sh`.**
+  - If the `psql` inside `for db in $(...)` fails, `set -e` does not fire, so the run dumps no databases and still exits 0. Read the list into a variable first (`dbs=$(…)`) and fail if it is empty.
+  - Leftover `.partial` files are never pruned.
+  - A failed cron run raises no alert, although the spec's observability section asks for backup success. Add `|| logger -p user.err` or a notification hook.
+- **L8.** Resource headroom (spec: "record allocations and remaining headroom") is only assumed. Leave it as an owner item in the report.
+
+### Checked and fine
+- No administrative service is published. The tunnel targets only `127.0.0.1:8080`.
+- The VM NICs all have `firewall=1`.
+- SSH to the VMs is allowed only from the host bridge addresses.
+- On the inference host, nftables drops by default, opens only 8443 from host A, and allows SSH only from the management set.
+- No tenant or untrusted hostname is introduced.
+- The documentation ranges keep real addresses out of the public repository.
+- There is no `--no-verify`.
+- The secret-scan history is explained in the report.
+
+Repairs go to a separate session. I pushed nothing and added no labels.
+
+
+---
+
+# FILE: `evidence/R0/R0-009/report.md`
+
+# Implementation Report — R0-009 Proxmox, Network and Backup Baseline
+
+Written 2026-11-25. Spec: [R0-009](../../../specs/R0/R0-009-infrastructure-baseline.md). Runbook: [infrastructure baseline](../../../docs/runbooks/infrastructure-baseline.md).
+
+- Starting commit: `1f5d8a4` (docs(R0-002): record public repository and branch protection on main), on `feat/R0-002-ci-environments`.
+- Resulting commit: the head of branch `feat/R0-009-infrastructure-baseline`. It contains this report, so it cannot name its own hash.
+- Execution profile: side session started by the operator's main session while the owner was away; no controller yet (R0-011).
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: default for the session.
+- Task/spec hash: sha256 `8627aa86830baefba99e2c359e91672de9a2c480ab9a627b4e30847d7aab8ac8` of `specs/R0/R0-009-infrastructure-baseline.md` (revision 3).
+- Changed files: new `infra/proxmox/` (firewall files, bridges, hosts, `vms.sh`, `inference-host.nft`, `scripts/pg-backup.sh`, `scripts/verify.sh`), `infra/compose/` (edge compose, Caddyfile, env example), `infra/cloudflare/cloudflared.yml`, `infra/tests/test_infra.py`, the three `infra/*/README.md`, `docs/runbooks/infrastructure-baseline.md`, this folder. One line added to the `Makefile` `test` target.
+- Migrations: none.
+- Rollback: revert the branch. Nothing was applied to any host; the runbook has its own rollback section for when the owner applies it.
+
+## Versions (checked against official sources on 2026-11-25)
+Sources: GitHub releases API for the projects, `docker buildx imagetools inspect` for digests, Debian release page.
+
+| Item | Pinned | Note |
+|---|---|---|
+| cloudflared | 2026.11.2, digest `sha256:55c7e3e8…3af6` | newest release (2026-11-23) |
+| Caddy | 2.11.9-alpine, digest `sha256:003a9780…f0` | newest release (2026-11-05) |
+| Debian (VM image) | 13 "trixie" (13.8 current) | image checksum checked by the operator at download (runbook step 3) |
+| Proxmox VE, PBS | not pinned | the installed version is recorded by the owner (assumption: VE 9, PBS 4) |
+
+## Dependencies (review)
+No package dependency added. Two container images are used on the Edge VM only.
+
+| Item | Licence | Maintenance | Why needed / duplication |
+|---|---|---|---|
+| cloudflared (image) | Apache-2.0 | Cloudflare, releases monthly | the tunnel ingress chosen in ADR-0006; nothing else in the repo does this |
+| Caddy (image) | Apache-2.0 | active, release 2026-11-05 | the origin router named in ADR-0006 |
+
+Both run with host networking because Caddy must reach `core.presence.internal` and cloudflared must reach Caddy on 127.0.0.1; neither publishes a port or mounts the Docker socket. Caddy's admin API is off.
+
+## Tests
+- `make check` passes, including the offline tests (18 after the review repair) in `infra/tests/test_infra.py`: default-drop policies on every VM and the cluster, every inbound accept names a source, SSH only from the Proxmox host, private ranges dropped before general egress, the Worker's first outbound rule drops all private ranges, only Core reaches Data and the inference host, every VM NIC has the firewall on, the inference host drops by default and never opens the raw model ports, the edge publishes no ports and pins images by digest, Caddy binds to 127.0.0.1 with the admin API off and a 404 catch-all, the tunnel sends everything to Caddy.
+- Validated with the real tools: `docker compose config -q` (edge compose), `caddy validate` 2.11.9 (Caddyfile), `cloudflared tunnel ingress validate` and `ingress rule` 2026.11.2, `nft -c` in an unprivileged namespace (inference host rules), `bash -n` on all scripts. Not wired into `make`: they need Docker and the images; the offline tests guard the exposure rules.
+- `python3 tools/build_docs.py`: `links: ok`.
+
+## Security checks
+- No real address, hostname or key in the repository: LAN values are documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`) to be replaced on the host; the internal 10.77.x ranges are private. The only real names are the already public `console.iamwaqargulzar.com` and the proposed `edge-test.iamwaqargulzar.com`.
+- Tunnel credentials stay in a root-only file on the Edge VM; `edge.env` is ignored by `.gitignore`.
+- Proxmox (8006, SSH) open only to the management set; PostgreSQL and object storage only to Core; inference raw ports bound to localhost and closed in nftables; no Docker socket mounted; nothing listens on the Edge VM's LAN side.
+- The Worker cannot reach the management LAN, the router, the Proxmox host, the Data VM or the inference host.
+- Nothing was connected to or applied on a real host.
+- Secret scan: none of this branch's commits used `--no-verify`. The pre-commit hook ran on commits `1bc2536` and `d8f5b24`, but its gitleaks container could not read the worktree's `.git`. It printed "not a git repository", scanned 0 commits and still passed, so those two commits were not really scanned. After merging the R0-002 fix (`f208a1c`), which mounts the shared `.git`, `make scan-secrets` scanned all 9 commits of HEAD's history and found no leaks. `make check` and `tools/gate_selftest.sh` also pass. The self-test confirms that `scan-staged` rejects a seeded credential in this worktree. This report's commit was the first one the hook really scanned.
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| Worker cannot reach management, Proxmox, Data database port, inference raw ports | rules written and tested offline; `verify.sh worker` and `verify.sh edge` on hardware: **owner** |
+| Core resolves and reaches the inference hostname | rules and hosts file written; `verify.sh core`: **owner** |
+| From the Internet only the test hostname answers; console gives only the sign-in redirect | edge config validated; Access set-up in `infra/cloudflare/README.md`; `verify.sh internet`: **owner** |
+| One restore drill recorded | template `restore-drill.md`; drill: **owner** |
+| Recovery objectives written and compared with the drill | objectives in `docs/infrastructure/backup-disaster-recovery.md`; comparison after the drill: **owner** |
+| External scan shows nothing else listening | `verify.sh internet` port loop, optional `nmap`: **owner** |
+| All of the above with the inference host off (E-062) | `verify.sh core` with `INFERENCE_OFF=1`: **owner** |
+| Site loss (E-084), outage (E-085) | rebuild path and UPS/clean shutdown in the backup doc and runbook; UPS test: **owner** |
+
+## Still needs the owner on real hardware
+1. Fill the placeholders and apply runbook steps 1–6 on hosts A, B (optional) and C.
+2. Store the PBS encryption key offline.
+3. Create the tunnel, DNS records and the Cloudflare Access application.
+4. Run `verify.sh worker`, `edge`, `core` (inference on and off) and `internet`; paste redacted output here.
+5. Run one restore drill and fill `restore-drill.md`; compare with the objectives.
+6. Pull mains power once to test the UPS shutdown.
+7. Confirm or correct the assumptions in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md` (R0-009 section), especially the VM sizes and address ranges.
+8. Record VM allocations and the remaining CPU, RAM and disk headroom on host A (spec: Cost; review L8).
+
+## Reviewer
+Independent review on PR #3 at head `0d05cc6`: changes requested, 2 high, 5 medium, 8 low ([independent-review.md](independent-review.md)). The owner should still review the firewall files and the topology table before applying them.
+
+## Review repair (2026-12-01)
+Starting point: `origin/main` merged in (R0-002 merged; the PR now targets `main`).
+
+| Finding | Repair |
+|---|---|
+| H1 cloudflared cannot read root-only credentials | Checked: the pinned image's user is `65532:65532`. The compose file sets `user: "65532:65532"`; the README installs the credentials with owner 65532 and mode 0400. Test added. |
+| H2 firewall enabled before placeholders replaced | Runbook section 1: stage in `/root/presence-fw/` with `enable: 0`, check that no placeholder is left, copy, `pve-firewall compile`, arm a 10-minute `systemd-run` dead-man switch, enable, check from the LAN and the VPN, cancel. "Before enabling" wording removed. |
+| M1 Data VM never passes `verify.sh core` | Runbook 3.4: PGDG `postgresql-18` and `postgresql-18-pgvector`, `listen_addresses`, a single `hostssl … 10.77.10.20/32 scram-sha-256` line. Object storage is deferred to R0-008 with `OBJECT_STORE_OFF=1` in `verify.sh`. Runbook 3.5 gives the Core bind rule. |
+| M2 restore drill unsafe and vague | Runbook section 8: `qmrestore … 930 --unique 1`, then `link_down=1` and `onboot 0` before the first boot. A logical restore into `scratch_restore`, a row-count check and an RLS check, and a guarded `qm destroy 930 --purge`. The drill template has separate PBS snapshot and dump-file fields. |
+| M3 destructive rollback, no snapshots | Runbook: `qm snapshot <id> pre-<change>` before each VM change, and a copy of `/etc/network/interfaces` first. The rollback backs up VM 130 first, confirms each VM name before `qm destroy`, stops the VMs before restoring the interfaces, and turns the firewall off last. |
+| M4 console protected only by a dashboard setting | `cloudflared.yml` has a console rule with `originRequest.access.required: true` (team and AUD tag are `REPLACE-` placeholders filled on the VM). Validated with `cloudflared tunnel ingress validate` and `ingress rule`. Test added. |
+| M5 PBS prune rights | `--prune-backups` removed from the PVE job. Runbook section 2 adds prune, GC and verify jobs on host C (7/4/6) and sets host A's storage to "keep all". Backup doc and Decision Register updated. Test added. |
+| L1 stale compiled docs | `build_docs.py` rerun and committed. |
+| L2 metrics on 0.0.0.0 | Checked in the pinned image's help. Added `--metrics 127.0.0.1:20241`; the runbook's `ss` check lists it. |
+| L3 `verify.sh` gaps | `resolves` check before closed probes; Worker probes its gateway, Edge and the site's public IP (hairpin); new `edge` role; optional `WAN_IP6` in `internet`. |
+| L4 IPv6 and special ranges | Added `0.0.0.0/8`, `127.0.0.0/8`, `224.0.0.0/4`, `240.0.0.0/4` and `fc00::/7` to `private`; IPv6 disabled on `vmbr1`/`vmbr2`; Worker hairpin check. Not added: `fe80::/10`, because it could break neighbour discovery (assumption recorded). |
+| L5 host forwarding | Each bridge drops new LAN-to-bridge connections in `FORWARD`, sets `rp_filter=1` and `ip_forward`, and adds the conntrack-zone rule if it is missing, so neither bridge depends on the other. The iptables-backend assumption is noted in the file and in the assumptions. |
+| L6 pinning | Debian image pinned to the dated build `20261123-2671`, with its SHA-512 (from the official `SHA512SUMS`) in the runbook. Docker from Docker's apt repository, with `apt-mark hold`; the exact version is recorded at install. Tunnel login runs through the pinned image. |
+| L7 `pg-backup.sh` | Reads the database list first and fails if it is empty; also dumps `postgres`. Prunes old `.partial` files. A failure logs `user.err` (tag `pg-backup`). Two stub-based tests added. |
+| L8 resource headroom | Left to the owner (item 8 below). |
+
+Follow-ups, not fixed: Docker is held at whatever version is current at install rather than a version written in the repository; `fe80::/10` is left out of the egress drop; the review's PBS and `qmrestore` steps are unverified until the first drill.
+
+Checks after the repair:
+- These pass: `make check` (18 infra tests), `make scan-secrets`, `tools/gate_selftest.sh` and `python3 tools/build_docs.py` (`links: ok`).
+- These also pass: `docker compose config -q`, `caddy validate` 2.11.9, `cloudflared tunnel ingress validate` and `ingress rule` 2026.11.2, `nft -c`, `bash -n` on all scripts, and `ruff check infra`.
+
+## Cost/tokens/cache
+Not measured; the desktop session does not expose usage to the worker. No paid service used.
+
+## Known limitations
+- `shortcut:` nightly dump gives RPO 24 h; WAL archiving is needed before the first client's production data.
+- `shortcut:` internal names come from a hosts file; move to router DNS when more hosts need names.
+- The Worker's egress to the Internet is open; R0-012 narrows it.
+- The inference gateway port (8443) is a placeholder until the gateway is built.
+- No ADR added, to avoid a number clash with sessions running in parallel; the decisions are in the Decision Register under Infrastructure and Backups.
+
+## Docs updated
+`infra/*/README.md`, `docs/infrastructure/topology.md`, `docs/infrastructure/backup-disaster-recovery.md`, `docs/runbooks/backup-restore-drill.md`, new `docs/runbooks/infrastructure-baseline.md`, `docs/DECISION_REGISTER.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`.
+
+
+---
+
+# FILE: `evidence/R0/R0-009/restore-drill.md`
+
+# Restore drill — R0-009
+
+To be filled in by the operator after the drill (`docs/runbooks/infrastructure-baseline.md` section 8). Redact hostnames and addresses.
+
+| Field | Value |
+|---|---|
+| Date | not run yet |
+| PBS snapshot ID (for example `vm/130/<time>`) | |
+| pg_dump file restored into `scratch_restore` | |
+| Restored into | VM 930, `link_down=1` |
+| Steps that failed | |
+| Elapsed time to a working Data VM | |
+| Data-loss window (backup time to failure time) | |
+| Compared with objectives (RPO 24 h, RTO 4 h) | |
+| Row counts match live (tables checked) | |
+| RLS on and forced on every tenant table | |
+| VM 930 destroyed (`qm destroy 930 --purge`) | |
+| Remediation | |
+
+
+---
+
+# FILE: `evidence/R0/R0-011/report.md`
+
+# Implementation Report — R0-011 Development Controller and Worker Adapters
+
+Written 2026-12-02. Spec: [R0-011](../../../specs/R0/R0-011-openhands-prime-controller.md), revision 3 (its "ADR-0030 amendments" section overrides older text). Decisions: ADR-0025 to ADR-0028, ADR-0030, ADR-0033, and new [ADR-0040](../../../docs/adrs/ADR-0040-in-repo-development-controller.md).
+
+- Starting commit: `f586058` (Merge pull request #9, R0-007), on `main`.
+- Resulting commit: the head of branch `feat/R0-011-openhands-prime-controller`. It contains this report, so it cannot name its own hash.
+- Execution profile: an autonomous session that another operator-started session launched; the owner was away. No controller existed yet; this task builds it.
+- Harness: Claude Code, desktop app.
+- Model: Claude Opus 5.5 (`claude-opus-5-5`).
+- Reasoning: the session default.
+- Task/spec hash: sha256 `8085339b5562dfa4c8aa68531c071d2bbca6af2f7223a64411ee6c26c2a40392` of `specs/R0/R0-011-openhands-prime-controller.md`.
+- Changed files: see `git diff --stat f586058..feat/R0-011-openhands-prime-controller`.
+  - New:
+    - `apps/core/presence_core/devctl/`: `contracts.py` (states, transitions, events, limits, run spec), `models.py`, `controller.py`, `adapters.py`, `git.py`, `taskgraph.py`, `views.py`, `fake_harness.py`, `tests.py`;
+    - `management/commands/devctl.py`;
+    - migration `0005_devctl.py`;
+    - `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`;
+    - `evidence/R0/R0-011/`.
+  - Changed: `settings.py` (`PRESENCE_DEVCTL`), `urls.py` (`/api/dev/runs`), `ai/registry_seed.json` (controller `presence-direct` selected, OpenHands `not-deployed`, Claude Code pinned 2.1.331), `ai/models.py` (`RunApproval` database default and 24-hour check), `ai/interfaces.py` (the R0-007 Protocols now match the implementation), `ai/tests.py`, `contracts/schemas/development-run.schema.json` (now the run report). Docs are listed below.
+- Migration: `0005_devctl` creates `DevelopmentRun`, `TaskLease` (partial unique index: one unreleased lease per task), `DevelopmentEvent` and `UsageRecord`, grants the runtime role SELECT/INSERT and column-limited UPDATE only (no DELETE), adds a state-machine trigger on `DevelopmentRun`, binds `RunApproval` to run and profile, and adds a database default for `approved_at` and a check that expiry is at most 24 hours later; the runtime role stays read-only on `RunApproval`. Reverse tested by hand on a fresh scratch database (forward, `migrate presence_core 0004 --database migrator`, forward, back, forward: all OK, 2026-12-02); CI migrates every test database from empty but never runs the reverse.
+- Rollback: revert the branch, then `manage.py migrate presence_core 0004 --database migrator`. Run history is lost; no deployed state exists.
+
+## What was built
+- **Controller** (`devctl/controller.py`), registered as `presence-direct`. OpenHands is not deployed: it conflicts with the `AGENTS.md` rule to build product features here and not deploy other applications; ADR-0040 records the conflict and the decision.
+  - State machine with all 19 spec states; every change is compare-and-set on `version` and audited (`devctl.transition`) in the same transaction.
+  - All 12 spec operations: `register_task_graph`, `ready_tasks` (reads `depends_on` from `specs/`), `acquire_lease` (renewed while running, expires after 5 min), `create_workspace` (worktree per run at the pinned commit), `launch_worker`, `monitor_worker`, `execute_gate_policy`, `request_review`, `integrate_candidate` (commits a `dev/<task>-<run>` branch and checks it merges into the base), `recover_orphaned_run`, `cancel_run`, `aggregate_usage`.
+  - Pins per run: spec sha256, start commit, authority revision (Git object IDs of `AGENTS.md` and `docs/adrs/` at the start commit), controller id/version/mode, execution profile and revision, sandbox profile, gate policy and revision, allowed paths, tools, network, limits. A spec changed after pinning blocks the run.
+  - `Limits` (wall time, model calls, tokens, children, child depth, retries, USD) checked on every event; a breach stops the tree and ends in `TIMED_OUT` or `BUDGET_EXHAUSTED`.
+  - Controller modes `DETERMINISTIC` (default) and `REASONING_ESCALATION` (recorded only). The controller has no model client; each finished run writes a controller usage record with `model_calls = 0`, grade A; non-zero raises `devctl.controller_llm_alert` (E-041).
+- **Approval gate** (E-061, E-066): an `OPERATOR_SUBSCRIPTION` run started by a schedule is refused at submission; an operator-started one waits in READY until a live `RunApproval` exists, and the approval is checked again immediately before launch (expired → `BLOCKED`).
+- **Adapters** (`devctl/adapters.py`): one process adapter implementing all 13 spec operations, with `ClaudeCodeWorkerAdapter` (primary, `claude --print --input-format stream-json --output-format stream-json`, the Agent SDK protocol) and `PrimeWorkerAdapter` (`prime-agent --mode rpc --no-self-refine`).
+  - Own process group, run marker in the environment, environment built from an allow-list.
+  - Startup handshake fails closed on version, model, working directory, session, credential source (subscription vs API key); Prime also reasoning, session directory and stale children.
+  - Events normalised to 17 Presence types and stored redacted; raw output goes, redacted, to an artifact file outside the database.
+  - Usage per actor (parent, each child) with grades: C for API, D for subscription (estimates); reasoning tokens stored as unavailable (X).
+  - `stop_tree` kills the group and any process with the run marker, then verifies nothing survives.
+  - Provider limits (subscription window or paid credit) are both "limit reached" with a reason and reset time; the adapter does not depend on how usage is billed.
+- **Independent verification**: the worker's claim is ignored. The controller diffs the workspace against the pinned commit, refuses any change to a protected path (list read at the pinned commit) or the task spec, applies the diff in a fresh worktree and runs the gate policy's argv commands there with a scrubbed environment and a timeout, recording exit codes. Deterministic review: non-empty change, only `allowed_paths`.
+- **Operator access**: `manage.py devctl submit|approve|cancel|requeue|run|tick|ready|show`. The four spec endpoints exist under `/api/dev/runs` and answer 403 to everyone until R0-004 provides operator identity.
+- **Contract**: `development-run.schema.json` rewritten (draft 2020-12, `additionalProperties: false`) to describe the run report; the success test validates a real report against it.
+
+## Dependencies (review)
+None added. Standard library for processes and signals (`subprocess`, `os.killpg`, `/proc` scan); `git` CLI already required; `jsonschema` already a dev dependency (tests only). No code was copied from OpenHands, Prime or the Claude Agent SDK.
+
+## Tests
+20 tests in `apps/core/presence_core/devctl/tests.py`, all through the fake harness (`devctl/fake_harness.py`), which speaks both protocols. No real Claude Code, Prime or OpenHands process was started and no credential was used.
+- Contract (unit): every state has a rule and terminal states are final; `depends_on` parsing; profile checks; every operator endpoint refuses without identity.
+- Adapter conformance (unit, run for both adapters):
+  - success: events, graded usage, changed files;
+  - handshake fails closed on wrong version, model, working directory and stale children;
+  - wrong credential source fails closed;
+  - `stop_tree` kills an escaped grandchild (new session, same marker);
+  - rate limit and children are reported;
+  - Prime argv always disables self-refinement.
+- Controller (integration, PostgreSQL with real roles):
+  - both workers take the fixture task to `MERGE_CANDIDATE` with gates rerun independently; the transition list is exact and the report validates against the schema;
+  - a subscription run without approval never reaches `WORKER_RUNNING`; an approval that expires before launch gives `BLOCKED`; a scheduled start is refused;
+  - a worker that claims success with failing tests ends `GATE_FAILED`; tampering with a protected test or the spec ends `GATE_FAILED`; a path outside `allowed_paths` ends `REVIEW_FAILED`; a wrong model fails the handshake;
+  - a usage limit ends `BUDGET_EXHAUSTED` with the reason; the run resumes the same session, or is rerouted to an API profile;
+  - child-count and wall-time limits stop the worker;
+  - cancel kills every process of the run and releases the lease;
+  - two controllers contend: one lease, one worker; after the leaseholder dies, recovery resumes the same session with no second `RUN_STARTED`;
+  - dependency order and spec pinning;
+  - controller model calls raise the alert;
+  - the runtime role cannot delete run records.
+
+Gate results, run locally on 2026-12-02 on the final tree:
+
+| Gate | Result |
+|---|---|
+| `make check` (fmt-check, lint, typecheck of 53 files, unit tests, web) | passed |
+| `make test-integration` (makemigrations --check, 43 + 9 integration tests) | passed |
+| `make scan-secrets` | passed (no leaks) |
+| `tools/gate_selftest.sh` | passed |
+| `python3 tools/build_docs.py` | `links: ok` |
+
+## Security checks
+- No production secrets: worker and gate environments are allow-listed; the gate environment drops the worker's variables. Raw output is redacted before it is written.
+- A worker cannot change its spec, protected tests or gates for its own run: all are read from the pinned commit.
+- No TUI scraping, no OAuth token handling, no header imitation: the official CLIs in their documented machine modes, logged in by the harness itself.
+- Subscription runs need a recorded operator approval checked twice; LLM output never authorizes anything.
+- Runtime role cannot delete runs, leases, events or usage.
+- Limits: gates run without a sandbox until R0-012 (`sandbox_profile_id = none-r0-012`); worker stderr is discarded (`shortcut:` comment).
+
+## Acceptance criteria
+| Criterion | Result |
+|---|---|
+| DevelopmentRun schema, entity, state machine | yes |
+| Lease prevents a duplicate active worker | yes; contention and recovery tests |
+| Isolated worktree allocation and cleanup | yes |
+| Prime handshake checks version, model, reasoning, cwd, session isolation | yes, against the fake harness; Prime event names are assumed |
+| Event stream normalised and persisted with redaction | yes |
+| Parent and subagent usage attributed when exposed | yes |
+| Cancel/timeout stops root and run-owned children | yes |
+| Independent gate runner after worker completion | yes |
+| Controller and worker usage recorded separately | yes |
+| Fallback operates Prime directly without OpenHands | yes; it is the only path (ADR-0040) |
+| Integration test uses a tiny safe fixture repo | yes |
+| Spec changed after pinning is not accepted | yes |
+| DETERMINISTIC run records zero controller LLM calls | yes |
+| Fixture task completes through `ClaudeCodeWorkerAdapter` with the same verification | yes |
+| Subscription run without approval never reaches WORKER_RUNNING | yes |
+| Subscription rate limit → BUDGET_EXHAUSTED, resumable or reroutable | yes |
+| **DoD:** one real low-risk task run end to end with telemetry | **open**: tests may use the fake harness only; needs the owner to approve a real run |
+| **DoD:** independent review of the process-control code | **pending** |
+
+## Assumptions (also in `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`)
+- OpenHands is not deployed (ADR-0040); the owner may reverse this.
+- State in PostgreSQL; a Temporal (R0-005) wrapper is deferred. `devctl run` is the driver; `tick` from a short-lived process leaves a launched worker for the next tick to recover.
+- Prime RPC event names and the `ready` handshake fields are assumed; check by hand before the first real Prime run.
+- Claude Code's `init` message does not report reasoning effort, so it is passed but not verified.
+- Version drift: the seed pins Claude Code 2.1.331; this machine has 2.1.332. The handshake would refuse it; update the seed before a real run. Prime 0.7.1 pinned; not run.
+- Approvals are written with the owner's database role from a terminal; the runtime role stays read-only on `RunApproval` (as R0-007 left it).
+- Review inside the controller is deterministic; model and owner review stay on the pull request.
+
+## Reviewer
+Independent review done by the operator's review session on 2026-12-02; findings and fixes below. The owner reviews the draft pull request and accepts or rejects ADR-0040 (now Proposed).
+
+## Fixed after the independent review
+- **B1 (approvals).** The runtime INSERT grant on `RunApproval` is gone; R0-007's SELECT-only grant and `test_runtime_role_cannot_record_or_change_approvals` are back unchanged. Only a live approval authorizes a subscription run, never `started_by`. `devctl approve` needs a TTY, no run marker and the owner's database role; `run`/`tick` refuse while that role is configured; the approve endpoint is removed. Tests: `test_approvals_come_only_from_the_owner_at_a_terminal` (non-TTY and in-run approve refused, runtime insert raises), `test_subscription_run_never_starts_without_recorded_approval` (`operator:x` without an approval never reaches LEASED). R0-004 (PR #7) alone does not fix this: its endpoint would run as the runtime role.
+- **M1 (run integrity).** The runtime UPDATE grant on `developmentrun` is limited to lifecycle columns; a trigger refuses state changes outside the 39 transitions and any MERGE_CANDIDATE without non-empty, all-zero gate exit codes and a candidate commit (`test_database_enforces_the_state_machine_and_pinned_columns`). Gates get a fresh empty `HOME` (`test_gates_get_a_fresh_home`). A separate Unix user for gates is left to R0-012 (`shortcut:` comment in `controller.py`).
+- **M2 (harness config).** Claude Code starts with `--setting-sources=`, a controller-written `--settings` file (hooks off, project MCP servers off) and `--strict-mcp-config`; the fake harness refuses to start otherwise. `.claude/*`, `.mcp.json`, `CLAUDE.md` and `AGENTS.md` are controller-protected, and a resume is refused (`resume_refused:protected_path_modified`) when the workspace touched a protected path (`test_resume_is_refused_after_the_worker_touched_harness_settings`, scenario `settings_then_limit`).
+- **m1 (approval binding).** Approvals carry `run_id` and `execution_profile_id`; a reroute clears `approval_id` and needs a fresh approval (`test_reroute_to_a_subscription_profile_needs_a_fresh_approval`).
+- **m2 (gate config).** `pyproject.toml`, `uv.lock`, `.pre-commit-config.yaml`, the web `package.json`, lock file, `tsconfig*.json` and ESLint config are controller-protected.
+- **m3 (ADR status).** ADR-0040 is Proposed. Owner follow-ups: spec R0-011 revision 4 (drop OpenHands as the controller), `AGENTS.md:115` ("OpenHands/controller owns…").
+- **n1.** `submit` without `--allowed-path` is refused (`no_allowed_paths`).
+- **n2.** The reverse migration is not exercised in CI (adding it touches the protected Makefile/CI); checked by hand, see Migration above.
+
+After the fixes, `origin/main` (R0-004 identity and R0-008 brokers) was merged in, with an empty merge migration `0006_merge_devctl_brokers`; `makemigrations --check` is clean and `make check` (99 core tests) and `make test-integration` (98 + 9) pass. The `/api/dev/runs` endpoints still answer 403: wiring them to R0-004's operator identity is a follow-up, and approvals stay terminal-only until an approver role exists.
+
+Second review (N1, N2):
+- **N1.** R0-003's `check_no_runtime_migrator` refused every `manage.py` command outside migrate and test, so `devctl approve` could never run for real. It now also exempts exactly `manage.py devctl approve`. `approve` asks for the owner's database password with `getpass` instead of reading it from the environment, and keeps its terminal and run-marker checks. Test: `test_real_approve_command_passes_the_role_guard_and_needs_a_terminal` starts a real `manage.py devctl approve` with stdin from `/dev/null` and the owner's variable set; it gets past the guard and is refused at the terminal check. The guard's unit tests cover the exemption and its near misses.
+- **N2.** The MERGE_CANDIDATE trigger checks the shape of the gate results, not where they came from: the runtime role can still walk legal edges with a forged `result`. A `shortcut:` comment in `0005_devctl` records that R0-010's Release Controller must re-run the gates on the candidate commit before it treats MERGE_CANDIDATE as evidence.
+
+Limits: MERGE_CANDIDATE is not evidence on its own until R0-010 re-runs the gates (N2); gates run as the controller's Unix user until R0-012; `CONTROLLER_PROTECTED` should move into `.github/protected-paths` (owner-only); a terminal plus the owner's password proves presence, not identity (R0-004 sign-in plus an approver role should replace it); `--setting-sources=` and `--strict-mcp-config` are not yet checked against the real CLI; Prime may still read workspace configuration; gates with an empty `HOME` may need a warm uv cache on the Worker VM.
+
+## Cost/tokens/cache
+Not measured for the session. All tests use the fake harness and spend nothing.
+
+## Known limitations
+- No sandbox for gates (R0-012); worker stderr discarded.
+- No Temporal workflow; one controller process per Worker VM.
+- Endpoints are 403 until R0-004.
+- Reverse migration checked by hand (automating it changes the protected Makefile).
+- The local dev database in this worktree still has the first draft of 0005 applied; reset it (`make services-down`, remove the volume, `make migrate`) before using it.
+
+## Docs updated
+`docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`, `docs/ai/openhands-prime-development-factory.md`, `docs/ai/prime-worker-adapter.md`, `docs/ai/openhands-controller-start.md`, `docs/DECISION_REGISTER.md`, `docs/security/audit-ledger.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
+
+
+---
+
 # FILE: `evidence/README.md`
 
 # Evidence
@@ -8818,7 +11955,31 @@ Example: `evidence/R0/R0-001/report.md`.
 # FILE: `infra/cloudflare/README.md`
 
 # Cloudflare Infrastructure
-R0/R1 will encode Tunnel, wildcard platform DNS, tenant/control domain separation and custom-hostname configuration. Keep static-origin migration path documented.
+
+Cloudflare Tunnel is the default ingress (ADR-0006); the static-IP path is in `docs/runbooks/tunnel-to-static-origin.md`. Platform DNS, tenant domains and custom hostnames come in R1/R3.
+
+`cloudflared.yml` sends every tunnel hostname to Caddy on the Edge VM; Caddy decides what each hostname serves.
+
+## Set up (operator, once)
+
+1. Create a locally managed tunnel on the Edge VM with the pinned image (no cloudflared binary on the host). `IMG` is the `image:` value from `infra/compose/edge.compose.yaml`:
+   ```
+   install -d -o 65532 -g 65532 -m 0700 /root/cloudflared-login
+   docker run --rm -it -v /root/cloudflared-login:/home/nonroot/.cloudflared "$IMG" tunnel login
+   docker run --rm -it -v /root/cloudflared-login:/home/nonroot/.cloudflared "$IMG" tunnel create presence
+   for h in edge-test.iamwaqargulzar.com console.iamwaqargulzar.com; do
+     docker run --rm -v /root/cloudflared-login:/home/nonroot/.cloudflared "$IMG" tunnel route dns presence "$h"
+   done
+   install -D -o 65532 -g 65532 -m 0400 /root/cloudflared-login/<tunnel-id>.json /etc/presence/cloudflared-credentials.json
+   rm -r /root/cloudflared-login
+   ```
+   The container runs as uid 65532 (`user:` in the compose file), so the credentials file is owned by that uid with mode 0400; a root-only file would stop the tunnel from starting. It never enters the repository, and removing the login folder deletes `cert.pem`.
+2. DNS: the loop above routes only `edge-test.iamwaqargulzar.com` and `console.iamwaqargulzar.com` to the tunnel; no other hostname points at it in R0.
+3. Cloudflare Access (ADR-0033 section 11): a self-hosted application on `console.iamwaqargulzar.com`, Google as the identity provider, a policy allowing only the invited email addresses, session length 24 h. The test hostname stays public. Put the team name and the application's AUD tag into the Edge VM's copy of `cloudflared.yml` (the `REPLACE-` values): cloudflared then refuses console requests without a valid Access token, even if the Access application is later removed.
+4. A rate-limiting rule on the console hostname (Security → WAF), and "Always use HTTPS" on the zone.
+5. If a Cloudflare API token is ever needed for automation, scope it to this zone's DNS and tunnel edit only and keep it out of the repository.
+
+Check from outside the site with `infra/proxmox/scripts/verify.sh internet`.
 
 
 ---
@@ -8826,7 +11987,13 @@ R0/R1 will encode Tunnel, wildcard platform DNS, tenant/control domain separatio
 # FILE: `infra/compose/README.md`
 
 # Compose / Local Runtime
+
 Initial local/self-hosted orchestration should be simple and reproducible. Do not introduce Kubernetes before an accepted ADR.
+
+- `edge.compose.yaml`, `Caddyfile`, `edge.env.example`: the Edge VM (cloudflared and Caddy, ADR-0006). Host networking, no published ports; Caddy listens on `127.0.0.1:8080` and routes by hostname, answering 404 for unknown hosts.
+- Check locally: `docker compose -f infra/compose/edge.compose.yaml --env-file <filled env> config -q` and `caddy validate`.
+- Images are pinned by tag and digest. To update, check the upstream release, then replace both.
+- The repository-root `compose.yaml` is the developer database for tests (R0-002), not production.
 
 
 ---
@@ -8834,7 +12001,20 @@ Initial local/self-hosted orchestration should be simple and reproducible. Do no
 # FILE: `infra/proxmox/README.md`
 
 # Proxmox Infrastructure
-R0 will add reproducible configuration/runbooks for the four-VM topology and backup integration. Do not expose Proxmox management publicly.
+
+Configuration for host A (Proxmox VE), the optional inference host B and the backups to host C (R0-009). Applied by the operator with `docs/runbooks/infrastructure-baseline.md`; layout and allowed flows in `docs/infrastructure/topology.md`. Proxmox management is never exposed publicly.
+
+| File | Goes to |
+|---|---|
+| `interfaces.presence` | appended to `/etc/network/interfaces` on host A |
+| `firewall/*.fw` | `/etc/pve/firewall/` on host A |
+| `vms.sh` | run once as root on host A |
+| `presence.internal.hosts` | appended to `/etc/hosts` on each VM |
+| `inference-host.nft` | `/etc/nftables.conf` on host B |
+| `scripts/pg-backup.sh` | `/usr/local/sbin/` on the Data VM, cron 01:30 |
+| `scripts/verify.sh` | acceptance checks, run per role |
+
+Addresses in `192.0.2.0/24` and `198.51.100.0/24` are documentation placeholders; real values are filled in on the host and never committed. `make test` runs the offline checks in `infra/tests/`.
 
 
 ---

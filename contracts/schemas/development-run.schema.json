@@ -1,57 +1,44 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "DevelopmentRun",
+  "description": "Run report returned by GET /api/dev/runs/{id} and `manage.py devctl show` (R0-011). Measures inside usage follow usage-record grades; an unavailable value is null with grade X, never zero.",
   "type": "object",
   "required": [
     "id",
     "task_id",
-    "task_hash",
+    "state",
+    "state_reason",
+    "spec_path",
+    "spec_sha256",
     "start_commit",
+    "authority_revision",
     "controller",
     "execution_profile_id",
+    "profile_revision",
     "sandbox_profile_id",
-    "state"
+    "gate_policy",
+    "pins",
+    "allowed_paths",
+    "allowed_tools",
+    "network",
+    "limits",
+    "started_by",
+    "approval_id",
+    "worker_session_id",
+    "process_group_id",
+    "artifact_ref",
+    "result",
+    "usage",
+    "events"
   ],
   "properties": {
     "id": {
-      "type": "string"
+      "type": "string",
+      "format": "uuid"
     },
     "task_id": {
-      "type": "string"
-    },
-    "task_hash": {
-      "type": "string"
-    },
-    "start_commit": {
-      "type": "string"
-    },
-    "controller": {
-      "type": "object",
-      "required": [
-        "id",
-        "version"
-      ],
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false
-    },
-    "execution_profile_id": {
-      "type": "string"
-    },
-    "sandbox_profile_id": {
-      "type": "string"
-    },
-    "gate_policy_id": {
-      "type": [
-        "string",
-        "null"
-      ]
+      "type": "string",
+      "pattern": "^R[0-9]-[0-9]{3}$"
     },
     "state": {
       "enum": [
@@ -76,21 +63,240 @@
         "ORPHANED"
       ]
     },
-    "worker_session_id": {
+    "state_reason": {
+      "type": "string"
+    },
+    "spec_path": {
+      "type": "string"
+    },
+    "spec_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "start_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "authority_revision": {
+      "type": "object",
+      "description": "Git object IDs of docs/adrs and AGENTS.md at start_commit; null when absent.",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "controller": {
+      "type": "object",
+      "required": [
+        "id",
+        "version",
+        "mode"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "DETERMINISTIC",
+            "REASONING_ESCALATION"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "execution_profile_id": {
+      "type": "string"
+    },
+    "profile_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "sandbox_profile_id": {
+      "type": "string"
+    },
+    "gate_policy": {
+      "type": "object",
+      "required": [
+        "id",
+        "revision"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "pins": {
+      "type": "object",
+      "description": "Harness, harness version, provider model ID, reasoning and credential class copied from the execution profile at submission.",
+      "required": [
+        "harness",
+        "harness_version",
+        "provider_model_id",
+        "credential_class"
+      ]
+    },
+    "allowed_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "allowed_tools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "network": {
+      "type": "string"
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "wall_seconds",
+        "model_calls",
+        "tokens",
+        "children",
+        "child_depth",
+        "retries",
+        "usd"
+      ]
+    },
+    "started_by": {
+      "type": "string",
+      "pattern": "^(operator|schedule):.+$"
+    },
+    "approval_id": {
       "type": [
         "string",
         "null"
       ]
     },
-    "usage": {
-      "type": "object"
+    "worker_session_id": {
+      "type": "string"
     },
-    "result": {
+    "process_group_id": {
       "type": [
-        "object",
+        "integer",
         "null"
       ]
+    },
+    "artifact_ref": {
+      "type": "string"
+    },
+    "result": {
+      "type": "object",
+      "description": "Gate exit codes, review findings, changed files and the candidate branch and commit."
+    },
+    "usage": {
+      "type": "object",
+      "description": "Usage records per actor class; controller and worker totals are never merged.",
+      "properties": {
+        "controller": {
+          "$ref": "#/$defs/usage_list"
+        },
+        "worker_parent": {
+          "$ref": "#/$defs/usage_list"
+        },
+        "worker_child": {
+          "$ref": "#/$defs/usage_list"
+        },
+        "reviewer": {
+          "$ref": "#/$defs/usage_list"
+        },
+        "external": {
+          "$ref": "#/$defs/usage_list"
+        }
+      },
+      "additionalProperties": false
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "seq",
+          "type",
+          "actor",
+          "data"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "type": {
+            "enum": [
+              "RUN_STARTED",
+              "TURN_STARTED",
+              "TURN_FINISHED",
+              "MODEL_MESSAGE",
+              "TOOL_STARTED",
+              "TOOL_FINISHED",
+              "COMPACTION_STARTED",
+              "COMPACTION_FINISHED",
+              "RETRY_STARTED",
+              "RETRY_FINISHED",
+              "CHILD_CREATED",
+              "CHILD_FINISHED",
+              "USAGE_SNAPSHOT",
+              "LIMIT_REACHED",
+              "WORKER_IDLE",
+              "WORKER_FAILED",
+              "RUN_FINISHED"
+            ]
+          },
+          "actor": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false
+      }
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "usage_list": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "usage_id",
+          "actor",
+          "usage",
+          "measures"
+        ],
+        "properties": {
+          "usage_id": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "usage": {
+            "type": "object"
+          },
+          "measures": {
+            "type": "object"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
 }

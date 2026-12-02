@@ -27,3 +27,10 @@ PAUSED blocks new external actions and new AI work while preserving data.
 OFFBOARDING is a controlled workflow: export for the client, disconnect external accounts, release or transfer domains, then retention and deletion with legal-hold considerations.
 
 When a tenant is created, the operator's `MANAGED_SERVICE` access grant for that tenant is created and audited at the same time.
+
+## Implemented in R0-004
+- The allowed transitions live in `TENANT_TRANSITIONS` (`apps/core/presence_core/identity/models.py`); `Tenant.transition` refuses any other move and bumps `version`.
+- R0 reaches only PROVISIONING → ACTIVE: the operator creates a tenant (`POST /api/tenants` or `bootstrap_operator`), which creates its profile and owner invitation and makes it ACTIVE in one transaction.
+- Defined but not reachable yet: ACTIVE ⇄ PAUSED, ACTIVE/PAUSED → OFFBOARDING, OFFBOARDING → ACTIVE or CLOSED, PROVISIONING → CLOSED, CLOSED → DELETION_PENDING, DELETION_PENDING → CLOSED or DELETED.
+- Only memberships of ACTIVE tenants count for sign-in and the acting context.
+- The `MANAGED_SERVICE` grant above waits for R1-001.

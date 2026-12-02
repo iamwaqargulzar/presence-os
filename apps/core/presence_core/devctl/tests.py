@@ -1,0 +1,603 @@
+"""R0-011 tests: lifecycle, leases, recovery, independent gates, worker conformance and the approval boundary.
+
+Only the fake harness (fake_harness.py) runs here: never a real Claude Code, Prime or OpenHands process, and no
+credentials. Each test builds a throwaway git repository with a broken calc.py for the worker to fix.
+"""
+
+import dataclasses
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from django.core.management import CommandError, call_command
+from django.db import DatabaseError, connections, transaction
+from django.test import SimpleTestCase, tag
+from django.utils import timezone
+from jsonschema import Draft202012Validator, FormatChecker
+
+from presence_core.ai.gateway import CredentialClass
+from presence_core.ai.models import ExecutionProfile, Harness, RunApproval
+from presence_core.devctl import controller as dc
+from presence_core.devctl import fake_harness, git
+from presence_core.devctl.adapters import ADAPTERS, RUN_MARKER, PrimeWorkerAdapter, _run_pids, kill_run_processes
+from presence_core.devctl.contracts import (
+    TRANSITIONS,
+    EventType,
+    HandshakeError,
+    InvalidTransition,
+    Limits,
+    RunSpec,
+    State,
+    WorkerStatus,
+    check_transition,
+)
+from presence_core.devctl.models import DevelopmentEvent, DevelopmentRun, TaskLease, UsageRecord
+from presence_core.devctl.taskgraph import depends_on, read_task_graph
+
+OWNER = "migrator"
+SCHEMA = json.loads((Path(__file__).resolve().parents[4] / "contracts/schemas/development-run.schema.json").read_text())
+CLAUDE = "frontier-claude-code-subscription"
+PRIME = "lowcost-prime-deepseek-api"
+FIXTURE_ENV = {
+    "GIT_AUTHOR_NAME": "Fixture",
+    "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Fixture",
+    "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+}
+FILES = {
+    ".github/protected-paths": "specs/*\n.github/*\n",
+    "AGENTS.md": "fixture\n",
+    "docs/adrs/0001.md": "fixture\n",
+    "specs/R9/R9-001-fixture.md": "# R9-001\n\n## Depends on\n- nothing\n\n## Goal\nFix calc.add.\n",
+    "specs/R9/R9-002-next.md": "# R9-002\n\n## Depends on\n- R9-001 fixture\n\n## Goal\nLater.\n",
+    "calc.py": "def add(a, b):\n    return a - b\n",
+    "test_calc.py": "import calc\n\nassert calc.add(2, 3) == 5\n",
+}
+
+
+def make_repo(root: Path) -> Path:
+    repo = root / "repo"
+    for name, text in FILES.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    git.run(repo, "init", "-q", "-b", "main")
+    git.run(repo, "add", "--all")
+    git.run(repo, "commit", "-q", "-m", "fixture", env=FIXTURE_ENV)
+    return repo
+
+
+def fake(protocol: str) -> list[str]:
+    return [sys.executable, fake_harness.__file__, "--protocol", protocol]
+
+
+def alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def wait_for(path: Path, timeout: float = 20) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text():
+            return path.read_text()
+        time.sleep(0.05)
+    raise AssertionError(f"{path} never written")
+
+
+class FixtureMixin(SimpleTestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="devctl-"))
+        self.repo = make_repo(self.tmp)
+        self.pidfile = self.tmp / "pids"
+        self.config = dc.Config(
+            repo=self.repo,
+            work_root=self.tmp / "runs",
+            harness_commands={"claude-code-agent-sdk": fake("claude"), "prime-agent": fake("prime")},
+            gate_policies={"fixture": dc.GatePolicy(revision=1, commands=[[sys.executable, "test_calc.py"]])},
+            worker_env={"FAKE_SCENARIO": "success", "FAKE_PIDFILE": str(self.pidfile)},
+            commit_env=FIXTURE_ENV,
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def scenario(self, name: str, **changes: Any) -> dc.Config:
+        return dataclasses.replace(self.config, worker_env={**self.config.worker_env, "FAKE_SCENARIO": name}, **changes)
+
+    def spec(self, protocol: str, profile_model: str, reasoning: dict[str, Any], credential: str) -> RunSpec:
+        workspace = self.tmp / "ws"
+        if not workspace.exists():
+            git.add_worktree(self.repo, workspace, "main")
+        return RunSpec(
+            run_id=str(uuid.uuid4()),
+            task_contract="Fix calc.add.",
+            workspace=workspace,
+            session_dir=self.tmp / f"session-{uuid.uuid4().hex[:6]}",
+            harness_version="2.1.331" if protocol == "claude" else "0.7.1",
+            provider_model_id=profile_model,
+            reasoning=reasoning,
+            credential_class=credential,
+            env={**self.config.worker_env},
+        )
+
+
+class ContractTests(SimpleTestCase):
+    def test_every_state_has_a_rule_and_terminal_states_are_final(self) -> None:
+        self.assertEqual(set(TRANSITIONS), set(State))
+        check_transition(State.WORKER_RUNNING, State.VERIFYING)
+        for bad in (
+            (State.PLANNED, State.WORKER_RUNNING),
+            (State.GATE_FAILED, State.READY),
+            (State.READY, State.VERIFYING),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(InvalidTransition):
+                check_transition(*bad)
+
+    def test_depends_on_reads_only_its_section(self) -> None:
+        self.assertEqual(
+            depends_on("## Depends on\n- R0-001 x\n- R0-006 y\n\n## Invariants\nR0-009\n"), ("R0-001", "R0-006")
+        )
+        self.assertEqual(depends_on("no section R0-001"), ())
+
+    def test_profile_checks(self) -> None:
+        def profile(version: str, credential: str, status: str = "CANDIDATE") -> ExecutionProfile:
+            return ExecutionProfile(
+                id="p", status=status, credential_class=credential, harness=Harness(id="prime-agent", version=version)
+            )
+
+        cases = [
+            (profile("unpinned", CredentialClass.API), "operator:o", "harness_unpinned"),
+            (profile("0.7.1", CredentialClass.OPERATOR_SUBSCRIPTION), "schedule:nightly", "unattended_subscription"),
+            (profile("0.7.1", CredentialClass.API, "REJECTED"), "operator:o", "profile_status:REJECTED"),
+        ]
+        for p, started_by, reason in cases:
+            with self.subTest(reason=reason), self.assertRaises(dc.Refused) as caught:
+                dc._check_profile(p, started_by)
+            self.assertEqual(caught.exception.reason, reason)
+        dc._check_profile(profile("0.7.1", CredentialClass.API), "schedule:nightly")  # API runs may be unattended
+
+    def test_operator_endpoints_refuse_everyone_without_operator_identity(self) -> None:
+        run = uuid.uuid4()
+        for method, url in (
+            ("post", "/api/dev/runs"),
+            ("get", f"/api/dev/runs/{run}"),
+            ("post", f"/api/dev/runs/{run}/cancel"),
+            ("post", f"/api/dev/runs/{run}/resume"),
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(getattr(self.client, method)(url).status_code, 403)
+
+
+class WorkerConformanceTests(FixtureMixin):
+    """The same checks against both adapters, through the fake harness only."""
+
+    PROTOCOLS = {
+        "claude": (fake("claude"), "claude-opus-5-5", {"effort": "high"}, CredentialClass.OPERATOR_SUBSCRIPTION),
+        "prime": (fake("prime"), "deepseek-v4.1-flash", {"effort": "high"}, CredentialClass.API),
+    }
+
+    def adapter(self, protocol: str, scenario: str) -> tuple[Any, RunSpec]:
+        command, model, reasoning, credential = self.PROTOCOLS[protocol]
+        adapter = ADAPTERS["claude-code-agent-sdk" if protocol == "claude" else "prime-agent"](command)
+        spec = self.spec(protocol, model, reasoning, credential)
+        spec = dataclasses.replace(spec, env={**spec.env, "FAKE_SCENARIO": scenario})
+        return adapter, spec
+
+    def drain(self, adapter: Any, timeout: float = 20) -> list[Any]:
+        events: list[Any] = []
+        deadline = time.monotonic() + timeout
+        while adapter.get_state() in (WorkerStatus.STARTING, WorkerStatus.RUNNING) and time.monotonic() < deadline:
+            events += adapter.stream_events(wait=0.05)
+        return events + list(adapter.stream_events())
+
+    def test_success_reports_events_usage_and_changes(self) -> None:
+        for protocol in self.PROTOCOLS:
+            with self.subTest(protocol=protocol):
+                adapter, spec = self.adapter(protocol, "success")
+                session = adapter.start(spec)
+                events = self.drain(adapter)
+                types = [e.type for e in events]
+                self.assertEqual(adapter.get_state(), WorkerStatus.FINISHED)
+                self.assertEqual(types[0], EventType.RUN_STARTED)
+                self.assertIn(EventType.RUN_FINISHED, types)
+                self.assertIn(EventType.TOOL_STARTED, types)
+                usage = adapter.get_usage()["parent"].to_json()
+                self.assertEqual(usage["input_tokens"], {"value": 200, "grade": "B"})
+                self.assertEqual(usage["harness_cache_tokens"]["grade"], "X")  # never invented
+                self.assertEqual(adapter.get_measures()["parent"]["reasoning_tokens"]["grade"], "X")
+                self.assertEqual(adapter.collect_changed_files(), ["calc.py"])
+                self.assertTrue((spec.session_dir / "events.jsonl").read_text())
+                self.assertTrue(adapter.stop_tree())
+                self.assertEqual(adapter.session_id, session)
+                git.run(spec.workspace, "reset", "-q", "--hard")
+
+    def test_handshake_fails_closed(self) -> None:
+        cases = [("claude", s) for s in ("wrong_version", "wrong_model", "wrong_cwd")]
+        cases += [("prime", s) for s in ("wrong_version", "wrong_model", "wrong_cwd", "stale_children")]
+        for protocol, scenario in cases:
+            with self.subTest(protocol=protocol, scenario=scenario):
+                adapter, spec = self.adapter(protocol, scenario)
+                with self.assertRaises(HandshakeError):
+                    adapter.start(spec)
+                self.assertEqual(adapter.get_state(), WorkerStatus.STOPPED)
+                self.assertEqual(_run_pids(spec.run_id, adapter.pgid), [])
+
+    def test_wrong_credential_source_fails_closed(self) -> None:
+        adapter, spec = self.adapter("claude", "success")
+        spec = dataclasses.replace(spec, env={**spec.env, "FAKE_API_KEY_SOURCE": "ANTHROPIC_API_KEY"})
+        with self.assertRaises(HandshakeError) as caught:
+            adapter.start(spec)  # a subscription profile must not silently run on an API key, or the reverse
+        self.assertIn("credential_source", str(caught.exception))
+
+    def test_stop_tree_kills_escaped_descendants(self) -> None:
+        for protocol in self.PROTOCOLS:
+            with self.subTest(protocol=protocol):
+                self.pidfile.unlink(missing_ok=True)
+                adapter, spec = self.adapter(protocol, "hang")
+                adapter.start(spec)
+                worker, grandchild = map(int, wait_for(self.pidfile).split())
+                self.assertTrue(alive(grandchild))
+                self.assertTrue(adapter.stop_tree(grace=2))
+                self.assertFalse(alive(worker))
+                self.assertFalse(alive(grandchild))  # left the process group, found by the run marker
+
+    def test_limit_and_children_are_reported(self) -> None:
+        for protocol in self.PROTOCOLS:
+            with self.subTest(protocol=protocol, scenario="rate_limit"):
+                adapter, spec = self.adapter(protocol, "rate_limit")
+                adapter.start(spec)
+                events = self.drain(adapter)
+                self.assertEqual(adapter.get_state(), WorkerStatus.LIMIT_REACHED)
+                self.assertIn(EventType.LIMIT_REACHED, [e.type for e in events])
+                adapter.stop_tree()
+            with self.subTest(protocol=protocol, scenario="children"):
+                adapter, spec = self.adapter(protocol, "children")
+                adapter.start(spec)
+                events = self.drain(adapter)
+                self.assertEqual(len(adapter.get_children()), 3)
+                self.assertEqual([e.type for e in events].count(EventType.CHILD_CREATED), 3)
+                adapter.stop_tree()
+
+    def test_prime_argv_disables_self_refinement(self) -> None:
+        _, spec = self.adapter("prime", "success")
+        self.assertIn("--no-self-refine", PrimeWorkerAdapter(["prime-agent"]).argv(spec, "s", resume=False))
+
+
+@tag("integration")
+class ControllerTests(FixtureMixin):
+    databases = {"default", "migrator"}
+
+    def tearDown(self) -> None:
+        runs = list(DevelopmentRun.objects.using(OWNER).filter(task_id__startswith="R9-"))
+        for run in runs:
+            kill_run_processes(str(run.id), run.process_group_id)
+        ids = [r.id for r in runs]
+        for model in (DevelopmentEvent, UsageRecord, TaskLease):
+            model.objects.using(OWNER).filter(run_id__in=ids).delete()
+        DevelopmentRun.objects.using(OWNER).filter(id__in=ids).delete()
+        RunApproval.objects.using(OWNER).filter(task_id__startswith="R9-").delete()
+        super().tearDown()
+
+    def submit(
+        self, profile: str = PRIME, task: str = "R9-001", config: dc.Config | None = None, **kw: Any
+    ) -> DevelopmentRun:
+        run = dc.submit(
+            config or self.config,
+            task_id=task,
+            execution_profile_id=profile,
+            gate_policy_id="fixture",
+            started_by=kw.pop("started_by", "operator:owner"),
+            allowed_paths=kw.pop("allowed_paths", ["*"]),
+            **kw,
+        )
+        if profile == CLAUDE:
+            dc.approve(run.id, "operator:owner", OWNER)  # the owner's role; the runtime role cannot (E-061)
+        return run
+
+    def settle(self, run: DevelopmentRun, config: dc.Config | None = None) -> DevelopmentRun:
+        dc.Controller(config or self.config).run_until_settled(run.id, timeout=60)
+        run.refresh_from_db()
+        return run
+
+    def transitions(self, run: DevelopmentRun) -> list[str]:
+        with connections[OWNER].cursor() as cursor:
+            cursor.execute(
+                "SELECT detail->>'to' FROM audit.platform_event WHERE development_run_id = %s "
+                "AND action = 'devctl.transition' ORDER BY occurred_at, id",
+                [str(run.id)],
+            )
+            return [row[0] for row in cursor.fetchall()]
+
+    def test_both_workers_reach_merge_candidate_with_independent_gates(self) -> None:
+        for profile in (PRIME, CLAUDE):
+            with self.subTest(profile=profile):
+                run = self.settle(self.submit(profile))
+                self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+                self.assertEqual(run.result["gates"][0]["exit_code"], 0)
+                self.assertEqual(run.result["changed_files"], ["calc.py"])
+                branch = run.result["candidate"]["branch"]
+                self.assertEqual(git.show(self.repo, branch, "calc.py"), fake_harness.FIX.encode())
+                self.assertEqual(
+                    self.transitions(run),
+                    [
+                        "READY",
+                        "LEASED",
+                        "WORKSPACE_READY",
+                        "WORKER_RUNNING",
+                        "VERIFYING",
+                        "REVIEWING",
+                        "INTEGRATING",
+                        "MERGE_CANDIDATE",
+                    ],
+                )
+                usage = dc.aggregate_usage(run)
+                self.assertEqual(len(usage["worker_parent"]), 1)
+                self.assertEqual(usage["external"][0]["measures"]["wall_seconds"]["grade"], "C")
+                controller_usage = usage["controller"][0]["usage"]
+                self.assertEqual(controller_usage["model_calls"], {"value": 0, "grade": "A"})  # E-041
+                self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+                self.assertFalse((self.config.work_root / str(run.id) / "workspace").exists())
+                self.assertEqual(run.pins["harness_version"], "2.1.331" if profile == CLAUDE else "0.7.1")
+                self.assertTrue(run.spec_sha256 and run.start_commit and run.authority_revision["adrs_tree"])
+                report = dc.run_report(run)
+                Draft202012Validator(SCHEMA, format_checker=FormatChecker()).validate(report)
+                self.assertEqual(report["usage"]["controller"][0]["usage"]["model_calls"]["value"], 0)
+                types = list(DevelopmentEvent.objects.filter(run=run).values_list("type", flat=True))
+                self.assertIn(EventType.RUN_FINISHED, types)
+
+    def test_subscription_run_never_starts_without_recorded_approval(self) -> None:
+        submit: dict[str, Any] = {"task_id": "R9-001", "gate_policy_id": "fixture", "allowed_paths": ["*"]}
+        with self.assertRaises(dc.Refused) as caught:
+            dc.submit(self.config, execution_profile_id=CLAUDE, started_by="schedule:nightly", **submit)
+        self.assertEqual(caught.exception.reason, "unattended_subscription")
+        with self.assertRaises(dc.Refused) as caught:
+            dc.submit(
+                self.config, execution_profile_id=PRIME, started_by="operator:owner", **submit | {"allowed_paths": []}
+            )
+        self.assertEqual(caught.exception.reason, "no_allowed_paths")
+        # Anyone can write "operator:x" on submit; without an approval record the run never reaches LEASED, and an
+        # approval for another run or another profile does not count.
+        run = dc.submit(self.config, execution_profile_id=CLAUDE, started_by="operator:x", **submit)
+        other = dc.submit(self.config, execution_profile_id=CLAUDE, started_by="operator:x", **submit)
+        dc.approve(other.id, "operator:owner", OWNER)
+        RunApproval.objects.using(OWNER).create(
+            task_id=run.task_id,
+            run_id=run.id,
+            execution_profile_id=PRIME,
+            approved_by="operator:owner",
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        run = self.settle(run)
+        self.assertEqual((run.state, run.state_reason), (State.READY, "awaiting_operator_approval"))
+        self.assertNotIn(State.LEASED, self.transitions(run))
+        # An approval that expired before launch blocks the run at WORKSPACE_READY instead of launching it.
+        approval = dc.approve(run.id, "operator:owner", OWNER)
+        ctl = dc.Controller(self.config)
+        ctl.step(run.id)
+        ctl.step(run.id)  # LEASED -> WORKSPACE_READY
+        run.refresh_from_db()
+        self.assertEqual(run.approval_id, approval.id)
+        RunApproval.objects.using(OWNER).filter(run_id=run.id).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        self.assertNotIn(State.WORKER_RUNNING, self.transitions(run))
+
+    def test_approvals_come_only_from_the_owner_at_a_terminal(self) -> None:
+        run = uuid.uuid4()
+        tty = mock.Mock(isatty=lambda: True)
+        cases = [
+            ("not a terminal", io.StringIO(), {}),
+            ("inside a run", tty, {RUN_MARKER: str(run)}),
+        ]
+        for name, stdin, env in cases:
+            with self.subTest(name), mock.patch("sys.stdin", stdin), mock.patch.dict(os.environ, env):
+                with self.assertRaisesRegex(CommandError, "terminal"):
+                    call_command("devctl", "approve", str(run), "--operator", "owner")
+        # The process that drives workers must not hold the owner's role (tests run with it configured).
+        for action in (["tick"], ["run", str(run)]):
+            with self.subTest(action=action), self.assertRaisesRegex(CommandError, "owner's database role"):
+                call_command("devctl", *action)
+        with self.assertRaises(DatabaseError), transaction.atomic():
+            RunApproval.objects.create(task_id="R9-001", approved_by="operator:x", expires_at=timezone.now())
+
+    def test_real_approve_command_passes_the_role_guard_and_needs_a_terminal(self) -> None:
+        # Not call_command: `manage.py test` is exempt from R0-003's guard, so only a real process shows it.
+        manage = Path(__file__).resolve().parents[2] / "manage.py"
+        env = {k: v for k, v in os.environ.items() if k != RUN_MARKER}
+        env["PRESENCE_DB_MIGRATOR_PASSWORD"] = env.get("PRESENCE_DB_MIGRATOR_PASSWORD") or "unused"
+        argv = [sys.executable, str(manage), "devctl", "approve", str(uuid.uuid4()), "--operator", "owner"]
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("ImproperlyConfigured", done.stderr)
+        self.assertIn("approve needs the owner at a terminal", done.stderr)
+
+    def test_worker_claims_are_not_trusted(self) -> None:
+        cases: list[tuple[str, State, str, dict[str, Any]]] = [
+            ("false_success", State.GATE_FAILED, "gate_failed", {}),
+            ("tamper", State.GATE_FAILED, "protected_path_modified", {}),
+            ("outside_paths", State.REVIEW_FAILED, "outside_allowed_paths:other.py", {"allowed_paths": ["calc.py"]}),
+            ("wrong_model", State.WORKER_FAILED, "handshake:model:'some-other-model'", {}),
+        ]
+        for scenario, state, reason, kw in cases:
+            with self.subTest(scenario=scenario):
+                config = self.scenario(scenario)
+                run = self.settle(self.submit(config=config, **kw), config)
+                self.assertEqual((run.state, run.state_reason), (state, reason))
+                self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+        # The worker could edit the spec in its own workspace, but the contract at the base is untouched.
+        self.assertEqual(
+            git.show(self.repo, "main", "specs/R9/R9-001-fixture.md"), FILES["specs/R9/R9-001-fixture.md"].encode()
+        )
+
+    def test_limit_then_resume_same_session_or_reroute(self) -> None:
+        config = self.scenario("rate_limit")
+        run = self.settle(self.submit(CLAUDE, config=config), config)
+        self.assertEqual(run.state, State.BUDGET_EXHAUSTED)
+        self.assertTrue(run.state_reason.startswith("rate_limit:five_hour"))
+        self.assertEqual(len(dc.aggregate_usage(run)["worker_parent"]), 1)
+        session = run.worker_session_id
+        dc.requeue(run.id, "operator:owner")
+        run = self.settle(run, config)  # the fake finishes when resumed
+        self.assertEqual((run.state, run.worker_session_id), (State.MERGE_CANDIDATE, session))
+
+        run = self.settle(self.submit(CLAUDE, config=config), config)
+        self.assertIsNotNone(run.approval_id)
+        run = dc.requeue(run.id, "operator:owner", PRIME)  # reroute: a fresh Prime session in the same workspace
+        self.assertIsNone(run.approval_id)  # an approval names one profile
+        run = self.settle(run, self.config)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertEqual(run.pins["harness"], "prime-agent")
+        self.assertNotEqual(run.worker_session_id, session)
+
+    def test_reroute_to_a_subscription_profile_needs_a_fresh_approval(self) -> None:
+        config = self.scenario("rate_limit")
+        run = self.settle(self.submit(PRIME, config=config), config)
+        self.assertEqual(run.state, State.BUDGET_EXHAUSTED)
+        dc.requeue(run.id, "operator:owner", CLAUDE)
+        run = self.settle(run, self.config)
+        self.assertEqual(
+            (run.state, run.state_reason, run.approval_id), (State.READY, "awaiting_operator_approval", None)
+        )
+        approval = dc.approve(run.id, "operator:owner", OWNER)
+        run = self.settle(run, self.config)
+        self.assertEqual((run.state, run.approval_id), (State.MERGE_CANDIDATE, approval.id))
+
+    def test_resume_is_refused_after_the_worker_touched_harness_settings(self) -> None:
+        config = self.scenario("settings_then_limit")
+        run = self.settle(self.submit(CLAUDE, config=config), config)
+        self.assertEqual(run.state, State.BUDGET_EXHAUSTED)
+        dc.requeue(run.id, "operator:owner")
+        run = self.settle(run, config)
+        self.assertEqual((run.state, run.state_reason), (State.WORKER_FAILED, "resume_refused:protected_path_modified"))
+        self.assertEqual(run.result["protected_touched"], [".claude/settings.json"])
+        self.assertEqual(DevelopmentEvent.objects.filter(run=run, type=EventType.RUN_STARTED).count(), 1)
+
+    def test_gates_get_a_fresh_home(self) -> None:
+        check = "import os, sys; sys.exit(0 if os.path.basename(os.environ['HOME']).startswith('gate-home-') else 1)"
+        policy = dc.GatePolicy(revision=1, commands=[[sys.executable, "-c", check]])
+        config = dataclasses.replace(self.config, gate_policies={"fixture": policy})
+        run = self.settle(self.submit(config=config), config)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertEqual(list(self.config.work_root.glob("*/gate-home-*")), [])
+
+    def test_child_and_wall_limits_stop_the_worker(self) -> None:
+        run = self.settle(self.submit(config=self.scenario("children")), self.scenario("children"))
+        self.assertEqual((run.state, run.state_reason), (State.BUDGET_EXHAUSTED, "limit:children"))
+        self.assertEqual(len(dc.aggregate_usage(run)["worker_child"]), 3)
+
+        config = self.scenario("hang")
+        run = self.settle(self.submit(config=config, limits=Limits(wall_seconds=1)), config)
+        self.assertEqual((run.state, run.state_reason), (State.TIMED_OUT, "limit:wall_seconds"))
+        for pid in map(int, wait_for(self.pidfile).split()):
+            self.assertFalse(alive(pid))
+
+    def test_cancel_stops_the_whole_tree(self) -> None:
+        config = self.scenario("hang")
+        run = self.submit(config=config)
+        ctl = dc.Controller(config)
+        while ctl.step(run.id) != State.WORKER_RUNNING:
+            pass
+        pids = list(map(int, wait_for(self.pidfile).split()))
+        dc.request_cancel(run.id, "operator:owner")
+        self.assertEqual(ctl.step(run.id), State.CANCELLED)
+        for pid in pids:
+            self.assertFalse(alive(pid))
+        self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+
+    def test_one_lease_per_task_and_recovery_resumes_without_duplicate(self) -> None:
+        config = self.scenario("hang")
+        first, second = self.submit(config=config), self.submit(config=config)
+        lost = dc.Controller(config)
+        while lost.step(first.id) != State.WORKER_RUNNING:
+            pass
+        old_pids = list(map(int, wait_for(self.pidfile).split()))
+        self.assertEqual(dc.Controller(config).run_until_settled(second.id), State.READY)
+        self.assertEqual(DevelopmentRun.objects.get(id=second.id).state_reason, "lease_held")
+
+        other = dc.Controller(config)
+        self.assertEqual(other.step(first.id), State.WORKER_RUNNING)  # live lease: never a second worker
+        self.assertTrue(all(alive(p) for p in old_pids))
+        TaskLease.objects.using(OWNER).filter(run_id=first.id).update(expires_at=timezone.now() - timedelta(seconds=1))
+        session = DevelopmentRun.objects.get(id=first.id).worker_session_id
+        run = self.settle(first, config)
+        self.assertEqual((run.state, run.worker_session_id), (State.MERGE_CANDIDATE, session))
+        self.assertFalse(any(alive(p) for p in old_pids))
+        self.assertIn(State.ORPHANED, self.transitions(run))
+        # Only the resume's start is stored (the lost controller never drained its worker), and nothing else started.
+        self.assertEqual(DevelopmentEvent.objects.filter(run=run, type=EventType.RUN_STARTED).count(), 1)
+
+    def test_dependencies_and_spec_pinning(self) -> None:
+        later = self.submit(task="R9-002")
+        self.assertEqual(self.settle(later).state_reason, "waiting:R9-001")
+        self.assertEqual(dc.Controller(self.config).ready_tasks(), ["R9-001"])
+        self.assertEqual(read_task_graph(self.repo, "main").tasks["R9-002"].depends_on, ("R9-001",))
+
+        run = self.submit()
+        spec = self.repo / "specs/R9/R9-001-fixture.md"
+        spec.write_text(spec.read_text() + "\nChanged.\n")
+        git.run(self.repo, "commit", "-q", "-am", "change spec", env=FIXTURE_ENV)
+        run = self.settle(run)
+        self.assertEqual((run.state, run.state_reason), (State.BLOCKED, "spec_changed"))
+
+    def test_controller_llm_calls_raise_an_alert(self) -> None:
+        run = self.submit()
+        self.assertFalse(dc.controller_llm_alert(run, 0))
+        with self.assertLogs("presence.devctl", "ERROR"):
+            self.assertTrue(dc.controller_llm_alert(run, 2))
+        with connections[OWNER].cursor() as cursor:
+            cursor.execute(
+                "SELECT count(*) FROM audit.platform_event WHERE development_run_id = %s AND action = %s",
+                [str(run.id), "devctl.controller_llm_alert"],
+            )
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def test_runtime_role_cannot_delete_run_records(self) -> None:
+        run = self.submit()
+        for table in ("developmentrun", "tasklease", "developmentevent", "usagerecord"):
+            with self.subTest(table=table), self.assertRaises(DatabaseError), transaction.atomic():
+                connections["default"].cursor().execute(f"DELETE FROM presence_core_{table}")
+        self.assertTrue(DevelopmentRun.objects.filter(id=run.id).exists())
+
+    def test_database_enforces_the_state_machine_and_pinned_columns(self) -> None:
+        run = self.submit()
+        dc.Controller(self.config).step(run.id)  # PLANNED -> READY
+        table = "presence_core_developmentrun"
+        refused = [
+            f"UPDATE {table} SET state = 'MERGE_CANDIDATE' WHERE id = %s",  # skips every gate
+            f"UPDATE {table} SET state = 'LEASED', started_by = 'operator:x' WHERE id = %s",  # pinned column
+            f"UPDATE {table} SET spec_sha256 = '' WHERE id = %s",
+            f"UPDATE {table} SET allowed_paths = '[\"*\"]' WHERE id = %s",
+        ]
+        for sql in refused:
+            with self.subTest(sql=sql), self.assertRaises(DatabaseError), transaction.atomic():
+                connections["default"].cursor().execute(sql, [str(run.id)])
+        # Even along a valid edge, MERGE_CANDIDATE needs every gate passed and a candidate commit.
+        with connections[OWNER].cursor() as cursor:
+            cursor.execute(f"ALTER TABLE {table} DISABLE TRIGGER presence_core_devrun_guard")
+            cursor.execute(f"UPDATE {table} SET state = 'INTEGRATING' WHERE id = %s", [str(run.id)])
+            cursor.execute(f"ALTER TABLE {table} ENABLE TRIGGER presence_core_devrun_guard")
+        for result in (
+            "{}",
+            '{"gates": [{"exit_code": 1}], "candidate": {"commit": "abc"}}',
+            '{"gates": [{"exit_code": 0}]}',
+        ):
+            with self.subTest(result=result), self.assertRaises(DatabaseError), transaction.atomic():
+                connections["default"].cursor().execute(
+                    f"UPDATE {table} SET state = 'MERGE_CANDIDATE', result = %s WHERE id = %s", [result, str(run.id)]
+                )
+        with transaction.atomic():
+            connections["default"].cursor().execute(
+                f"UPDATE {table} SET state = 'MERGE_CANDIDATE', result = %s WHERE id = %s",
+                ['{"gates": [{"exit_code": 0}], "candidate": {"commit": "abc"}}', str(run.id)],
+            )

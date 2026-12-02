@@ -1,0 +1,57 @@
+{
+  "_about": "Registry seed data (R0-007). Names, versions and prices are data and must be revalidated before use. Edit this file and run `make migrate` to apply a change; each changed entry gets revision + 1.",
+  "models": [
+    {"id": "claude-opus-5-5", "provider": "anthropic", "provider_model_id": "claude-opus-5-5", "version": "", "locality": "cloud",
+     "capabilities": ["reason", "generate_text", "code", "vision"], "features": ["tools", "structured_output", "vision", "prompt_cache"],
+     "pricing": {}, "notes": "Frontier model (ADR-0033). Pricing not recorded: revalidate before the first paid run."},
+    {"id": "deepseek-v4.1-flash", "provider": "deepseek", "provider_model_id": "deepseek-v4.1-flash", "version": "", "locality": "cloud",
+     "capabilities": ["reason", "generate_text", "code"], "features": ["tools", "structured_output", "prompt_cache"],
+     "pricing": {}, "notes": "Low-cost model (ADR-0033). Exact API model ID and price unverified: revalidate before the first paid run."},
+    {"id": "fake-deterministic", "provider": "presence-test", "provider_model_id": "fake-deterministic", "version": "1", "locality": "cloud",
+     "capabilities": ["reason", "generate_text", "code"], "features": [],
+     "pricing": {"usd_per_call": "0"}, "notes": "Deterministic test adapter. Spends nothing; never routed."}
+  ],
+  "harnesses": [
+    {"id": "claude-code-agent-sdk", "name": "Claude Code through the Claude Agent SDK", "version": "2.1.331", "status": "CANDIDATE", "role": "primary",
+     "notes": "Primary worker for R0/R1 (ADR-0033), CANDIDATE until qualified on real tasks (ADR-0030). Pinned by R0-011; revalidate the CLI version before the first real run."},
+    {"id": "prime-agent", "name": "Prime Agent", "version": "0.7.1", "status": "ACTIVE", "role": "second",
+     "notes": "Champion of the 2026-08-08 controlled benchmark; qualified second worker since ADR-0033. RPC/process adapter only."},
+    {"id": "codex", "name": "Codex", "version": "unpinned", "status": "CANDIDATE", "role": "fallback", "notes": "OpenAI-native reference fallback."},
+    {"id": "oh-my-pi", "name": "Oh My Pi", "version": "unpinned", "status": "CANDIDATE", "role": "challenger", "notes": "Earlier run invalid (operator instrumentation)."},
+    {"id": "opencode", "name": "OpenCode", "version": "unpinned", "status": "CANDIDATE", "role": "challenger", "notes": "Earlier run insufficient."},
+    {"id": "reasonix", "name": "ReasoniX", "version": "unpinned", "status": "CANDIDATE", "role": "specialist", "notes": "DeepSeek specialist/orchestrator candidate; strict single-agent run disqualified."},
+    {"id": "direct-api", "name": "Presence gateway direct call", "version": "1", "status": "ACTIVE", "role": "direct", "notes": "No agent harness: the gateway calls the provider adapter directly."}
+  ],
+  "controllers": [
+    {"id": "openhands", "name": "OpenHands-backed controller", "version": "not-deployed", "status": "CANARY", "selected": false,
+     "notes": "Not deployed: running OpenHands conflicts with AGENTS.md (ADR-0040). Ideas only; presence-direct is selected instead."},
+    {"id": "presence-direct", "name": "In-repo deterministic development controller", "version": "in-repo", "status": "CANDIDATE", "selected": true,
+     "notes": "presence_core.devctl (R0-011, ADR-0040). Drives Claude Code and Prime Agent workers; spends no LLM tokens. Version is the repository commit."}
+  ],
+  "profiles": [
+    {"id": "frontier-claude-code-subscription", "model_id": "claude-opus-5-5", "harness_id": "claude-code-agent-sdk",
+     "reasoning": {"effort": "high"}, "context_strategy": "task-contract", "cache_strategy": "provider", "qualified_roles": [],
+     "status": "CANDIDATE", "credential_class": "OPERATOR_SUBSCRIPTION", "credential_ref": "", "adapter": "", "benchmark_summary": {}},
+    {"id": "frontier-anthropic-api", "model_id": "claude-opus-5-5", "harness_id": "direct-api",
+     "reasoning": {"effort": "high"}, "context_strategy": "task-contract", "cache_strategy": "provider", "qualified_roles": [],
+     "status": "CANDIDATE", "credential_class": "API", "credential_ref": "ai/anthropic/api-key", "adapter": "anthropic", "benchmark_summary": {}},
+    {"id": "lowcost-prime-deepseek-api", "model_id": "deepseek-v4.1-flash", "harness_id": "prime-agent",
+     "reasoning": {"effort": "high"}, "context_strategy": "task-contract", "cache_strategy": "provider", "qualified_roles": [],
+     "status": "CANDIDATE", "credential_class": "API", "credential_ref": "ai/deepseek/api-key", "adapter": "",
+     "benchmark_summary": {"baseline": "benchmarks/presencebench/PRIME_BASELINE_2026-08-08.yaml", "note": "baseline used deepseek-v4-flash, not v4.1"}},
+    {"id": "lowcost-deepseek-api", "model_id": "deepseek-v4.1-flash", "harness_id": "direct-api",
+     "reasoning": {}, "context_strategy": "task-contract", "cache_strategy": "provider", "qualified_roles": [],
+     "status": "CANDIDATE", "credential_class": "API", "credential_ref": "ai/deepseek/api-key", "adapter": "deepseek", "benchmark_summary": {}},
+    {"id": "fake-deterministic", "model_id": "fake-deterministic", "harness_id": "direct-api",
+     "reasoning": {}, "context_strategy": "none", "cache_strategy": "", "qualified_roles": [],
+     "status": "CANDIDATE", "credential_class": "API", "credential_ref": "", "adapter": "fake", "benchmark_summary": {}}
+  ],
+  "routes": [
+    {"task_class": "planning", "profiles": ["frontier-claude-code-subscription", "frontier-anthropic-api"], "notes": "frontier"},
+    {"task_class": "architecture", "profiles": ["frontier-claude-code-subscription", "frontier-anthropic-api"], "notes": "frontier"},
+    {"task_class": "security_sensitive", "profiles": ["frontier-claude-code-subscription", "frontier-anthropic-api"], "notes": "frontier"},
+    {"task_class": "review", "profiles": ["frontier-claude-code-subscription", "frontier-anthropic-api"], "notes": "frontier"},
+    {"task_class": "implementation", "profiles": ["frontier-claude-code-subscription", "lowcost-prime-deepseek-api"], "notes": "ADR-0033 primary worker, then Prime"},
+    {"task_class": "machine_checkable", "profiles": ["lowcost-prime-deepseek-api", "lowcost-deepseek-api"], "notes": "high-volume, low-risk, machine-checkable"}
+  ]
+}
