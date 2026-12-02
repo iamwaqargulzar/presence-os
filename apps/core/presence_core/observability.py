@@ -59,7 +59,7 @@ _SENSITIVE_TEXT = re.compile(
     r"|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"  # GitHub tokens
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"  # AWS access key IDs
-    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"  # the whole block
     r"|(?i:authorization)[\"']?\s*[=:]\s*[^\r\n\"']+"  # Authorization with any scheme, up to the line end
     r"|(?i:pass(?:word|wd)?|secret|token|api[-_]?key|session(?:id)?|signature|credential|refresh)"
     r"[\"']?\s*[=:]\s*[\"']?[^\s&;,\"']+"  # key=value pairs, also JSON-quoted

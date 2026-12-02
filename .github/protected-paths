@@ -12,3 +12,17 @@ contracts/tests/*
 AGENTS.md
 CLAUDE.md
 .gitleaksignore
+# Harness settings and gate configuration a worker could use to steer the next session or weaken the gates
+# (moved here from the controller's own list in R0-012).
+.claude/*
+.mcp.json
+pyproject.toml
+uv.lock
+.pre-commit-config.yaml
+apps/web/package.json
+apps/web/pnpm-lock.yaml
+apps/web/tsconfig*.json
+apps/web/biome.json
+apps/web/eslint.config.*
+# Sandbox profiles and gate policies (R0-012): a run pins them by revision.
+infra/devsandbox/*

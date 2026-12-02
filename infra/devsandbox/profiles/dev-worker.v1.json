@@ -1,0 +1,54 @@
+{
+  "id": "dev-worker",
+  "revision": 1,
+  "description": "One development run: a non-root gVisor container on the Worker VM (ADR-0033 section 3, R0-012).",
+  "runtime": "runsc",
+  "image": "presence/dev-worker:v1",
+  "worker_user": "presence-worker",
+  "gate_user": "presence-gate",
+  "read_only_root": true,
+  "docker_socket": false,
+  "network": {
+    "mode": "egress-proxy",
+    "docker_network": "presence-sandbox",
+    "proxy": "http://10.88.0.1:3128",
+    "allow_hosts": [
+      "pypi.org",
+      "files.pythonhosted.org",
+      "registry.npmjs.org",
+      "deb.debian.org",
+      "security.debian.org",
+      "api.osv.dev",
+      "api.anthropic.com",
+      "claude.ai",
+      "platform.claude.com",
+      "console.anthropic.com"
+    ],
+    "deny_cidrs": [
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "100.64.0.0/10",
+      "169.254.0.0/16",
+      "127.0.0.0/8",
+      "0.0.0.0/8",
+      "224.0.0.0/4",
+      "::1/128",
+      "fc00::/7",
+      "fe80::/10"
+    ]
+  },
+  "resources": {"vcpus": 4, "memory_mb": 8192, "disk_gb": 20, "pids": 1024},
+  "limits": {
+    "wall_seconds": 7200,
+    "model_calls": 500,
+    "tokens": 20000000,
+    "tool_calls": 2000,
+    "children": 2,
+    "child_depth": 1,
+    "retries": 20,
+    "usd": "5"
+  },
+  "harness_login_path": "/home/presence-worker/.claude/.credentials.json",
+  "artifact_retention_days": 90
+}

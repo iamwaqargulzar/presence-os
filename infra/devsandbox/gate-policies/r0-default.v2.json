@@ -1,0 +1,7 @@
+{
+  "id": "r0-default",
+  "revision": 2,
+  "description": "R0-012 gate policy: checks, dependency audit and the package source and licence check. Secret scanning runs in CI, which has Docker; the gate user has none.",
+  "commands": [["make", "check"], ["make", "audit"], ["python3", "tools/supply_chain_check.py"]],
+  "timeout_seconds": 3600
+}

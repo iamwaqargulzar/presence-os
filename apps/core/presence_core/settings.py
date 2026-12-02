@@ -116,13 +116,23 @@ PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}
 
 # Development controller (R0-011, ADR-0040). Runs only on the Worker VM; gate commands come from here, never
 # from a worker. Commands are argv lists run without a shell.
+_SANDBOX = ["sudo", "-n", "/usr/local/libexec/presence/run-sandbox"]
 PRESENCE_DEVCTL: dict[str, Any] = {
     "repo": os.environ.get("PRESENCE_DEVCTL_REPO", str(Path(__file__).resolve().parents[3])),
     "work_root": os.environ.get("PRESENCE_DEVCTL_WORK_ROOT", "/var/lib/presence-devctl/runs"),
-    "harness_commands": {"claude-code-agent-sdk": ["claude"], "prime-agent": ["prime-agent"]},
-    "gate_policies": {
-        "r0-default": {"revision": 1, "commands": [["make", "check"]], "timeout_seconds": 3600},
+    # R0-012: every worker and gate runs in a gVisor container started by the root-owned launcher that
+    # infra/devsandbox/install.sh installs (docs/runbooks/dev-sandbox.md). The profile and policies are protected
+    # files named by '<id>@<revision>'.
+    "sandbox_profile": os.environ.get("PRESENCE_DEVCTL_SANDBOX_PROFILE", "dev-worker@1"),
+    "harness_commands": {
+        "claude-code-agent-sdk": [*_SANDBOX, "worker", "--", "claude"],
+        "prime-agent": [*_SANDBOX, "worker", "--", "prime-agent"],
     },
+    "sandbox_verify": [*_SANDBOX, "verify"],
+    "sandbox_stop": [*_SANDBOX, "stop"],
+    "sandbox_list": [*_SANDBOX, "list"],
+    "gate_run_as": [*_SANDBOX, "gate", "--"],
+    "gate_policies": {"r0-default": "r0-default@2"},
 }
 
 USE_TZ = True

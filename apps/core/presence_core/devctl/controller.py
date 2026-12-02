@@ -5,8 +5,12 @@ can pick a run up again after a restart. Only one worker per task can hold the l
 "done" proves nothing: the controller re-applies its diff in a clean worktree and runs the gates itself (E-039).
 """
 
+import hashlib
+import json
 import logging
 import os
+import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -14,7 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -27,8 +31,14 @@ from django.utils import timezone
 from presence_core.ai.gateway import EVALUABLE, CredentialClass, Grade, Measure, Usage
 from presence_core.ai.models import DevelopmentController, ExecutionProfile, RunApproval
 from presence_core.audit import AuditEvent, append_audit
-from presence_core.devctl import git
-from presence_core.devctl.adapters import ADAPTERS, ProcessWorkerAdapter, kill_run_processes
+from presence_core.devctl import git, sandbox
+from presence_core.devctl.adapters import (
+    ADAPTERS,
+    INHERITED_ENV,
+    ProcessWorkerAdapter,
+    kill_run_processes,
+    marked_runs,
+)
 from presence_core.devctl.contracts import (
     DONE_STATES,
     LEASED_STATES,
@@ -50,22 +60,10 @@ logger = logging.getLogger("presence.devctl")
 CONTROLLER_ID = "presence-direct"
 GATE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
 APPROVAL_HOURS = 12
-# Checked as well as `.github/protected-paths` at the pinned commit: harness settings and gate configuration a
-# worker could use to steer the next session or weaken the gates. shortcut: belongs in .github/protected-paths,
-# which only the owner may change; move these there and drop this list.
-CONTROLLER_PROTECTED = (
-    ".claude/*",
-    ".mcp.json",
-    "CLAUDE.md",
-    "AGENTS.md",
-    "pyproject.toml",
-    "uv.lock",
-    ".pre-commit-config.yaml",
-    "apps/web/package.json",
-    "apps/web/package-lock.json",
-    "apps/web/tsconfig*.json",
-    "apps/web/eslint.config.*",
-)
+RETENTION_DAYS = 90  # redacted session artifacts (ADR-0033 section 3); the sandbox profile can set its own
+# A licence notice in lines a worker added suggests copied code that brings its licence with it (E-088).
+FOREIGN_LICENCE = re.compile(r"^\+.*(SPDX-License-Identifier|Copyright \(c\)|Copyright ©|Licensed under the)", re.M)
+GatePolicy = sandbox.GatePolicy
 
 
 class Refused(Exception):
@@ -81,13 +79,6 @@ class StaleRun(Exception):
 
 
 @dataclass(frozen=True, kw_only=True)
-class GatePolicy:
-    revision: int
-    commands: Sequence[Sequence[str]]
-    timeout_seconds: float = 3600
-
-
-@dataclass(frozen=True, kw_only=True)
 class Config:
     repo: Path
     work_root: Path
@@ -97,15 +88,35 @@ class Config:
     commit_env: Mapping[str, str] = field(default_factory=dict)
     limits: Limits = field(default_factory=Limits)
     lease_seconds: float = 300
+    # R0-012. `sandbox_profile` is '<id>@<revision>' under infra/devsandbox/profiles; None runs workers on the
+    # host and is refused unless `allow_unsandboxed` (tests and the fake harness only).
+    sandbox_profile: str | None = None
+    allow_unsandboxed: bool = False
+    harness_login: str | None = None  # the one credential file the sweep allows (the harness's own login)
+    sandbox_verify: Sequence[str] = ()  # + run id; prints in-sandbox evidence as JSON, non-zero = refuse to start
+    sandbox_stop: Sequence[str] = ()  # + run id; stops the run's container (a killed `docker run` leaves it running)
+    sandbox_list: Sequence[str] = ()  # prints the run id of each live sandbox, one per line
+    gate_run_as: Sequence[str] = ()  # prefix that runs a gate command as the gate user, in its own sandbox
 
     @classmethod
     def from_settings(cls) -> Config:
         c = settings.PRESENCE_DEVCTL
+        repo = Path(c["repo"])
+        profile_ref = c.get("sandbox_profile")
+        profile = sandbox.load_profile(repo, profile_ref) if profile_ref else None
         return cls(
-            repo=Path(c["repo"]),
+            repo=repo,
             work_root=Path(c["work_root"]),
             harness_commands=c["harness_commands"],
-            gate_policies={k: GatePolicy(**v) for k, v in c["gate_policies"].items()},
+            # Settings name a policy file by '<id>@<revision>'; the file is protected, so a worker cannot edit it.
+            gate_policies={k: sandbox.load_gate_policy(repo, ref) for k, ref in c["gate_policies"].items()},
+            limits=Limits(**profile["limits"]) if profile else Limits(),
+            sandbox_profile=profile_ref,
+            harness_login=profile["harness_login_path"] if profile else None,
+            sandbox_verify=c.get("sandbox_verify", ()),
+            sandbox_stop=c.get("sandbox_stop", ()),
+            sandbox_list=c.get("sandbox_list", ()),
+            gate_run_as=c.get("gate_run_as", ()),
         )
 
 
@@ -160,6 +171,8 @@ def submit(
         raise Refused("unknown_task")
     if gate_policy_id not in config.gate_policies:
         raise Refused("unknown_gate_policy")
+    if config.sandbox_profile is None and not config.allow_unsandboxed:
+        raise Refused("no_sandbox_profile")  # R0-012: a run starts in a verified sandbox or not at all
     profile = _profile(execution_profile_id)
     _check_profile(profile, started_by)
     start = git.rev_parse(config.repo, base_ref)
@@ -180,6 +193,7 @@ def submit(
             profile_revision=profile.revision,
             gate_policy_id=gate_policy_id,
             gate_policy_revision=config.gate_policies[gate_policy_id].revision,
+            sandbox_profile_id=config.sandbox_profile or sandbox.UNSANDBOXED,
             pins=_pins(profile),
             allowed_paths=list(allowed_paths),
             allowed_tools=list(allowed_tools),
@@ -308,6 +322,7 @@ def run_report(run: DevelopmentRun) -> dict[str, Any]:
         "process_group_id": run.process_group_id,
         "artifact_ref": run.artifact_ref,
         "result": run.result,
+        "provenance_ref": run.result.get("provenance", {}).get("path"),
         "usage": aggregate_usage(run),
         "events": [{"seq": e.seq, "type": e.type, "actor": e.actor, "data": e.data} for e in events],
     }
@@ -510,6 +525,7 @@ class Controller:
             allowed_tools=run.allowed_tools,
             env=env,
             limits=Limits(**run.limits),
+            harness_login=self.config.harness_login,
         )
 
     def launch_worker(self, run: DevelopmentRun) -> None:
@@ -531,6 +547,9 @@ class Controller:
         harness = run.pins["harness"]
         adapter = ADAPTERS[harness](self.config.harness_commands[harness])
         spec = self._spec(run)
+        if problem := self.verify_sandbox(run, spec):
+            self._move(run, State.BLOCKED, f"sandbox_unverified:{problem}"[:200])
+            return
         try:
             if run.worker_session_id:
                 session = adapter.resume(spec, run.worker_session_id)
@@ -550,6 +569,36 @@ class Controller:
             worker_started_at=timezone.now(),
             artifact_ref=str(spec.session_dir / "events.jsonl"),
         )
+
+    def verify_sandbox(self, run: DevelopmentRun, spec: RunSpec) -> str | None:
+        """None if the worker may start; otherwise why not. Fails closed (R0-012).
+
+        The controller sweeps what it hands the worker (environment, workspace, session directory); the sandbox's
+        own `verify` then checks from inside (sockets, LAN, metadata, the login) and its evidence is kept for R0-010.
+        """
+        if run.sandbox_profile_id == sandbox.UNSANDBOXED and not self.config.allow_unsandboxed:
+            return "no_sandbox_profile"
+        if run.sandbox_profile_id != sandbox.UNSANDBOXED and run.sandbox_profile_id != self.config.sandbox_profile:
+            return "profile_changed"  # the run pinned another revision; re-submit to use this one
+        env = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ} | dict(spec.env)
+        if findings := sandbox.credential_sweep(
+            env, [spec.workspace, spec.session_dir], self.config.harness_login, sockets=()
+        ):
+            self._event(run, [(EventType.WORKER_FAILED, "controller", {"credential_sweep": findings[:20]})])
+            return "credentials:" + ",".join(findings[:3])
+        if not self.config.sandbox_verify:
+            return None if self.config.allow_unsandboxed else "no_verify_command"
+        try:
+            done = subprocess.run(  # noqa: S603 (operator-installed launcher from settings, no shell)
+                [*self.config.sandbox_verify, str(run.id)], capture_output=True, timeout=300, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"verify:{type(e).__name__}"
+        evidence = self.config.work_root / str(run.id) / "sandbox-evidence.json"
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        text, _ = redact(done.stdout.decode(errors="replace"))
+        evidence.write_text(text)
+        return None if done.returncode == 0 else f"verify_exit:{done.returncode}"
 
     def monitor_worker(self, run: DevelopmentRun) -> None:
         adapter = self.workers.get(run.id)
@@ -587,13 +636,18 @@ class Controller:
             "children": len(children) > limits.children,
             "child_depth": any(u.depth > limits.child_depth for u in children),
             "retries": sum(u.retries for u in usage) > limits.retries,
+            "tool_calls": sum(u.tool_calls for u in usage) > limits.tool_calls,
+            "usd": sum((u.cost_usd or Decimal(0) for u in usage), Decimal(0)) > Decimal(limits.usd),
         }
         return next((name for name, hit in checks.items() if hit), None)
 
     def _finish_worker(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, new: State, reason: str) -> None:
-        stopped = adapter.stop_tree()
+        stopped = adapter.stop_tree() & self._stop_sandbox(run)
         self.workers.pop(run.id, None)
         self._event(run, list((e.type, e.actor, dict(e.data)) for e in adapter.stream_events()))
+        if new == State.VERIFYING and (over := self._over_limit(run, adapter, Limits(**run.limits))):
+            # Usage reported in the worker's last messages counts too: a limit hit is never a success.
+            new, reason = (State.TIMED_OUT if over == "wall_seconds" else State.BUDGET_EXHAUSTED), f"limit:{over}"
         usage, measures = adapter.get_usage(), adapter.get_measures()
         wall = (timezone.now() - run.worker_started_at).total_seconds() if run.worker_started_at else None
         with transaction.atomic():
@@ -615,9 +669,21 @@ class Controller:
             reason = f"{reason};tree_survived"
         self._move(run, new, reason[:200], process_group_id=None)
 
+    def _stop_sandbox(self, run: DevelopmentRun) -> bool:
+        """Stop the run's container. Killing the worker's `docker run` client does not stop the container."""
+        if not self.config.sandbox_stop:
+            return True
+        try:
+            done = subprocess.run(  # noqa: S603 (operator-installed launcher from settings, no shell)
+                [*self.config.sandbox_stop, str(run.id)], capture_output=True, timeout=60, check=False
+            )
+        except OSError, subprocess.TimeoutExpired:
+            return False
+        return done.returncode == 0
+
     def _protected(self, run: DevelopmentRun) -> list[str]:
-        """Protected paths as listed at the pinned commit, the controller's own list, and the task's spec."""
-        return [*git.protected_patterns(self.config.repo, run.start_commit), *CONTROLLER_PROTECTED, run.spec_path]
+        """Protected paths as listed at the pinned commit, plus the task's spec."""
+        return [*git.protected_patterns(self.config.repo, run.start_commit), run.spec_path]
 
     def execute_gate_policy(self, run: DevelopmentRun) -> None:
         """Re-apply the worker's diff in a clean worktree and run the pinned gates there (E-039, E-030/E-031)."""
@@ -628,7 +694,10 @@ class Controller:
         if touched:
             self._move(run, State.GATE_FAILED, "protected_path_modified", result=result)
             return
-        policy = self.config.gate_policies[run.gate_policy_id]
+        policy = self.config.gate_policies.get(run.gate_policy_id)
+        if policy is None or policy.revision != run.gate_policy_revision:
+            self._move(run, State.GATE_FAILED, "gate_policy_revision_changed", result=result)
+            return  # gates run exactly as pinned at submission, or not at all
         git.remove_worktree(self.config.repo, verify)
         git.add_worktree(self.config.repo, verify, run.start_commit)
         try:
@@ -637,13 +706,12 @@ class Controller:
             self._move(run, State.GATE_FAILED, "diff_does_not_apply", result=result)
             return
         # Gates get a fresh HOME, so nothing the worker left in a home directory (tool config, caches) reaches them.
-        # shortcut: gates and workers still run as the same Unix user; a separate gate user comes with the R0-012
-        # sandbox.
+        # With a sandbox, `gate_run_as` runs each command as the gate user in its own container (R0-012).
         gate_home = tempfile.TemporaryDirectory(prefix="gate-home-", dir=verify.parent)
         env = {k: os.environ[k] for k in GATE_ENV if k in os.environ} | {"HOME": gate_home.name}
         started = time.monotonic()
         with gate_home:
-            self._run_gates(policy, verify, env, result)
+            self._run_gates(policy, verify, env, result, self.config.gate_run_as)
         with transaction.atomic():
             UsageRecord.objects.create(
                 run=run,
@@ -661,12 +729,20 @@ class Controller:
             self._move(run, State.REVIEWING, result=result)
 
     @staticmethod
-    def _run_gates(policy: GatePolicy, verify: Path, env: Mapping[str, str], result: dict[str, Any]) -> None:
+    def _run_gates(
+        policy: GatePolicy,
+        verify: Path,
+        env: Mapping[str, str],
+        result: dict[str, Any],
+        run_as: Sequence[str] = (),
+    ) -> None:
+        # `env -i` carries the scrubbed environment across the run-as prefix (sudo resets it).
+        prefix = [*run_as, "env", "-i", *(f"{k}={v}" for k, v in env.items())] if run_as else []
         for command in policy.commands:
             t0 = time.monotonic()
             try:
                 done = subprocess.run(  # noqa: S603 (gate commands come from controller settings, not the worker)
-                    list(command),
+                    [*prefix, *command],
                     cwd=verify,
                     env=env,
                     capture_output=True,
@@ -694,6 +770,11 @@ class Controller:
         outside = [f for f in files if not git.matches(f, run.allowed_paths)]
         if outside:
             findings.append("outside_allowed_paths:" + ",".join(outside[:20]))
+        workspace, _, _ = self._paths(run)
+        if workspace.exists() and FOREIGN_LICENCE.search(
+            git.worker_diff(workspace, run.start_commit)[0].decode(errors="replace")
+        ):
+            findings.append("foreign_licence_notice")  # E-088: copied code needs the owner's review, not a merge
         result = run.result | {"review": {"policy": "deterministic-v1", "findings": findings}}
         if findings:
             self._move(run, State.REVIEW_FAILED, findings[0][:200], result=result)
@@ -720,7 +801,7 @@ class Controller:
         if run.worker_host and run.worker_host != self.host:
             self._move(run, State.ORPHANED, f"worker_on:{run.worker_host}")  # cannot reach it; operator decides
             return State.ORPHANED
-        stopped = kill_run_processes(str(run.id), run.process_group_id)
+        stopped = kill_run_processes(str(run.id), run.process_group_id) & self._stop_sandbox(run)
         self._move(
             run,
             State.ORPHANED,
@@ -742,6 +823,7 @@ class Controller:
             adapter.stop_tree()
         elif run.process_group_id and run.worker_host == self.host:
             kill_run_processes(str(run.id), run.process_group_id)
+        self._stop_sandbox(run)
         self._move(run, State.CANCELLED, "cancel_requested", process_group_id=None)
         self._cleanup(run)
 
@@ -749,8 +831,11 @@ class Controller:
         return aggregate_usage(DevelopmentRun.objects.get(id=run_id))
 
     def _cleanup(self, run: DevelopmentRun) -> None:
-        """Terminal runs: write the controller's own usage once, release the lease, remove worktrees."""
+        """Terminal runs: write the controller's own usage and the provenance record once, release the lease,
+        remove worktrees. The session directory is kept (redacted) until its retention ends."""
         self._release(run)
+        if "provenance" not in run.result:
+            self.write_provenance(run)
         if not UsageRecord.objects.filter(run=run, actor_class="controller").exists():
             with transaction.atomic():
                 UsageRecord.objects.create(
@@ -766,6 +851,119 @@ class Controller:
                 git.remove_worktree(self.config.repo, path)
             except git.GitError:
                 logger.warning("worktree_cleanup_failed", extra={"fields": {"run": str(run.id), "path": str(path)}})
+
+    def write_provenance(self, run: DevelopmentRun) -> Path:
+        """Scrub the session artifacts, then write the run's provenance record next to them (R0-012).
+
+        Written while the workspace still exists, so the record carries the hash of the exact change.
+        """
+        base = self.config.work_root / str(run.id)
+        workspace, session, _ = self._paths(run)
+        redactions = sandbox.scrub_artifacts(session, redact)
+        diff_sha = None
+        if workspace.exists():
+            try:
+                diff, _ = git.worker_diff(workspace, run.start_commit)
+                (base / "changes.diff").write_bytes(diff)
+                diff_sha = hashlib.sha256(diff).hexdigest()
+            except git.GitError:
+                logger.warning("provenance_diff_failed", extra={"fields": {"run": str(run.id)}})
+        now = timezone.now()
+        evidence = base / "sandbox-evidence.json"
+        record = {
+            "run_id": str(run.id),
+            "task_id": run.task_id,
+            "spec_path": run.spec_path,
+            "spec_sha256": run.spec_sha256,
+            "start_commit": run.start_commit,
+            "authority_revision": run.authority_revision,
+            "controller": {"id": run.controller_id, "version": run.controller_version, "mode": run.mode},
+            "execution_profile_id": run.execution_profile_id,
+            "profile_revision": run.profile_revision,
+            "pins": run.pins,
+            "sandbox_profile_id": run.sandbox_profile_id,
+            "gate_policy": {"id": run.gate_policy_id, "revision": run.gate_policy_revision},
+            "diff_sha256": diff_sha,
+            "changed_files": run.result.get("changed_files", []),
+            "gates": run.result.get("gates", []),
+            "review": run.result.get("review"),
+            "redactions": redactions,
+            "final_state": run.state,
+            "state_reason": run.state_reason,
+            "candidate": run.result.get("candidate"),
+            "sandbox_evidence": str(evidence) if evidence.exists() else None,
+            "written_at": now.isoformat(),
+            "retain_until": (now + timedelta(days=RETENTION_DAYS)).isoformat(),
+        }
+        base.mkdir(parents=True, exist_ok=True)
+        path = base / "provenance.json"
+        data = json.dumps(record, indent=2, sort_keys=True, default=str).encode()
+        path.write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        with transaction.atomic():
+            DevelopmentRun.objects.filter(id=run.id).update(
+                result=run.result | {"provenance": {"path": str(path), "sha256": digest}},
+                version=F("version") + 1,
+                updated_at=now,
+            )
+            _audit(run, "devctl.provenance_written", "success", "service:devctl", {"sha256": digest})
+        run.refresh_from_db()
+        return path
+
+    def cleanup_orphans(self) -> dict[str, int]:
+        """Find and stop what no live run owns (R0-012): lost controllers, stray processes and sandboxes,
+        worktrees of finished runs, and session artifacts past retention. Safe to run at any time."""
+        counts = {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 0}
+        now = timezone.now()
+        for run in DevelopmentRun.objects.filter(state__in=(State.LEASED, State.WORKSPACE_READY, State.WORKER_RUNNING)):
+            lease = TaskLease.objects.filter(run=run, released_at__isnull=True).first()
+            if run.id not in self.workers and (lease is None or lease.expires_at < now):
+                self.recover_orphaned_run(run.id)
+                counts["recovered"] += 1
+        busy = {str(i) for i in DevelopmentRun.objects.filter(state__in=LEASED_STATES).values_list("id", flat=True)}
+        for run_id in marked_runs() - busy:
+            kill_run_processes(run_id, None)  # a marked process whose run is finished, gone or unknown
+            counts["processes"] += 1
+        if self.config.sandbox_list:
+            listed = subprocess.run(  # noqa: S603 (operator-installed launcher from settings, no shell)
+                list(self.config.sandbox_list), capture_output=True, timeout=60, check=False
+            )
+            for run_id in set(listed.stdout.decode().split()) - busy:
+                if self.config.sandbox_stop:
+                    subprocess.run([*self.config.sandbox_stop, run_id], capture_output=True, timeout=60, check=False)  # noqa: S603
+                    counts["sandboxes"] += 1
+        if self.config.work_root.exists():
+            runs = {str(r.id): r for r in DevelopmentRun.objects.all()}
+            for base in self.config.work_root.iterdir():
+                run = runs.get(base.name)
+                finished = run is None or run.state == State.MERGE_CANDIDATE or not TRANSITIONS[State(run.state)]
+                if not finished:
+                    continue  # still running or resumable: its workspace holds the session's work
+                if any((base / p).exists() for p in ("workspace", "verify")):
+                    counts["worktrees"] += 1
+                    if run is not None:
+                        self._cleanup(run)  # also writes the provenance record a crashed controller missed
+                    else:
+                        for path in (base / "workspace", base / "verify"):
+                            try:
+                                git.remove_worktree(self.config.repo, path)
+                            except git.GitError:
+                                logger.warning("worktree_cleanup_failed", extra={"fields": {"path": str(path)}})
+                if self._expired(base, now):
+                    shutil.rmtree(base, ignore_errors=True)
+                    counts["expired"] += 1
+        git.run(self.config.repo, "worktree", "prune")
+        orphans = sum(counts.values())
+        logger.info("orphan_cleanup", extra={"fields": {**counts, "orphans": orphans}})
+        return counts
+
+    @staticmethod
+    def _expired(base: Path, now: Any) -> bool:
+        try:
+            record = json.loads((base / "provenance.json").read_text())
+            return datetime.fromisoformat(record["retain_until"]) < now
+        except OSError, ValueError, KeyError, TypeError:
+            return False  # no readable record: keep it; the operator decides
 
     def _event(self, run: DevelopmentRun, events: Sequence[tuple[str, str, Mapping[str, Any]]]) -> None:
         if not events:

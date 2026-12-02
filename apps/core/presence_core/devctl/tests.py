@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,8 +29,15 @@ from jsonschema import Draft202012Validator, FormatChecker
 from presence_core.ai.gateway import CredentialClass
 from presence_core.ai.models import ExecutionProfile, Harness, RunApproval
 from presence_core.devctl import controller as dc
-from presence_core.devctl import fake_harness, git
-from presence_core.devctl.adapters import ADAPTERS, RUN_MARKER, PrimeWorkerAdapter, _run_pids, kill_run_processes
+from presence_core.devctl import fake_harness, git, sandbox
+from presence_core.devctl.adapters import (
+    ADAPTERS,
+    RUN_MARKER,
+    PrimeWorkerAdapter,
+    _run_pids,
+    kill_run_processes,
+    marked_runs,
+)
 from presence_core.devctl.contracts import (
     TRANSITIONS,
     EventType,
@@ -43,9 +51,12 @@ from presence_core.devctl.contracts import (
 )
 from presence_core.devctl.models import DevelopmentEvent, DevelopmentRun, TaskLease, UsageRecord
 from presence_core.devctl.taskgraph import depends_on, read_task_graph
+from presence_core.observability import redact
 
 OWNER = "migrator"
-SCHEMA = json.loads((Path(__file__).resolve().parents[4] / "contracts/schemas/development-run.schema.json").read_text())
+ROOT = Path(__file__).resolve().parents[4]
+SCHEMA = json.loads((ROOT / "contracts/schemas/development-run.schema.json").read_text())
+PROVENANCE_SCHEMA = json.loads((ROOT / "contracts/schemas/run-provenance.schema.json").read_text())
 CLAUDE = "frontier-claude-code-subscription"
 PRIME = "lowcost-prime-deepseek-api"
 FIXTURE_ENV = {
@@ -55,7 +66,7 @@ FIXTURE_ENV = {
     "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
 }
 FILES = {
-    ".github/protected-paths": "specs/*\n.github/*\n",
+    ".github/protected-paths": "specs/*\n.github/*\n.claude/*\n.mcp.json\n",
     "AGENTS.md": "fixture\n",
     "docs/adrs/0001.md": "fixture\n",
     "specs/R9/R9-001-fixture.md": "# R9-001\n\n## Depends on\n- nothing\n\n## Goal\nFix calc.add.\n",
@@ -108,6 +119,7 @@ class FixtureMixin(SimpleTestCase):
             gate_policies={"fixture": dc.GatePolicy(revision=1, commands=[[sys.executable, "test_calc.py"]])},
             worker_env={"FAKE_SCENARIO": "success", "FAKE_PIDFILE": str(self.pidfile)},
             commit_env=FIXTURE_ENV,
+            allow_unsandboxed=True,  # the fake harness runs on the host; sandbox tests below opt back in
         )
 
     def tearDown(self) -> None:
@@ -178,6 +190,59 @@ class ContractTests(SimpleTestCase):
         ):
             with self.subTest(url=url):
                 self.assertEqual(getattr(self.client, method)(url).status_code, 403)
+
+
+class SandboxTests(SimpleTestCase):
+    """R0-012: profiles, policies, the credential sweep and the artifact scrub. No container is started here."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="sandbox-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_records_load_by_exact_revision(self) -> None:
+        profile = sandbox.load_profile(ROOT, "dev-worker@1")
+        self.assertEqual((profile["runtime"], profile["docker_socket"]), ("runsc", False))
+        self.assertEqual(Limits(**profile["limits"]).wall_seconds, 7200)
+        self.assertEqual(sandbox.load_gate_policy(ROOT, "r0-default@2").revision, 2)
+        for ref in ("dev-worker", "dev-worker@0", "../x@1", "dev-worker@9"):
+            with self.subTest(ref=ref), self.assertRaises(sandbox.SandboxError):
+                sandbox.load_profile(ROOT, ref)
+
+    def test_sweep_finds_credentials_but_not_the_harness_login(self) -> None:
+        files = [".env", ".env.example", ".ssh/id_ed25519", "deploy.pem", ".claude/.credentials.json", "ok.py"]
+        for name in files:
+            (self.tmp / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / name).write_text("x")
+        env = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "x", "NOTE": "token sk-" + "a" * 24}
+        login = str(self.tmp / ".claude/.credentials.json")
+        found = sandbox.credential_sweep(env, [self.tmp], login, sockets=())
+        expected = ["env:ANTHROPIC_API_KEY", "env:NOTE", f"file:{self.tmp}/.env", f"file:{self.tmp}/.ssh/id_ed25519"]
+        self.assertEqual(found, sorted([*expected, f"file:{self.tmp}/deploy.pem"]))
+        self.assertIn(f"file:{login}", sandbox.credential_sweep({}, [self.tmp], None, sockets=()))  # no exemption
+
+    def test_sweep_fails_closed_on_what_it_cannot_read(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root reads everything")
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        try:
+            self.assertEqual(sandbox.credential_sweep({}, [self.tmp], sockets=()), [f"unreadable:{locked}"])
+        finally:
+            locked.chmod(0o700)
+
+    def test_scrub_removes_a_whole_private_key_block(self) -> None:
+        body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+        (self.tmp / "transcript.txt").write_text(
+            f"before\n-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----\nafter"
+        )
+        (self.tmp / "clean.txt").write_text("nothing here")
+        self.assertEqual(sandbox.scrub_artifacts(self.tmp, redact), {"transcript.txt": 1})
+        text = (self.tmp / "transcript.txt").read_text()
+        self.assertNotIn(body, text)
+        self.assertTrue(text.startswith("before") and text.endswith("after"))
 
 
 class WorkerConformanceTests(FixtureMixin):
@@ -356,6 +421,13 @@ class ControllerTests(FixtureMixin):
                 self.assertEqual(report["usage"]["controller"][0]["usage"]["model_calls"]["value"], 0)
                 types = list(DevelopmentEvent.objects.filter(run=run).values_list("type", flat=True))
                 self.assertIn(EventType.RUN_FINISHED, types)
+                record = Path(report["provenance_ref"])
+                provenance = json.loads(record.read_text())
+                Draft202012Validator(PROVENANCE_SCHEMA, format_checker=FormatChecker()).validate(provenance)
+                self.assertEqual(provenance["final_state"], State.MERGE_CANDIDATE)
+                self.assertEqual(provenance["sandbox_profile_id"], sandbox.UNSANDBOXED)
+                self.assertTrue(provenance["diff_sha256"])
+                self.assertEqual(run.result["provenance"]["sha256"], dc.hashlib.sha256(record.read_bytes()).hexdigest())
 
     def test_subscription_run_never_starts_without_recorded_approval(self) -> None:
         submit: dict[str, Any] = {"task_id": "R9-001", "gate_policy_id": "fixture", "allowed_paths": ["*"]}
@@ -568,6 +640,137 @@ class ControllerTests(FixtureMixin):
             with self.subTest(table=table), self.assertRaises(DatabaseError), transaction.atomic():
                 connections["default"].cursor().execute(f"DELETE FROM presence_core_{table}")
         self.assertTrue(DevelopmentRun.objects.filter(id=run.id).exists())
+
+    def test_a_run_needs_a_verified_sandbox(self) -> None:
+        strict = dataclasses.replace(self.config, allow_unsandboxed=False)
+        with self.assertRaises(dc.Refused) as caught:
+            self.submit(config=strict)
+        self.assertEqual(caught.exception.reason, "no_sandbox_profile")
+        # A run submitted without a sandbox cannot start under a controller that requires one.
+        run = self.settle(self.submit(), strict)
+        self.assertEqual((run.state, run.state_reason), (State.BLOCKED, "sandbox_unverified:no_sandbox_profile"))
+
+        failing = [sys.executable, "-c", "import sys; print('{}'); sys.exit(3)"]
+        cases = [
+            ({"sandbox_verify": failing}, {}, "sandbox_unverified:verify_exit:3"),
+            ({}, {"ANTHROPIC_API_KEY": "x"}, "sandbox_unverified:credentials:env:ANTHROPIC_API_KEY"),
+            ({"sandbox_verify": ()}, {}, "sandbox_unverified:no_verify_command"),
+        ]
+        ok = [sys.executable, "-c", "print('{}')"]
+        for changes, env, reason in cases:
+            with self.subTest(reason=reason):
+                config = dataclasses.replace(
+                    self.config,
+                    sandbox_profile="dev-worker@1",
+                    allow_unsandboxed=False,
+                    worker_env={**self.config.worker_env, **env},
+                    **{"sandbox_verify": ok, **changes},
+                )
+                run = self.settle(self.submit(config=config), config)
+                self.assertEqual(
+                    (run.sandbox_profile_id, run.state, run.state_reason), ("dev-worker@1", State.BLOCKED, reason)
+                )
+                self.assertNotIn(State.WORKER_RUNNING, self.transitions(run))
+        evidence = self.config.work_root / str(run.id) / "sandbox-evidence.json"
+        self.assertFalse(evidence.exists())  # no verify command ran for the last case
+        # A profile revision change after submission blocks the run; it never runs under unpinned rules.
+        newer = dataclasses.replace(config, sandbox_profile="dev-worker@2", sandbox_verify=ok)
+        run = self.settle(self.submit(config=dataclasses.replace(newer, sandbox_profile="dev-worker@1")), newer)
+        self.assertEqual(run.state_reason, "sandbox_unverified:profile_changed")
+
+    def test_gates_run_as_pinned_and_through_the_gate_user_prefix(self) -> None:
+        run = self.submit()
+        changed = dc.GatePolicy(revision=2, commands=[[sys.executable, "test_calc.py"]])
+        config = dataclasses.replace(self.config, gate_policies={"fixture": changed})
+        run = self.settle(run, config)
+        self.assertEqual((run.state, run.state_reason), (State.GATE_FAILED, "gate_policy_revision_changed"))
+
+        marker = self.tmp / "ran-as-gate-user"
+        config = dataclasses.replace(self.config, gate_run_as=["sh", "-c", 'touch "$0"; exec "$@"', str(marker)])
+        run = self.settle(self.submit(config=config), config)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertTrue(marker.exists())
+
+    def test_tool_call_and_cost_limits_end_the_run(self) -> None:
+        for limits, reason in ((Limits(tool_calls=0), "limit:tool_calls"), (Limits(usd="0.0001"), "limit:usd")):
+            for profile in (PRIME, CLAUDE):
+                with self.subTest(reason=reason, profile=profile):
+                    run = self.settle(self.submit(profile, limits=limits))
+                    self.assertEqual((run.state, run.state_reason), (State.BUDGET_EXHAUSTED, reason))
+                    self.assertNotIn(State.VERIFYING, self.transitions(run))
+
+    def test_copied_licence_text_fails_review(self) -> None:
+        policy = dc.GatePolicy(revision=1, commands=[[sys.executable, "test_calc.py"]])
+        config = self.scenario("success", gate_policies={"fixture": policy})
+        run = self.submit(config=config)
+        ctl = dc.Controller(config)
+        while ctl.step(run.id) != State.VERIFYING:
+            pass
+        workspace = self.config.work_root / str(run.id) / "workspace"
+        calc = workspace / "calc.py"
+        calc.write_text("# SPDX-License-Identifier: GPL-3.0-only\n" + calc.read_text())
+        run = self.settle(run, config)
+        self.assertEqual((run.state, run.state_reason), (State.REVIEW_FAILED, "foreign_licence_notice"))
+
+    def test_kill_drill_controller_sigkill(self) -> None:
+        """The controller dies mid-run (SIGKILL); cleanup stops its worker tree and the run resumes once."""
+        config = self.scenario("hang")
+        run = self.submit(config=config)
+        connections.close_all()  # the child must not share the parent's database sockets
+        child = os.fork()
+        if child == 0:
+            try:
+                dc.Controller(config).run_until_settled(run.id, timeout=60)
+            finally:
+                os._exit(0)
+        try:
+            pids = list(map(int, wait_for(self.pidfile).split()))
+            deadline = time.monotonic() + 20
+            while DevelopmentRun.objects.get(id=run.id).state != State.WORKER_RUNNING:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
+        finally:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        self.assertTrue(all(alive(p) for p in pids))  # the worker tree outlived its controller
+        ctl = dc.Controller(config)
+        self.assertEqual(ctl.cleanup_orphans()["recovered"], 0)  # the lease is still live: nothing is touched
+        self.assertTrue(all(alive(p) for p in pids))
+        TaskLease.objects.using(OWNER).filter(run_id=run.id).update(expires_at=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(ctl.cleanup_orphans()["recovered"], 1)
+        self.assertFalse(any(alive(p) for p in pids))
+        run = self.settle(run, config)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertIn(State.ORPHANED, self.transitions(run))
+        self.assertNotIn(str(run.id), marked_runs())
+
+    def test_kill_drill_worker_sigkill_and_stale_artifacts(self) -> None:
+        """The worker dies (SIGKILL); the run fails, its escaped child is stopped and nothing is left behind."""
+        config = self.scenario("hang")
+        run = self.submit(config=config)
+        ctl = dc.Controller(config)
+        while ctl.step(run.id) != State.WORKER_RUNNING:
+            pass
+        worker, grandchild = map(int, wait_for(self.pidfile).split())
+        os.kill(worker, signal.SIGKILL)
+        ctl.run_until_settled(run.id, timeout=60)
+        run.refresh_from_db()
+        self.assertEqual(run.state, State.WORKER_FAILED)
+        self.assertFalse(alive(grandchild))
+        self.assertTrue(Path(run.result["provenance"]["path"]).exists())
+        # A finished run's leftover worktree and a run directory past retention are both removed.
+        stale = self.config.work_root / str(uuid.uuid4())
+        stale.mkdir(parents=True)
+        past = (timezone.now() - timedelta(days=1)).isoformat()
+        (stale / "provenance.json").write_text(json.dumps({"retain_until": past}))
+        git.add_worktree(self.repo, self.config.work_root / str(run.id) / "workspace", "main")
+        counts = ctl.cleanup_orphans()
+        self.assertEqual(
+            counts | {"worktrees": 0}, {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 1}
+        )
+        self.assertEqual(counts["worktrees"], 1)
+        self.assertFalse(stale.exists())
+        self.assertFalse((self.config.work_root / str(run.id) / "workspace").exists())
 
     def test_database_enforces_the_state_machine_and_pinned_columns(self) -> None:
         run = self.submit()

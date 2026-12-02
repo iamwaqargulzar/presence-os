@@ -122,6 +122,7 @@ class Limits:
     wall_seconds: float = 2 * 3600
     model_calls: int = 500
     tokens: int = 20_000_000
+    tool_calls: int = 2000
     children: int = 2
     child_depth: int = 1
     retries: int = 20
@@ -146,6 +147,7 @@ class RunSpec:
     allowed_tools: Sequence[str] = ()
     env: Mapping[str, str] = field(default_factory=dict)  # never production secrets (ADR-0027)
     limits: Limits = Limits()
+    harness_login: str | None = None  # the harness's own login file; its tools are denied it (R0-012)
 
 
 class HandshakeError(Exception):

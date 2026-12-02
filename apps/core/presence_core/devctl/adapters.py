@@ -38,6 +38,7 @@ RUN_MARKER = "PRESENCE_DEVCTL_RUN_ID"
 # The only parent variables a worker inherits. Credentials reach it only through RunSpec.env (ADR-0027).
 INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_CONFIG_HOME")
 HANDSHAKE_SECONDS = 60.0
+EXIT_GRACE_SECONDS = 1.0
 
 
 @dataclass
@@ -87,6 +88,7 @@ class _Run:
     raw: IO[str] | None = None
     last_message_id: Any = None
     started: dict[str, Any] | None = None  # the handshake message, replayed first as RUN_STARTED
+    exited_at: float | None = None  # when the harness was first seen dead with its stdout still open
 
 
 class ProcessWorkerAdapter:
@@ -159,6 +161,13 @@ class ProcessWorkerAdapter:
             try:
                 msg = run.lines.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
+                # A descendant that escaped can hold stdout open after the harness itself died (R0-012 kill
+                # drill). Give the reader a moment to deliver the last lines, then treat it as an exit.
+                if run.status in (WorkerStatus.STARTING, WorkerStatus.RUNNING) and run.proc.poll() is not None:
+                    run.exited_at = run.exited_at or time.monotonic()
+                    if time.monotonic() - run.exited_at > EXIT_GRACE_SECONDS:
+                        run.status, run.reason = WorkerStatus.FAILED, f"exit:{run.proc.returncode}"
+                        yield Event(EventType.WORKER_FAILED, data={"reason": run.reason})
                 return
             if msg is None:  # stdout closed: the process ended
                 if run.status in (WorkerStatus.STARTING, WorkerStatus.RUNNING):
@@ -341,6 +350,26 @@ def _run_pids(run_id: str, pgid: int | None) -> list[int]:
     return found
 
 
+def marked_runs() -> set[str]:
+    """Run IDs carried by any live process of this user (the run marker). Linux /proc only."""
+    prefix = f"{RUN_MARKER}=".encode()
+    found = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            if (entry / "stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                continue
+            for var in (entry / "environ").read_bytes().split(b"\0"):
+                if var.startswith(prefix):
+                    found.add(var[len(prefix) :].decode(errors="replace"))
+        except OSError, IndexError:
+            continue
+    return found
+
+
 def _add_usage(u: ActorUsage, usage: Mapping[str, Any], keys: Mapping[str, str]) -> None:
     for attr, key in keys.items():
         value = usage.get(key)
@@ -389,7 +418,12 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
     @staticmethod
     def settings_file(spec: RunSpec) -> Path:
         path = spec.session_dir / "controller-settings.json"
-        path.write_text(json.dumps({"disableAllHooks": True, "enableAllProjectMcpServers": False}))
+        settings: dict[str, Any] = {"disableAllHooks": True, "enableAllProjectMcpServers": False}
+        if spec.harness_login:
+            # The harness reads its own login; its file tools must not (E-087). '//' makes the path absolute in
+            # Claude Code permission rules. Shell reads are not covered by these rules: ADR-0043 records that gap.
+            settings["permissions"] = {"deny": [f"Read(/{spec.harness_login})", f"Edit(/{spec.harness_login})"]}
+        path.write_text(json.dumps(settings))
         return path
 
     def opening(self, spec: RunSpec) -> list[dict[str, Any]]:
