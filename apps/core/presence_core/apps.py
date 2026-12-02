@@ -14,10 +14,12 @@ MIGRATOR_COMMANDS = frozenset({"migrate", "makemigrations", "showmigrations", "s
 
 def check_no_runtime_migrator(databases: dict[str, Any], argv: Sequence[str]) -> None:
     """Refuse to start a runtime process (web, worker, shell) that has the owner role's credentials."""
-    is_migrate_or_test = len(argv) > 1 and os.path.basename(argv[0]) == "manage.py" and argv[1] in MIGRATOR_COMMANDS
-    if "migrator" in databases and not is_migrate_or_test:
+    manage = len(argv) > 1 and os.path.basename(argv[0]) == "manage.py"
+    # `devctl approve` is the owner at a terminal recording an approval (R0-011, ADR-0040); it checks that itself.
+    allowed = manage and (argv[1] in MIGRATOR_COMMANDS or list(argv[1:3]) == ["devctl", "approve"])
+    if "migrator" in databases and not allowed:
         raise ImproperlyConfigured(
-            "PRESENCE_DB_MIGRATOR_PASSWORD is set in a runtime process; only migrate and test jobs may have it"
+            "PRESENCE_DB_MIGRATOR_PASSWORD set in a runtime process; only migrate, test and devctl approve may hold it"
         )
 
 

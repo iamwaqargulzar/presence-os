@@ -260,6 +260,9 @@ class Migration(migrations.Migration):
         # The state machine (devctl.contracts.TRANSITIONS) is enforced again in the database, so code running as
         # the runtime role cannot skip verification: a run starts PLANNED, moves only along a listed edge, and is a
         # merge candidate only with every gate recorded as passed and a candidate commit.
+        # shortcut: the MERGE_CANDIDATE check is the shape of the gate results, not where they came from (the runtime
+        # role writes `result`); R0-010's Release Controller must re-run the gates on the candidate commit before it
+        # treats MERGE_CANDIDATE as evidence.
         migrations.RunSQL(
             """
             CREATE FUNCTION presence_core_devrun_guard() RETURNS trigger LANGUAGE plpgsql AS $$

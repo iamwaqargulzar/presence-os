@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -409,6 +410,17 @@ class ControllerTests(FixtureMixin):
                 call_command("devctl", *action)
         with self.assertRaises(DatabaseError), transaction.atomic():
             RunApproval.objects.create(task_id="R9-001", approved_by="operator:x", expires_at=timezone.now())
+
+    def test_real_approve_command_passes_the_role_guard_and_needs_a_terminal(self) -> None:
+        # Not call_command: `manage.py test` is exempt from R0-003's guard, so only a real process shows it.
+        manage = Path(__file__).resolve().parents[2] / "manage.py"
+        env = {k: v for k, v in os.environ.items() if k != RUN_MARKER}
+        env["PRESENCE_DB_MIGRATOR_PASSWORD"] = env.get("PRESENCE_DB_MIGRATOR_PASSWORD") or "unused"
+        argv = [sys.executable, str(manage), "devctl", "approve", str(uuid.uuid4()), "--operator", "owner"]
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNotIn("ImproperlyConfigured", done.stderr)
+        self.assertIn("approve needs the owner at a terminal", done.stderr)
 
     def test_worker_claims_are_not_trusted(self) -> None:
         cases: list[tuple[str, State, str, dict[str, Any]]] = [

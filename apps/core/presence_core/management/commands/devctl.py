@@ -1,5 +1,6 @@
 """Drive development runs on the Worker VM (R0-011, docs/operations/development-controller.md)."""
 
+import getpass
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ from uuid import UUID
 
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
+from django.db import connections
 
 from presence_core.devctl import controller as dc
 from presence_core.devctl.adapters import RUN_MARKER
@@ -54,8 +56,11 @@ class Command(BaseCommand):
         if action == "approve":
             if not sys.stdin.isatty() or RUN_MARKER in os.environ:
                 raise CommandError("approve needs the owner at a terminal, outside any development run")
-            if "migrator" not in settings.DATABASES:
-                raise CommandError("approve needs the owner's database role (PRESENCE_DB_MIGRATOR_PASSWORD)")
+            if "migrator" not in connections.databases:
+                # Asked for at the terminal, not read from the environment, so it never sits in /proc/<pid>/environ.
+                password = getpass.getpass("Owner database password (presence_migrator): ")
+                owner = {**connections.databases["default"], "USER": "presence_migrator", "PASSWORD": password}
+                connections.databases["migrator"] = owner
         elif action in ("run", "tick") and "migrator" in settings.DATABASES:
             raise CommandError("the controller must not hold the owner's database role; unset it for run and tick")
         config = dc.Config.from_settings()
