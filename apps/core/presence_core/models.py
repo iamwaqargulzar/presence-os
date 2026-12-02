@@ -11,6 +11,7 @@ from presence_core.ai.models import (  # noqa: F401
     Harness,
     TaskClassRoute,
 )
+from presence_core.devctl.models import DevelopmentEvent, DevelopmentRun, TaskLease, UsageRecord  # noqa: F401
 
 
 # Fixture tables that prove the tenant pattern (R0-003); real entities arrive with R0-004.

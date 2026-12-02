@@ -1,6 +1,7 @@
 """Settings come only from the environment; see .env.example at the repository root."""
 
 import os
+from pathlib import Path
 from typing import Any
 
 SECRET_KEY = os.environ["PRESENCE_SECRET_KEY"]
@@ -46,6 +47,17 @@ DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 # AI gateway adapters (R0-007): key used by ExecutionProfile.adapter -> adapter class. Adding a provider is a new
 # file in presence_core/ai/adapters/ plus one line here.
 PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}
+
+# Development controller (R0-011, ADR-0040). Runs only on the Worker VM; gate commands come from here, never
+# from a worker. Commands are argv lists run without a shell.
+PRESENCE_DEVCTL: dict[str, Any] = {
+    "repo": os.environ.get("PRESENCE_DEVCTL_REPO", str(Path(__file__).resolve().parents[3])),
+    "work_root": os.environ.get("PRESENCE_DEVCTL_WORK_ROOT", "/var/lib/presence-devctl/runs"),
+    "harness_commands": {"claude-code-agent-sdk": ["claude"], "prime-agent": ["prime-agent"]},
+    "gate_policies": {
+        "r0-default": {"revision": 1, "commands": [["make", "check"]], "timeout_seconds": 3600},
+    },
+}
 
 USE_TZ = True
 TIME_ZONE = "UTC"
