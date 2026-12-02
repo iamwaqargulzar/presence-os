@@ -105,6 +105,10 @@ SOCIALACCOUNT_PROVIDERS = {
     }
 }
 
+# Fetch Broker: extra blocked ranges (comma-separated CIDRs) beyond the built-in non-public ones, such as the home's
+# own public address. Docs: docs/security/fetch-broker.md.
+PRESENCE_FETCH_DENY_NETWORKS = os.environ.get("PRESENCE_FETCH_DENY_NETWORKS", "")
+
 # AI gateway adapters (R0-007): key used by ExecutionProfile.adapter -> adapter class. Adding a provider is a new
 # file in presence_core/ai/adapters/ plus one line here.
 PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}

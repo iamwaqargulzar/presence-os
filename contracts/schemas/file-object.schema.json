@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileObject",
+  "description": "An uploaded file in the quarantine pipeline (R0-008). Only an AVAILABLE file can be read.",
+  "type": "object",
+  "required": [
+    "id",
+    "tenant_id",
+    "state",
+    "declared_name",
+    "declared_type",
+    "size",
+    "sha256"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "tenant_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "state": {
+      "enum": [
+        "uploaded",
+        "quarantined",
+        "type_validated",
+        "limits_checked",
+        "scanned",
+        "parsed",
+        "available",
+        "rejected"
+      ]
+    },
+    "declared_name": {
+      "type": "string",
+      "maxLength": 255
+    },
+    "declared_type": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "detected_type": {
+      "type": "string"
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "sha256": {
+      "type": "string"
+    },
+    "scan_version": {
+      "type": "string"
+    },
+    "rejection_reason": {
+      "type": "string",
+      "examples": [
+        "too_large",
+        "unsupported_type",
+        "type_mismatch",
+        "archive_entries",
+        "archive_encrypted",
+        "archive_nested",
+        "archive_expansion",
+        "archive_corrupt",
+        "malware",
+        "hash_mismatch",
+        "parse_failed"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

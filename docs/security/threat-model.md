@@ -35,10 +35,13 @@ Controls: trust labels, least tools, deterministic authority, Action Broker, Fet
 Controls: AuthorizationGrant, artifact/target binding, risk confirmation, revalidation, idempotency, audit.
 
 ### SSRF/private network discovery
-Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions.
+Controls: Fetch Broker scheme/DNS/redirect/private-range checks and worker egress restrictions. Built in R0-008: pinned-address connections against DNS rebinding, IPv4-in-IPv6 and encoded-address checks, a decision log (`docs/security/fetch-broker.md`).
 
 ### Secret theft
-Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation.
+Controls: OpenBao/Secrets Broker, no model/log exposure, short-lived credentials, sandbox isolation. Built in R0-008: reference-only business tables, a `SecretValue` that cannot print or serialize, an audited resolve (`docs/security/secrets.md`).
+
+### Malicious upload
+Controls: quarantine until `available`, type from content, archive limits, ClamAV scan that fails closed, extracted text labelled untrusted, attachment-only download (R0-008, `docs/security/file-ingestion.md`).
 
 ### Generated-code escape
 Controls: gVisor, no Docker socket, restricted mounts/egress, no management/GPU/private network access.
