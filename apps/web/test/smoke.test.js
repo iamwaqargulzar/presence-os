@@ -1,9 +1,10 @@
-// Starts the built app and checks the placeholder page and request-ID header. Run `pnpm build` first.
+// Starts the built app and checks the placeholder page, request-ID header and edge trace start. Run `pnpm build` first.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
 
-const PORT = 3199;
+// Override with PRESENCE_SMOKE_PORT when parallel worktrees run the smoke test at once.
+const PORT = Number(process.env.PRESENCE_SMOKE_PORT ?? 3199);
 let server;
 
 before(async () => {
@@ -39,4 +40,22 @@ test("unsafe incoming request ID is replaced", async () => {
     headers: { "x-request-id": "bad id {}" },
   });
   assert.match(res.headers.get("x-request-id") ?? "", /^[0-9a-f]{32}$/);
+});
+
+test("the public edge starts its own trace and never continues an incoming one", async () => {
+  const trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+  for (const incoming of [
+    `00-${trace}-00f067aa0ba902b7-01`,
+    `00-${"0".repeat(32)}-00f067aa0ba902b7-01`,
+    "",
+  ]) {
+    const response = await fetch(
+      `http://127.0.0.1:${PORT}/`,
+      incoming ? { headers: { traceparent: incoming } } : {},
+    );
+    const header = response.headers.get("traceparent") ?? "";
+    assert.match(header, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
+    assert.notEqual(header.slice(3, 35), trace);
+    assert.notEqual(header.slice(3, 35), "0".repeat(32));
+  }
 });

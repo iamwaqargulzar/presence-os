@@ -105,6 +105,10 @@ SOCIALACCOUNT_PROVIDERS = {
     }
 }
 
+# AI gateway adapters (R0-007): key used by ExecutionProfile.adapter -> adapter class. Adding a provider is a new
+# file in presence_core/ai/adapters/ plus one line here.
+PRESENCE_AI_ADAPTERS = {"fake": "presence_core.ai.adapters.fake.FakeAdapter"}
+
 USE_TZ = True
 TIME_ZONE = "UTC"
 

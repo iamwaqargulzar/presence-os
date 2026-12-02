@@ -1,6 +1,6 @@
 # Documentation Index
 
-Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not current.
+Generated 2026-12-02 by `tools/build_docs.py`. Files under `archive` are not current.
 
 ## ASSUMPTIONS_AND_OPEN_QUESTIONS.md
 - [`docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`](../docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md) — Assumptions and Open Questions
@@ -70,6 +70,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0035-ci-pipeline-and-protected-paths.md`](../docs/adrs/ADR-0035-ci-pipeline-and-protected-paths.md) — ADR-0035 — CI Pipeline, Result Contract and Protected Paths
 - [`docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md`](../docs/adrs/ADR-0036-postgres-roles-and-tenant-context.md) — ADR-0036 — PostgreSQL Roles, Tenant Context and Forced RLS
 - [`docs/adrs/ADR-0037-temporal-foundation.md`](../docs/adrs/ADR-0037-temporal-foundation.md) — ADR-0037 — Temporal Foundation: Pins, Development Server and Payload Rules
+- [`docs/adrs/ADR-0038-audit-and-trace-correlation.md`](../docs/adrs/ADR-0038-audit-and-trace-correlation.md) — ADR-0038 — Audit Schema, Redaction and Trace Correlation
 - [`docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`](../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) — ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
@@ -152,6 +153,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/handoff/log/2026-11-25-r0-001-repository-toolchain.md`](../docs/handoff/log/2026-11-25-r0-001-repository-toolchain.md) — Session Handoff — 2026-11-25 — R0-001 repository and toolchain
 - [`docs/handoff/log/2026-11-25-r0-002-ci-environments.md`](../docs/handoff/log/2026-11-25-r0-002-ci-environments.md) — Session Handoff — 2026-11-25 — R0-002 CI and environments
 - [`docs/handoff/log/2026-11-25-specification-baseline.md`](../docs/handoff/log/2026-11-25-specification-baseline.md) — Session Handoff — 2026-11-25 — Specification baseline
+- [`docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md`](../docs/handoff/log/2026-12-01-r0-007-ai-presencebench.md) — Session Handoff — 2026-12-01 — R0-007 AI capability, execution profiles and PresenceBench
 
 ## infrastructure
 - [`docs/infrastructure/backup-disaster-recovery.md`](../docs/infrastructure/backup-disaster-recovery.md) — Backup, Disaster Recovery, RPO/RTO
@@ -196,6 +198,7 @@ Generated 2026-12-01 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/runbooks/connector-api-change.md`](../docs/runbooks/connector-api-change.md) — Runbook — External API / Connector Change
 - [`docs/runbooks/custom-domain-onboarding.md`](../docs/runbooks/custom-domain-onboarding.md) — Runbook — Custom Domain Onboarding
 - [`docs/runbooks/developer-bootstrap.md`](../docs/runbooks/developer-bootstrap.md) — Developer Bootstrap
+- [`docs/runbooks/infrastructure-baseline.md`](../docs/runbooks/infrastructure-baseline.md) — Runbook — Infrastructure Baseline (R0-009)
 - [`docs/runbooks/model-harness-qualification.md`](../docs/runbooks/model-harness-qualification.md) — Runbook — Model/Harness Qualification
 - [`docs/runbooks/new-tenant-first-15-minutes.md`](../docs/runbooks/new-tenant-first-15-minutes.md) — Runbook — New Tenant First 15 Minutes
 - [`docs/runbooks/production-deploy.md`](../docs/runbooks/production-deploy.md) — Runbook — Production Deployment
