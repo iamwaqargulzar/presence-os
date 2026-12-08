@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-02 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-08 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -5652,28 +5652,27 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 
 # Project Status
 
-Last updated: 2026-12-02. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-08. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-010 and R0-012 are not started.
+R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-012 is half built on a pushed branch. R0-010 is not started.
 
 ## Current task
-R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md). Revision 3; its ADR-0030 amendments section overrides the rest. All its dependencies (R0-002, R0-008, R0-009, R0-011) are on `main`.
+R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3; its ADR-0030 amendments section overrides the rest. Work in progress is on branch `feat/R0-012-dev-sandbox-supply-chain` at commit `0ccd745`, pushed to GitHub on 2026-12-08. There is no PR yet. The worker session stopped at the usage limit on 2026-12-02. What is done and what is left: [log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md).
 
-Do the repository side in a worker session. Write the host and network parts (gVisor or containers on the Worker VM, the egress allow list, no Docker socket or LAN reach, revoking and re-issuing the harness login) as scripts plus a runbook that the operator applies. A worker never applies them.
+Until `tools/supply_chain_check.py` exists, gates run with the real settings fail on that branch, because gate policy `r0-default@2` calls it.
 
-R0-011 left these for R0-012:
-- Workers and gate commands run as the controller's Unix user. This is marked as a `shortcut:` in `devctl`. A worker could read the controller's database password from `/proc`. Fix it with a separate Unix user.
-- The gate configuration paths in `CONTROLLER_PROTECTED` should move into `.github/protected-paths`.
-- The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
+Host and network parts are written as scripts plus a runbook that the operator applies. A worker never applies them.
+
+The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
 
 ## Next step
-Start a fresh session for R0-012 from this file. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
+Start a fresh session. Check out `feat/R0-012-dev-sandbox-supply-chain`, read the R0-012 log entry, and finish the "Left" list there. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
 
 ## How to work on the code
 Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
 
-Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume.
+Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume. On a fresh machine, copy `.env.example` to `.env` and follow the bootstrap runbook. After restoring a copied folder, run `git worktree prune`: the old worktrees under `.claude/worktrees/` hold no unpushed work.
 
 ## Blockers
 None for R0.
@@ -5699,7 +5698,7 @@ None for R0.
 - **`uv audit`:** it is experimental.
 
 ## Latest handoff
-[log/2026-12-02-r0-overnight-coordination.md](log/2026-12-02-r0-overnight-coordination.md)
+[log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md)
 
 
 ---
@@ -5975,6 +5974,69 @@ Open [STATUS.md](../STATUS.md) and start R0-012 in a fresh session.
 
 ## Owner decisions waiting
 See [STATUS.md](../STATUS.md): ADR-0040, the first real controller run, and the items before that.
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-08-r0-012-partial.md`
+
+# Session Handoff — 2026-12-08 — R0-012 partial (usage limit)
+
+- Date: 2026-12-08. The work itself was done on 2026-12-02.
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md` (revision 3)
+- Starting commit: `5993246` (`main`)
+- Ending commit: `0ccd745` on `feat/R0-012-dev-sandbox-supply-chain`. Pushed on 2026-12-08; no PR yet.
+- Worker / model: Claude Code desktop app, Claude Opus 5.5. The worker session stopped at the usage limit. The coordinating session wrote this log from that session's notes, before the owner reformatted the machine.
+
+## Done (in `0ccd745`)
+- Sandbox profile and gate policies are versioned under `infra/devsandbox/`, each with a schema (`sandbox-profile`, `gate-policy`, `run-provenance`). The development-run schema references both. Settings use profile `dev-worker@1` and gate policy `r0-default@2`.
+- `devctl/sandbox.py` holds the credential sweep, the artifact scrub and profile loading.
+- **Controller:**
+  - a sandbox gate (`no_sandbox_profile`, `sandbox_unverified:*`, `profile_changed`);
+  - limits on tool calls and USD cost, re-checked at VERIFYING;
+  - gate-policy revisions pinned per run;
+  - a prefix that runs gates as a separate gate user;
+  - a `foreign_licence_notice` review finding;
+  - a provenance record per run;
+  - `cleanup_orphans` and `devctl cleanup`.
+- `CONTROLLER_PROTECTED` is moved into `.github/protected-paths`.
+- **Bug fix in `adapters.py`, found by the worker-kill drill:** when the harness died while an escaped child still held its stdout open, the run stayed in WORKER_RUNNING until the 2-hour limit. It now ends as FAILED after 1 second.
+- **Tests:** the 22 devctl integration tests pass, including both kill drills (the controller killed with SIGKILL from a fork, and the worker killed with SIGKILL). The contracts tests pass. Running only `presence_core.devctl` prints a teardown warning ("1 other session"); `main` prints it too.
+
+## Not finished (do these in order)
+1. **Write `tools/supply_chain_check.py`, with a Makefile target, a `ci_run` stage and a `gate_selftest` seed.** Gate policy `r0-default@2` already calls it, so gates run with the real settings fail until it exists.
+2. **Under `infra/devsandbox/`, write these, with tests under `infra/tests`:**
+   - the root launcher `run-sandbox` (worker, gate, verify, stop and list, plus `--dry-run`), installed at `/usr/local/libexec/presence/run-sandbox`;
+   - `install.sh`, which creates the users `presence-devctl`, `presence-worker`, `presence-gate` and `presence-proxy`, the group `presence-dev`, and the sudoers rules;
+   - an in-house CONNECT allow-list proxy and its nftables rules;
+   - the worker Dockerfile, with the base image pinned by digest;
+   - the procedure to revoke and re-issue the harness login.
+3. **Write Proposed ADRs 0041 to 0044:**
+   - 0041: separate users plus the root launcher;
+   - 0042: the proxy injects API keys;
+   - 0043: login isolation and the residual risk that a shell can read the login;
+   - 0044: an in-house proxy rather than a third-party one.
+4. **Update the documents:**
+   - `docs/runbooks/dev-sandbox.md`;
+   - the N2 note, saying R0-010 must re-run the gates;
+   - the development-controller and security documents;
+   - `CHANGELOG.md`.
+5. **Close the task:**
+   - run `python3 tools/ci_run.py`, `tools/gate_selftest.sh` and `python3 tools/build_docs.py`;
+   - write `evidence/R0/R0-012/report.md` with the operator's exact host commands;
+   - update STATUS and write a handoff log;
+   - open a draft PR, then arrange an independent review.
+
+## Not checked
+- Nothing in `0ccd745` has been through CI or an independent review.
+- The full gates have not run on this branch.
+
+## Next step
+In a fresh session, check out `feat/R0-012-dev-sandbox-supply-chain` and start with item 1 above.
+
+## Owner decisions waiting
+See [STATUS.md](../STATUS.md).
 
 
 ---
