@@ -92,7 +92,20 @@ class SecretReference(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=["tenant_id", "property_key", "environment", "name"], name="secretreference_namespace"
-            )
+            ),
+            models.UniqueConstraint(fields=["tenant_id", "path"], name="secretreference_tenant_path"),
+            models.CheckConstraint(
+                condition=models.Q(property_key="") | models.Q(property_key__regex=r"^[a-z][a-z0-9_-]{0,62}$"),
+                name="secretreference_property_key_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(name__regex=r"^[a-z][a-z0-9_-]{0,62}$"),
+                name="secretreference_name_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(environment__in=("production", "staging", "development")),
+                name="secretreference_environment_valid",
+            ),
         ]
 
     def __str__(self) -> str:

@@ -8,7 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
 
-from django.db import DatabaseError, connections
+from django.db import DatabaseError, IntegrityError, connections
 from django.test import SimpleTestCase, override_settings, tag
 from django.utils import timezone
 
@@ -248,6 +248,62 @@ class SecretBrokerTests(TenantIsolationTestCase):
         with self.assertRaises(SecretNotFound):
             resolve(TENANT_A, reference.pk, caller="c", purpose="p", store=self.store)
 
+    def test_revoked_secret_cannot_be_deleted_and_resurrected(self) -> None:
+        reference = self.make()
+        columns = ("tenant_id", "property_key", "environment", "name", "backend", "path", "version", "created_by")
+        copy = {column: getattr(reference, column) for column in columns}
+        revoke(TENANT_A, reference.pk, actor="operator:op-1")
+        with self.assertRaisesMessage(DatabaseError, "permission denied"), tenant_context(TENANT_A):
+            SecretReference.objects.filter(pk=reference.pk).delete()
+        with self.assertRaises(ValueError):
+            self.make()
+        with self.assertRaisesMessage(IntegrityError, "secretreference_namespace"), tenant_context(TENANT_A):
+            SecretReference.objects.create(**copy)  # a live row for the stored value, without going through create()
+        # Aliasing property_key='' with property_key='_tenant' must be blocked by both DB constraints and resolve().
+        with self.assertRaises(IntegrityError), tenant_context(TENANT_A):
+            SecretReference.objects.create(**(copy | {"property_key": "_tenant"}))
+        with self.assertRaisesMessage(IntegrityError, "secretreference_property_key_valid"), tenant_context(TENANT_A):
+            SecretReference.objects.create(**(copy | {"property_key": "_tenant", "path": "tenants/other/path"}))
+        with self.assertRaisesMessage(IntegrityError, "secretreference_tenant_path"), tenant_context(TENANT_A):
+            SecretReference.objects.create(**(copy | {"name": "alias"}))
+        with self.assertRaises(SecretNotFound):
+            resolve(TENANT_A, reference.pk, caller="c", purpose="p", store=self.store)
+
+    def test_resolve_rejects_invalid_namespace_defense_in_depth(self) -> None:
+        """Even if a non-canonical row bypassed DB checks, resolve() still refuses to read it."""
+        reference = self.make()
+        revoke(TENANT_A, reference.pk, actor="operator:op-1")
+        with tenant_context(TENANT_A, using="migrator"), connections["migrator"].cursor() as cursor:
+            cursor.execute(
+                "ALTER TABLE presence_core_secretreference DROP CONSTRAINT secretreference_property_key_valid"
+            )
+            cursor.execute("ALTER TABLE presence_core_secretreference DROP CONSTRAINT secretreference_tenant_path")
+        try:
+            aliased = self.seed(
+                TENANT_A,
+                SecretReference,
+                property_key="_tenant",
+                environment="production",
+                name="smtp",
+                backend=self.store.name,
+                path=reference.path,
+                version=reference.version,
+                created_by="attacker",
+            )
+            with self.assertRaises(SecretNotFound):
+                resolve(TENANT_A, aliased.pk, caller="c", purpose="p", store=self.store)
+        finally:
+            with tenant_context(TENANT_A, using="migrator"), connections["migrator"].cursor() as cursor:
+                cursor.execute("DELETE FROM presence_core_secretreference WHERE property_key = '_tenant'")
+                cursor.execute(
+                    "ALTER TABLE presence_core_secretreference ADD CONSTRAINT secretreference_property_key_valid "
+                    "CHECK (property_key = '' OR property_key ~ '^[a-z][a-z0-9_-]{0,62}$')"
+                )
+                cursor.execute(
+                    "ALTER TABLE presence_core_secretreference ADD CONSTRAINT secretreference_tenant_path "
+                    "UNIQUE (tenant_id, path)"
+                )
+
     def test_invalid_names_rejected(self) -> None:
         for fields in ({"name": "../x"}, {"name": "A"}, {"environment": "prod"}, {"property_key": "a/b"}):
             with self.subTest(fields), self.assertRaises(ValueError):
@@ -264,6 +320,7 @@ class SecretBrokerTests(TenantIsolationTestCase):
                 "version": 1,
                 "created_by": "t",
             },
+            allow_delete=False,
         )
 
 

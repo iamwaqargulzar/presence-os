@@ -63,8 +63,17 @@ class TenantIsolationTestCase(SimpleTestCase):
         with tenant_context(tenant, using="migrator"):
             return model._default_manager.using("migrator").create(tenant_id=tenant, **fields)
 
-    def assert_crud_isolated(self, model: type[models.Model], make_fields: Callable[[UUID], dict[str, Any]]) -> None:
-        """Tenant A can read and write only its own rows of `model`; no tenant context sees and writes nothing."""
+    def assert_crud_isolated(
+        self,
+        model: type[models.Model],
+        make_fields: Callable[[UUID], dict[str, Any]],
+        *,
+        allow_delete: bool = True,
+    ) -> None:
+        """Tenant A can read and write only its own rows of `model`; no tenant context sees and writes nothing.
+
+        `allow_delete=False`: the runtime role has no DELETE on the table, so every delete must raise.
+        """
         own = self.seed(TENANT_A, model, **make_fields(TENANT_A))
         other = self.seed(TENANT_B, model, **make_fields(TENANT_B))
         objects = model._default_manager.using("default")
@@ -75,8 +84,19 @@ class TenantIsolationTestCase(SimpleTestCase):
                 self.assertFalse(objects.filter(pk=other.pk).exists())
             with self.subTest("update"):
                 self.assertEqual(objects.filter(pk=other.pk).update(tenant_id=TENANT_A), 0)
-            with self.subTest("delete"):
-                self.assertEqual(objects.filter(pk=other.pk).delete()[0], 0)
+            if allow_delete:
+                with self.subTest("delete"):
+                    self.assertEqual(objects.filter(pk=other.pk).delete()[0], 0)
+        with self.subTest("no truncate privilege"), connections["default"].cursor() as cursor:
+            cursor.execute("SELECT has_table_privilege('presence_app', %s, 'TRUNCATE')", [model._meta.db_table])
+            self.assertEqual(cursor.fetchone(), (False,))
+        if not allow_delete:
+            with self.subTest("no delete privilege"), connections["default"].cursor() as cursor:
+                cursor.execute("SELECT has_table_privilege('presence_app', %s, 'DELETE')", [model._meta.db_table])
+                self.assertEqual(cursor.fetchone(), (False,))
+            for case, pk in {"other": other.pk, "own": own.pk}.items():
+                with self.subTest(f"delete {case} row"), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
+                    objects.filter(pk=pk).delete()
         with self.subTest("insert into other tenant"):
             with self.assertRaises(DatabaseError), tenant_context(TENANT_A):
                 objects.create(tenant_id=TENANT_B, **make_fields(TENANT_B))
@@ -85,7 +105,11 @@ class TenantIsolationTestCase(SimpleTestCase):
                 objects.filter(pk=own.pk).update(tenant_id=TENANT_B)
         with self.subTest("no context fails closed"):
             self.assertEqual(objects.count(), 0)
-            self.assertEqual(objects.all().delete()[0], 0)
+            if allow_delete:
+                self.assertEqual(objects.all().delete()[0], 0)
+            else:
+                with self.assertRaises(DatabaseError):
+                    objects.all().delete()
             with self.assertRaises(DatabaseError):
                 objects.create(tenant_id=TENANT_A, **make_fields(TENANT_A))
 
