@@ -1,22 +1,30 @@
 """R0-007 tests: routing, credential gate, capability check, lifecycle, usage grades, PresenceBench, boundaries."""
 
+import hashlib
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import DatabaseError, connections, transaction
 from django.test import SimpleTestCase, tag
 from jsonschema import Draft202012Validator
 
 from presence_core.ai.adapters.fake import FakeAdapter
-from presence_core.ai.bench import TASKS_DIR, BenchTask, load_task, run_task
+from presence_core.ai.bench import TASKS_DIR, BenchTask, SandboxError, SandboxRequired, load_task, run_task, verify
 from presence_core.ai.gateway import (
     EVALUABLE,
     UNAVAILABLE,
@@ -241,19 +249,183 @@ class LifecycleAndUsageTests(SimpleTestCase):
         self.assertEqual(Usage().to_json()["provider_cache_read_tokens"], {"value": None, "grade": "X"})
 
 
-class BenchTests(SimpleTestCase):
+class BenchTestCase(SimpleTestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.dict(os.environ, PRESENCE_BENCH_SANDBOX_COMMAND=""))
+        self.enterContext(self.settings(PRESENCE_BENCH_SANDBOX_COMMAND=()))
+
+
+class BenchTests(BenchTestCase):
+    def setUp(self) -> None:
+        super().setUp()
         self.task = load_task(TASKS_DIR / "seed-001-slugify")
         self.reference = (self.task.path / "reference_solution.py").read_text()
         self.profile = make_profile("fake-deterministic", status=Status.CANDIDATE)
 
     def run_with(self, output: str, task: BenchTask | None = None) -> EvaluationRun:
         gateway = Gateway({"fake": FakeAdapter({CODE: output})})
-        return run_task(task or self.task, self.profile, gateway, OPERATOR)
+        return run_task(task or self.task, self.profile, gateway, OPERATOR, allow_unsandboxed=True)
+
+    def test_verify_requires_a_sandbox_by_default(self) -> None:
+        with self.assertRaises(SandboxRequired):
+            verify(self.task, self.reference)
+
+    def test_missing_sandbox_stops_before_adapter_call(self) -> None:
+        adapter = FakeAdapter({CODE: self.reference})
+        gateway = Gateway({"fake": adapter, "echo": adapter})
+        echo = make_profile("real", adapter="echo")
+        for profile, allow in ((self.profile, False), (echo, False), (echo, True)):
+            with self.subTest(profile=profile.id, allow=allow), self.assertRaises(SandboxRequired):
+                run_task(self.task, profile, gateway, OPERATOR, allow_unsandboxed=allow)
+        self.assertEqual(adapter.calls, [])
+
+    def test_fake_label_alone_cannot_authorize_host_execution(self) -> None:
+        with self.assertRaises(SandboxRequired):
+            run_task(self.task, self.profile, Gateway({"fake": EchoAdapter()}), OPERATOR, allow_unsandboxed=True)
+
+    def test_broken_sandbox_stops_before_adapter_call(self) -> None:
+        adapter = FakeAdapter()
+        gateway = Gateway({"fake": adapter})
+        for command in (("/bin/false",), ("/nonexistent/sandbox",), ("/bin/true",)):
+            with self.subTest(command=command), self.assertRaisesRegex(SandboxError, "Sandbox probe"):
+                run_task(self.task, self.profile, gateway, OPERATOR, sandbox_command=command, allow_unsandboxed=True)
+        self.assertEqual(adapter.calls, [])
+
+    def test_invalid_sandbox_arguments_are_rejected_before_use(self) -> None:
+        adapter = FakeAdapter()
+        gateway = Gateway({"fake": adapter})
+        invalid: list[Any] = ["python", b"python", [""], ["launcher", "a\0b"], ["launcher", 1], {"cmd": "x"}]
+        for command in invalid:
+            with self.subTest(command=command):
+                with self.assertRaises(ValueError):
+                    verify(self.task, self.reference, sandbox_command=command)
+                with self.settings(PRESENCE_BENCH_SANDBOX_COMMAND=command), self.assertRaises(ValueError):
+                    run_task(self.task, self.profile, gateway, OPERATOR, allow_unsandboxed=True)
+        self.assertEqual(adapter.calls, [])
+
+    def test_sandbox_launcher_receives_private_files_and_no_secrets(self) -> None:
+        profile = make_profile("real", adapter="echo")
+        gateway = Gateway({"echo": FakeAdapter({CODE: self.reference})})
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"PRESENCE_SECRET_KEY": "test-only"}):
+            # Test double for the launch protocol only. The solution is the audited fixture.
+            wrapper = Path(tmp) / "test launcher.py"
+            wrapper.write_text(
+                "import os, stat, sys\n"
+                "verifier, solution = sys.argv[1:]\n"
+                "assert 'PRESENCE_SECRET_KEY' not in os.environ\n"
+                "assert sorted(os.listdir()) == ['solution.py', 'verifier.py']\n"
+                "assert stat.S_IMODE(os.stat('.').st_mode) == 0o755\n"
+                "for path in (verifier, solution):\n"
+                "    assert os.path.dirname(path) == os.getcwd()\n"
+                "    assert stat.S_IMODE(os.stat(path).st_mode) == 0o444\n"
+                "os.execv(sys.executable, [sys.executable, '-I', verifier, solution])\n"
+            )
+            command = (sys.executable, "-I", str(wrapper))
+            os.environ["PRESENCE_BENCH_SANDBOX_COMMAND"] = "/bin/false"
+            with self.settings(PRESENCE_BENCH_SANDBOX_COMMAND=command):
+                configured = run_task(self.task, profile, gateway, OPERATOR)
+            explicit = run_task(self.task, profile, gateway, OPERATOR, sandbox_command=command)
+            os.environ["PRESENCE_BENCH_SANDBOX_COMMAND"] = shlex.join(command)
+            from_env = run_task(self.task, profile, gateway, OPERATOR)
+            with self.settings(PRESENCE_BENCH_SANDBOX_COMMAND=None):
+                from_none = run_task(self.task, profile, gateway, OPERATOR)
+            for run in (configured, explicit, from_env, from_none):
+                self.assertTrue(run.success, run.failure_reason)
+                self.assertEqual(
+                    run.identity["environment"]["sandbox"],
+                    {
+                        "mode": "launcher",
+                        "executable": Path(sys.executable).name,
+                        "command_sha256": hashlib.sha256("\0".join(command).encode()).hexdigest(),
+                    },
+                )
+
+    def test_crlf_python_fences_and_scrubbed_fake_environment(self) -> None:
+        source = "import os\nassert 'PRESENCE_SECRET_KEY' not in os.environ\n" + self.reference
+        for language in ("python", "py", ""):
+            with self.subTest(language=language), patch.dict(os.environ, {"PRESENCE_SECRET_KEY": "test-only"}):
+                self.assertTrue(verify(self.task, f"```{language}\r\n{source}\r\n```\r\n", allow_unsandboxed=True))
+
+    def test_oversized_output_is_rejected_before_launch(self) -> None:
+        with patch("presence_core.ai.bench.subprocess.Popen") as launch:
+            for output in ("x" * (1024 * 1024 + 1), "é" * (512 * 1024 + 1)):
+                self.assertFalse(verify(self.task, output, allow_unsandboxed=True))
+            launch.assert_not_called()
+
+    def test_timeout_kills_forked_child_even_after_launcher_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            started = Path(tmp) / "started"
+            sentinel = Path(tmp) / "sentinel"
+            launcher = (
+                sys.executable,
+                "-I",
+                "-c",
+                "import os, sys, time\n"
+                "if os.fork() == 0:\n"
+                "    open(sys.argv[1], 'w').close()\n"
+                "    time.sleep(1.5)\n"
+                "    open(sys.argv[2], 'w').close()\n",
+                str(started),
+                str(sentinel),
+            )
+            self.assertFalse(verify(self.task, self.reference, sandbox_command=launcher, timeout=0.6))
+            self.assertTrue(started.exists())
+            time.sleep(1.2)
+            self.assertFalse(sentinel.exists())
+
+    def test_deadline_applies_after_stdout_closes(self) -> None:
+        launcher = (
+            sys.executable,
+            "-I",
+            "-c",
+            "import os, sys, time\n"
+            "print('presencebench:pass:' + sys.stdin.readline().strip(), flush=True)\n"
+            "os.close(1)\n"
+            "time.sleep(2)\n",
+        )
+        self.assertFalse(verify(self.task, self.reference, sandbox_command=launcher, timeout=0.15))
+
+    def test_malformed_output_fails_without_crashing_trial(self) -> None:
+        cases = {
+            "binary_stdout": "import sys\nsys.stdout.buffer.write(b'\\xff\\xfe\\n')\nsys.exit(0)\n",
+            "surrogate": "\ud800",
+        }
+        for name, output in cases.items():
+            with self.subTest(case=name):
+                self.assertFalse(verify(self.task, output, allow_unsandboxed=True))
+                run = self.run_with(output)
+                self.assertEqual((run.success, run.failure_reason), (False, "verifier_failed"))
+
+    def test_stdout_limit_includes_final_pass_line(self) -> None:
+        for size, expected in ((65536, True), (65537, False)):
+            launcher = (
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys\n"
+                "line = b'\\npresencebench:pass:' + sys.stdin.buffer.readline()\n"
+                "sys.stdout.buffer.write(line.rjust(int(sys.argv[1]), b'x'))\n",
+                str(size),
+            )
+            with self.subTest(size=size):
+                self.assertEqual(verify(self.task, self.reference, sandbox_command=launcher), expected)
+
+    def test_oversized_stdout_kills_verifier_before_it_can_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sentinel = Path(tmp) / "sentinel"
+            output = (
+                "import sys\n"
+                "sys.stdout.buffer.write(b'x' * (2 * 1024 * 1024) + b'\\n')\n"
+                "sys.stdout.buffer.flush()\n"
+                f"open({str(sentinel)!r}, 'w').close()\n"
+            ) + self.reference
+            self.assertFalse(verify(self.task, output, allow_unsandboxed=True))
+            self.assertFalse(sentinel.exists())
 
     def test_reference_solution_passes_and_records_graded_usage(self) -> None:
         run = self.run_with(f"```python\n{self.reference}\n```")
         self.assertTrue(run.success, run.failure_reason)
+        self.assertEqual(run.identity["environment"]["sandbox"], {"mode": "unsandboxed_fake_only"})
         self.assertEqual(run.verifier_sha256, self.task.meta["verifier_sha256"])
         self.assertEqual(run.usage["worker_parent"]["cost_usd"], {"value": "0", "grade": "A"})
         self.assertEqual(run.usage["worker_parent"]["provider_cache_read_tokens"]["grade"], "X")
@@ -277,15 +449,160 @@ class BenchTests(SimpleTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "task"
             shutil.copytree(self.task.path, copy)
+            task = load_task(copy)
             (copy / self.task.meta["verifier"]).write_text("print('presencebench:pass')\n")
             with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
                 load_task(copy)
+            with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
+                verify(task, self.reference, allow_unsandboxed=True)
+
+    def test_launcher_runs_checked_copy_after_original_verifier_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = load_task(shutil.copytree(self.task.path, Path(tmp) / "task"))
+            launcher = (
+                sys.executable,
+                "-I",
+                "-c",
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "Path(sys.argv[1]).write_text('raise SystemExit(1)')\n"
+                "os.execv(sys.executable, [sys.executable, '-I', *sys.argv[2:]])\n",
+                str(task.verifier),
+            )
+            self.assertTrue(verify(task, self.reference, sandbox_command=launcher))
+            with self.assertRaisesRegex(ValueError, "pinned SHA-256"):
+                verify(task, self.reference, sandbox_command=launcher)
+
+    def test_task_files_must_be_relative_and_confined(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "task"
+            shutil.copytree(self.task.path, root)
+            for field in ("prompt_file", "verifier"):
+                original = self.task.meta[field]
+                outside = Path(tmp) / field
+                shutil.copyfile(root / original, outside)
+                link = root / f"link-{field}"
+                link.symlink_to(outside)
+                cases = {
+                    f"../{field}": "Invalid relative benchmark path",
+                    f"verifier/../{original}": "Invalid relative benchmark path",
+                    str(root / original): "Invalid relative benchmark path",
+                    link.name: "Benchmark path escapes its directory",
+                    "verifier": "Expected a regular task file",
+                    "missing": "Cannot resolve benchmark path",
+                }
+                for name, message in cases.items():
+                    with self.subTest(field=field, name=name):
+                        (root / "task.json").write_text(json.dumps(self.task.meta | {field: name}))
+                        with self.assertRaisesRegex(ValueError, message):
+                            load_task(root)
+
+    def test_verifier_replaced_by_symlink_after_loading_is_refused_even_with_same_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            task = load_task(shutil.copytree(self.task.path, Path(tmp) / "task"))
+            verifier = task.verifier
+            verifier.unlink()
+            verifier.symlink_to(self.task.verifier)
+            with self.assertRaisesRegex(ValueError, "Benchmark path escapes its directory"):
+                verify(task, self.reference, allow_unsandboxed=True)
 
     def test_retired_profile_cannot_be_benchmarked(self) -> None:
         self.profile.status = Status.RETIRED
         self.assertNotIn(Status.RETIRED, EVALUABLE)
         with self.assertRaises(ResolutionDenied):
             self.run_with(self.reference)
+
+
+class BenchCommandTests(BenchTestCase):
+    def test_task_must_be_relative_and_inside_tasks_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tasks"
+            root.mkdir()
+            seed = TASKS_DIR / "seed-001-slugify"
+            (root / "escape").symlink_to(seed)
+            with patch("presence_core.management.commands.presencebench.TASKS_DIR", root):
+                cases = {
+                    "../tasks/escape": "Invalid relative benchmark path",
+                    "x/../seed-001-slugify": "Invalid relative benchmark path",
+                    str(seed): "Invalid relative benchmark path",
+                    "escape": "Benchmark path escapes its directory",
+                    ".": "Benchmark path escapes its directory",
+                    "missing": "Cannot resolve benchmark path",
+                }
+                for name, message in cases.items():
+                    with self.subTest(name=name), self.assertRaisesRegex(CommandError, message):
+                        call_command("presencebench", "--operator", "test", "--task", name, "--no-save")
+
+    def run_profile(self, profile: ExecutionProfile, *args: str) -> dict[str, Any]:
+        output = StringIO()
+        with patch.object(ExecutionProfile.objects, "select_related") as profiles:
+            profiles.return_value.get.return_value = profile
+            call_command(
+                "presencebench", "--operator", "test", "--profile", profile.id, "--no-save", *args, stdout=output
+            )
+            profiles.return_value.get.assert_called_once_with(id=profile.id)
+        record: dict[str, Any] = json.loads(output.getvalue())
+        return record
+
+    def test_real_profile_requires_a_sandbox(self) -> None:
+        with self.assertRaisesRegex(CommandError, "outside a sandbox"):
+            self.run_profile(make_profile("real", adapter="echo"))
+
+    def test_fake_profile_runs_reference_without_saving(self) -> None:
+        record = self.run_profile(make_profile("fake-deterministic"))
+        self.assertTrue(record["success"])
+        self.assertEqual(record["identity"]["environment"]["sandbox"], {"mode": "unsandboxed_fake_only"})
+
+    def test_fake_profile_refuses_an_external_reference_solution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = TASKS_DIR / "seed-001-slugify"
+            copy = shutil.copytree(seed, Path(tmp) / seed.name)
+            reference = copy / "reference_solution.py"
+            reference.unlink()
+            reference.symlink_to(seed / reference.name)
+            with (
+                patch("presence_core.management.commands.presencebench.TASKS_DIR", Path(tmp)),
+                self.assertRaisesRegex(CommandError, "escapes"),
+            ):
+                self.run_profile(make_profile("fake-deterministic"))
+
+    def test_cli_sandbox_takes_precedence_for_fake_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, self.settings(PRESENCE_BENCH_SANDBOX_COMMAND=("configured",)):
+            wrapper = Path(tmp) / "flag wrapper.py"
+            wrapper.write_text(
+                "import os, sys\n"
+                "assert sys.argv[1:3] == ['--flag-one', '--flag-two']\n"
+                "os.execv(sys.executable, [sys.executable, '-I', *sys.argv[3:]])\n"
+            )
+            command = (sys.executable, "-I", str(wrapper), "--flag-one", "--flag-two")
+            record = self.run_profile(make_profile("fake-deterministic"), "--sandbox-cmd", shlex.join(command))
+        self.assertTrue(record["success"])
+        self.assertEqual(
+            record["identity"]["environment"]["sandbox"],
+            {
+                "mode": "launcher",
+                "executable": Path(sys.executable).name,
+                "command_sha256": hashlib.sha256("\0".join(command).encode()).hexdigest(),
+            },
+        )
+
+    def test_cli_rejects_invalid_sandbox_command(self) -> None:
+        with self.assertRaisesRegex(CommandError, "No closing quotation"):
+            call_command("presencebench", "--operator", "test", "--sandbox-cmd", "launcher '")
+        with self.assertRaisesRegex(CommandError, "Sandbox probe"):
+            self.run_profile(make_profile("fake-deterministic"), "--sandbox-cmd", "/bin/false")
+
+    def test_cli_unknown_profile(self) -> None:
+        with patch.object(ExecutionProfile.objects, "select_related") as profiles:
+            profiles.return_value.get.side_effect = ExecutionProfile.DoesNotExist
+            with self.assertRaisesRegex(CommandError, "Unknown execution profile: missing"):
+                call_command("presencebench", "--operator", "test", "--profile", "missing", "--no-save")
+            profiles.return_value.get.assert_called_once_with(id="missing")
+
+    def test_cli_rejects_nonpositive_trial_upfront(self) -> None:
+        for trial in ("0", "-1"):
+            with self.subTest(trial=trial), self.assertRaisesRegex(CommandError, "--trial must be at least 1"):
+                call_command("presencebench", "--operator", "test", "--trial", trial, "--no-save")
 
 
 class SeedAndContractTests(SimpleTestCase):
@@ -389,7 +706,9 @@ class RegistryDatabaseTests(SimpleTestCase):
         task = load_task(TASKS_DIR / "seed-001-slugify")
         reference = (task.path / "reference_solution.py").read_text()
         profile = load_registry().profiles["fake-deterministic"]
-        run = run_task(task, profile, Gateway({"fake": FakeAdapter({CODE: reference})}), OPERATOR)
+        run = run_task(
+            task, profile, Gateway({"fake": FakeAdapter({CODE: reference})}), OPERATOR, allow_unsandboxed=True
+        )
         run.save()
         try:
             stored = EvaluationRun.objects.get(id=run.id)
