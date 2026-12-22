@@ -762,6 +762,61 @@ class EgressProxyTests(unittest.TestCase):
             self.assertIn(b"proxy_request_limit", body)
             self.assertTrue(any(entry.get("run_id") == SAMPLE_RUN_ID for entry in logs))
 
+    def test_api_proxy_persists_request_cap_across_restarts(self) -> None:
+        upstream_srv, upstream_port, _ = self._start_http_capture_server()
+        self.addCleanup(upstream_srv.close)
+
+        def fake_resolver(_host: str, _port: int) -> list[Any]:
+            return [ipaddress.ip_address("93.184.216.34")]
+
+        def fake_connector(_addr: Any, _port: int, timeout: float) -> socket.socket:
+            return socket.create_connection(("127.0.0.1", upstream_port), timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            keys_dir = Path(tmp) / "keys"
+            leases_dir = Path(tmp) / "leases"
+            state_dir = Path(tmp) / "state"
+            for d in (keys_dir, leases_dir, state_dir):
+                d.mkdir()
+            (keys_dir / "anthropic").write_text("sk-ant-persist-test\n", encoding="utf-8")
+            (leases_dir / "127.0.0.1.json").write_text(
+                json.dumps({"run_id": SAMPLE_RUN_ID, "credential_class": "api", "max_api_requests": 1}),
+                encoding="utf-8",
+            )
+
+            def run_once() -> tuple[int, bytes]:
+                proxy = proxy_mod.ApiReverseProxyServer(
+                    bind=("127.0.0.1", 0),
+                    allow_hosts=("api.anthropic.com",),
+                    deny_cidrs=("10.0.0.0/8",),
+                    keys_dir=keys_dir,
+                    resolver=fake_resolver,
+                    connector=fake_connector,
+                    tls=_FakeTlsContext(),
+                    log=lambda _e: None,
+                    leases_dir=leases_dir,
+                    state_dir=state_dir,
+                )
+                thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", proxy.server_address[1], timeout=5.0)
+                    try:
+                        conn.request("POST", "/anthropic/v1/messages", body=b"{}")
+                        resp = conn.getresponse()
+                        return resp.status, resp.read()
+                    finally:
+                        conn.close()
+                finally:
+                    proxy.shutdown()
+                    proxy.server_close()
+
+            self.assertEqual(run_once()[0], 200)
+            # Restarting the proxy with the same state_dir preserves the per-run request count.
+            status, body = run_once()
+            self.assertEqual(status, 429)
+            self.assertIn(b"proxy_request_limit", body)
+
 
 class VerifyInsideTests(unittest.TestCase):
     def test_mountinfo_read_only_detection(self) -> None:
@@ -812,6 +867,9 @@ class HostArtifactsTests(unittest.TestCase):
         self.assertEqual(svc["CapabilityBoundingSet"], "")
         self.assertIn("/etc/presence/devsandbox/dev-worker.v1.json", svc["ExecStart"])
         self.assertIn("/etc/presence/proxy/keys", svc["ExecStart"])
+        self.assertEqual(svc["StateDirectory"], "presence-proxy")
+        self.assertEqual(svc["StateDirectoryMode"], "0700")
+        self.assertIn("--state-dir /var/lib/presence-proxy", svc["ExecStart"])
         self.assertIn("10.88.1.1:3129", svc["ExecStart"])
 
     def test_dockerfile_is_pinned_non_root_and_copies_sweep(self) -> None:

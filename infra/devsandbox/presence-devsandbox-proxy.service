@@ -9,7 +9,7 @@ User=presence-proxy
 Group=presence-proxy
 # Reload the sandbox nftables table as root before starting the proxy so a reboot never fails open (review B5).
 ExecStartPre=+/usr/sbin/nft -f /etc/nftables.d/presence-sandbox.nft
-ExecStart=/usr/bin/python3 -I /usr/local/libexec/presence/proxy.py --profile /etc/presence/devsandbox/dev-worker.v1.json --keys-dir /etc/presence/proxy/keys --connect-bind 10.88.0.1:3128,10.88.1.1:3128 --api-bind 10.88.1.1:3129 --leases-dir /run/presence-proxy/leases
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/presence/proxy.py --profile /etc/presence/devsandbox/dev-worker.v1.json --keys-dir /etc/presence/proxy/keys --connect-bind 10.88.0.1:3128,10.88.1.1:3128 --api-bind 10.88.1.1:3129 --leases-dir /run/presence-proxy/leases --state-dir /var/lib/presence-proxy
 Restart=on-failure
 RestartSec=5s
 UMask=0077
@@ -27,6 +27,8 @@ SystemCallFilter=@system-service
 CapabilityBoundingSet=
 IPAddressDeny=169.254.0.0/16 10.77.0.0/16 172.16.0.0/12 192.168.0.0/16
 IPAddressAllow=10.88.0.0/23 127.0.0.53
+StateDirectory=presence-proxy
+StateDirectoryMode=0700
 ReadOnlyPaths=/etc/presence/devsandbox /etc/presence/proxy/keys -/run/presence-proxy/leases
 
 [Install]

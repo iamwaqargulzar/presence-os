@@ -33,7 +33,7 @@ None for code/CI. R0-012 DoD live drills require Worker VM (`VM 140`) with Docke
 - **R0-003 / R0-005:** workers must call `reset_tenant_setting()` and wrap DB work in `tenant_context()`; R0-005 m5 activity heartbeats.
 - **R0-004:** identity audit shim not yet migrated to R0-006 audit table; `devctl/views.py` docstrings still say 403 while `Person.is_operator` is active.
 - **R0-007 / R0-008 / R0-011:** R0-007 n2 (`Makefile`), R0-008 three low findings, R0-011 n2 (reverse migration not exercised in CI).
-- **R0-012:** host-level 20 GB bind-mount disk quota, persistent proxy request-cap storage across restarts, fresh verification-worktree dependency cache in gate container, and base-commit protected-path check in workflow YAML.
+- **R0-012:** host-level 20 GB bind-mount disk quota and fresh verification-worktree dependency cache in gate container.
 - **`uv audit`:** still behind `--preview-features audit-command`.
 
 ## Latest handoff

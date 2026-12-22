@@ -33,7 +33,7 @@ None. Resolved and built on 2026-11-25: versions and package managers (ADR-0032,
 Decided in ADR-0033 (technical defaults), including the in-house model gateway, primary development worker, sign-in library, Cloudflare Access, Temporal, OpenBao, observability, object storage, sandbox limits, session boundary, data classes, hostname format and the contract gaps.
 
 Still open:
-- the licence-check gate has no owning R0 task (proposed: a small follow-up task after R0-002);
+- ~~the licence-check gate has no owning R0 task~~ — resolved in R0-012 (`tools/supply_chain_check.py`, `make supply-chain`, CI `supply-chain` stage, `infra/devsandbox/license-reviews.json`);
 - the registrable domain for hosted client sites and previews (must not be `iamwaqargulzar.com`; needed before anything tenant-generated is put online);
 - the cloud storage target for the offsite backup copy (needed before the first client's production data);
 - left to the named task and recorded in its report: permission catalogue content, action-class and risk table, structure of `scope` and `constraints`, initial limit keys, governor per-class limits and weights, custom-domain and model-revision state names.
@@ -62,6 +62,12 @@ Still open:
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
 - **Worker stderr is discarded**; only stdout events are kept (redacted).
 - **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
+
+### Assumed while building R0-012 (2026-12-22, awaiting owner review & Worker VM drills)
+- **Proposed ADRs 0041–0044** record the sandbox security architecture for owner acceptance: separate Unix accounts + root-only `run-sandbox` (`ADR-0041`), dedicated `br-presence-api` key-injecting reverse proxy (`ADR-0042`), read-only subscription login mount with explicit shell-read residual risk (`ADR-0043` — conflicts with strict R0-012 rev 3 wording until owner accepts or amends), and in-house Python stdlib proxy (`ADR-0044`).
+- **Dollar metering at the proxy** is deferred to R1 (`ADR-0042`): the proxy enforces a persistent per-run request cap (`StateDirectory=presence-proxy`) while `devctl/controller.py` enforces cumulative USD/token/tool limits.
+- **20 GB worktree disk quota** (`dev-worker.v1.json`) is bounded on `tmpfs` mounts; host-level XFS/ext4 project quotas on bind-mounted Git worktrees remain a follow-up.
+- **Worker VM hardware drills** (`docker build`, `install.sh`, `run-sandbox verify` for subscription & API modes, `revoke-login.sh`, and live container kill drills) are operator-only and remain open until applied on VM 140 (`docs/runbooks/dev-sandbox.md`).
 
 ## R0-009 assumptions (unverified until applied on the real hardware)
 

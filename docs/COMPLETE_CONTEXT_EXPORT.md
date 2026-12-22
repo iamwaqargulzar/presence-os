@@ -795,7 +795,7 @@ None. Resolved and built on 2026-11-25: versions and package managers (ADR-0032,
 Decided in ADR-0033 (technical defaults), including the in-house model gateway, primary development worker, sign-in library, Cloudflare Access, Temporal, OpenBao, observability, object storage, sandbox limits, session boundary, data classes, hostname format and the contract gaps.
 
 Still open:
-- the licence-check gate has no owning R0 task (proposed: a small follow-up task after R0-002);
+- ~~the licence-check gate has no owning R0 task~~ — resolved in R0-012 (`tools/supply_chain_check.py`, `make supply-chain`, CI `supply-chain` stage, `infra/devsandbox/license-reviews.json`);
 - the registrable domain for hosted client sites and previews (must not be `iamwaqargulzar.com`; needed before anything tenant-generated is put online);
 - the cloud storage target for the offsite backup copy (needed before the first client's production data);
 - left to the named task and recorded in its report: permission catalogue content, action-class and risk table, structure of `scope` and `constraints`, initial limit keys, governor per-class limits and weights, custom-domain and model-revision state names.
@@ -824,6 +824,12 @@ Still open:
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
 - **Worker stderr is discarded**; only stdout events are kept (redacted).
 - **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
+
+### Assumed while building R0-012 (2026-12-22, awaiting owner review & Worker VM drills)
+- **Proposed ADRs 0041–0044** record the sandbox security architecture for owner acceptance: separate Unix accounts + root-only `run-sandbox` (`ADR-0041`), dedicated `br-presence-api` key-injecting reverse proxy (`ADR-0042`), read-only subscription login mount with explicit shell-read residual risk (`ADR-0043` — conflicts with strict R0-012 rev 3 wording until owner accepts or amends), and in-house Python stdlib proxy (`ADR-0044`).
+- **Dollar metering at the proxy** is deferred to R1 (`ADR-0042`): the proxy enforces a persistent per-run request cap (`StateDirectory=presence-proxy`) while `devctl/controller.py` enforces cumulative USD/token/tool limits.
+- **20 GB worktree disk quota** (`dev-worker.v1.json`) is bounded on `tmpfs` mounts; host-level XFS/ext4 project quotas on bind-mounted Git worktrees remain a follow-up.
+- **Worker VM hardware drills** (`docker build`, `install.sh`, `run-sandbox verify` for subscription & API modes, `revoke-login.sh`, and live container kill drills) are operator-only and remain open until applied on VM 140 (`docs/runbooks/dev-sandbox.md`).
 
 ## R0-009 assumptions (unverified until applied on the real hardware)
 
@@ -1145,10 +1151,11 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Versions: the newest stable release that every required dependency supports; pinned in the repository (ADR-0032).
 - Package managers: uv (Python), pnpm (Node). No monorepo task runner.
 - Repository: private GitHub with GitHub Actions (default; the owner may change it before the first push).
-- Pinned on 2026-11-25 (R0-001): Python 3.15.2, Node 26.13.1 LTS, Django 6.1.3, Next.js 16.4.6, TypeScript 7.0.2, uv 0.13.10, pnpm 12.23.0. Exact pins live in `.python-version`, `pyproject.toml`, `uv.lock`, `apps/web/package.json` and `apps/web/pnpm-lock.yaml`.
+- Pinned on 2026-11-25 (R0-001; Django security-patched to 6.1.4 on 2026-12-22): Python 3.15.2, Node 26.13.1 LTS, Django 6.1.4, Next.js 16.4.6, TypeScript 7.0.2, uv 0.13.10, pnpm 12.23.0. Exact pins live in `.python-version`, `pyproject.toml`, `uv.lock`, `apps/web/package.json` and `apps/web/pnpm-lock.yaml`.
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
-- Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
-- CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`, and `tools/supply_chain_check.py` (R0-012: registries, lockfile hashes, ADR-0033 license policy, npm install scripts, `@sha256:` image digests, and Docker-free workspace secret scan). Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
+- CI (R0-002, ADR-0035, hardened in R0-012): one GitHub Actions job runs `tools/ci_run.py` plus a workflow-level base-commit protected-paths check; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Development sandbox (R0-012, Proposed ADRs `ADR-0041` to `ADR-0044`, pending owner acceptance): four dedicated Worker VM accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) with root-only launcher `run-sandbox` (`ADR-0041`), dual internal bridges separating subscription/gate runs (`br-presence`, `:3128`) from API runs (`br-presence-api`, `:3128` + `:3129` key-injecting proxy, `ADR-0042`), read-only harness subscription login with documented shell-read residual risk (`ADR-0043`), and an in-house Python stdlib proxy with persistent per-run request caps (`ADR-0044`).
 - Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
 - Owner delegation, 2026-12-01: for the R0 pull requests built in the overnight run of 2026-12-01 to 2026-12-02 (PRs #3 to #10), the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that run; afterwards only the owner adds the label again.
 
@@ -5920,7 +5927,7 @@ None for code/CI. R0-012 DoD live drills require Worker VM (`VM 140`) with Docke
 - **R0-003 / R0-005:** workers must call `reset_tenant_setting()` and wrap DB work in `tenant_context()`; R0-005 m5 activity heartbeats.
 - **R0-004:** identity audit shim not yet migrated to R0-006 audit table; `devctl/views.py` docstrings still say 403 while `Person.is_operator` is active.
 - **R0-007 / R0-008 / R0-011:** R0-007 n2 (`Makefile`), R0-008 three low findings, R0-011 n2 (reverse migration not exercised in CI).
-- **R0-012:** host-level 20 GB bind-mount disk quota, persistent proxy request-cap storage across restarts, fresh verification-worktree dependency cache in gate container, and base-commit protected-path check in workflow YAML.
+- **R0-012:** host-level 20 GB bind-mount disk quota and fresh verification-worktree dependency cache in gate container.
 - **`uv audit`:** still behind `--preview-features audit-command`.
 
 ## Latest handoff
@@ -12432,7 +12439,7 @@ Two separate read-only adversarial reviews were run from independent model famil
 These items cannot be closed on a dev workstation without the Worker VM (`VM 140`) or owner architectural sign-off; all are documented in [report.md](report.md):
 1. **Owner ADR decisions (`Status: Proposed`):** Accept, amend, or reject `ADR-0041` through `ADR-0044` (notably `ADR-0043` shell-read residual risk on the subscription login vs R0-012 rev 3 wording, and `ADR-0042` request-cap vs full USD metering at the proxy).
 2. **Worker VM live evidence (required before R0-010 exit audit):** Real `docker build` with verified SHA-256 digests, `install.sh`, `run-sandbox verify` in both `subscription` and `api` modes (confirming gVisor isolation, reboot firewall persistence, gateway timeout drops, and real harness API/subscription handshake behavior), live harness-login revoke/re-issue drill (`revoke-login.sh`), live container kill-drill under real `sudo`, and measured build/startup overhead.
-3. **Deferred hardening follow-ups (documented in `report.md`):** Host-level 20 GB disk quota enforcement on bind-mounted worktrees (beyond `tmpfs` sizes), persistent proxy request-cap storage across proxy restarts, fresh verification-worktree `node_modules`/`.venv` provisioning inside the Docker-less gate container on the Worker VM, and workflow-level base-commit enforcement of `.github/protected-paths` before executing PR scripts.
+3. **Deferred hardening follow-ups (documented in `report.md`):** Host-level 20 GB disk quota enforcement on bind-mounted worktrees (beyond `tmpfs` sizes) and fresh verification-worktree `node_modules`/`.venv` provisioning inside the Docker-less gate container on the Worker VM. *(Note: proxy request-cap persistence across restarts via `--state-dir` / `StateDirectory=presence-proxy` and the independent base-commit protected-path check step in `.github/workflows/ci.yml` were closed in the follow-up hardening commit on PR #14.)*
 
 
 ---
@@ -12497,7 +12504,7 @@ All tests and deterministic gates ran locally on the final working tree on 2026-
 | `integration` (108 Django/PostgreSQL/RLS/devctl integration tests including kill drills, handshake/gate-timeout sudo tests + 9 Temporal worker integration tests) | passed |
 | `security` (`uv audit` 0 vulns, `pnpm audit` 0 vulns, `gitleaks` 0 leaks) | passed |
 | `supply-chain` (`make supply-chain`: python=35/lock=36, npm=32/lock=109, images=6, secrets_scanned=466, reviews_used=5, violations=0) | passed |
-| `protected-paths` (`tools/ci_run.py protected-paths`) | passed locally; verified fail-closed against `main` in review |
+| `protected-paths` (`tools/ci_run.py protected-paths` + `.github/workflows/ci.yml` base-commit step) | passed locally; verified fail-closed on GitHub Actions run `51086754175` (all 6 other stages passed on Ubuntu runner) |
 | `gate-selftest` (`tools/gate_selftest.sh`: all 12 seeded negative checks including `uv audit`, `scan-staged`, and GPL `supply-chain`) | passed |
 | `python3 tools/build_docs.py` | `links: ok` |
 
@@ -12559,9 +12566,8 @@ Not totaled across CLI sessions; all automated tests use the fake harness and lo
 
 - **Worker VM hardware verification open:** gVisor `runsc` runtime, real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime API-mode handshake behavior (`ANTHROPIC_BASE_URL` without a raw key in container env), live `revoke-login.sh`, and live container kill drills have not run on VM 140 yet.
 - **20 GB worktree disk quota:** `dev-worker.v1.json` declares `disk_gb: 20` and `run-sandbox` bounds all `tmpfs` mounts, but bind-mounted Git worktrees do not yet enforce a host XFS/ext4 project quota.
-- **Proxy request-cap persistence & dollar metering:** `proxy.py`'s per-run 500-request cap is held in memory (resets on proxy service restart) and does not meter provider USD directly (tracked cumulatively in `devctl/controller.py`; full response-body metering deferred to R1 per `ADR-0042`).
+- **Proxy dollar metering:** `proxy.py`'s per-run 500-request cap now persists across restarts via `--state-dir /var/lib/presence-proxy` (`StateDirectory=presence-proxy`), while provider-side USD metering (parsing response bodies) remains deferred to R1 per `ADR-0042` (cumulative USD tracking runs in `devctl/controller.py`).
 - **Fresh verification worktree dependencies in gate container:** `r0-default.v2.json` runs `make check` in a fresh detached worktree; on the Worker VM, either pre-warmed `.venv`/`node_modules` caches or a bootstrap step in the gate image/cache is needed before running `r0-default@2` inside the container.
-- **CI workflow self-modification boundary:** GitHub Actions executes `tools/ci_run.py` from the PR checkout; base-commit protected-path enforcement should also be checked in the workflow YAML before invoking PR scripts (owner-approved `.github/*` change).
 - **Pre-existing non-R0-012 observations:** `devctl/views.py` operator endpoints now authorize `Person.is_operator` from R0-004 even though older module docstrings still mention 403; `identity/audit.py` remains on its R0-004 shim.
 
 ## Docs updated

@@ -24,6 +24,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import os
 import re
 import signal
 import socket
@@ -308,11 +309,13 @@ class ApiReverseProxyServer(GuardedServer):
         max_connections: int = MAX_CONNECTIONS,
         log: Log = log_json,
         leases_dir: Path | None = None,
+        state_dir: Path | None = None,
     ) -> None:
         self.keys_dir = Path(keys_dir)
         self.tls = tls or ssl.create_default_context()
         self._budget_lock = threading.Lock()
-        self._request_counts: dict[str, int] = {}
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self._request_counts: dict[str, int] = self._load_request_counts()
         super().__init__(
             ApiHandler,
             bind=bind,
@@ -325,6 +328,34 @@ class ApiReverseProxyServer(GuardedServer):
             log=log,
             leases_dir=leases_dir,
         )
+
+    def _counts_path(self) -> Path | None:
+        return (self.state_dir / "request-counts.json") if self.state_dir is not None else None
+
+    def _load_request_counts(self) -> dict[str, int]:
+        path = self._counts_path()
+        if path is None or not path.exists():
+            return {}
+        if path.is_symlink():
+            raise ValueError("request-counts state file must not be a symlink")
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("request-counts state file must be a JSON object")
+        return {str(k): int(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, int) and v >= 0}
+
+    def _save_request_counts(self) -> None:
+        path = self._counts_path()
+        if path is None or self.state_dir is None:
+            return
+        if path.is_symlink():
+            raise OSError("request-counts state file is a symlink")
+        if len(self._request_counts) > 2000:
+            for stale in list(self._request_counts)[:-2000]:
+                del self._request_counts[stale]
+        tmp = self.state_dir / f".request-counts.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp.write_text(json.dumps(self._request_counts, separators=(",", ":")), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
 
     def authorize_api_client(self, client_ip: str) -> str | None:
         """When leases_dir is configured, require an active API-class lease and enforce per-run request cap."""
@@ -341,6 +372,11 @@ class ApiReverseProxyServer(GuardedServer):
             if used > cap:
                 raise Denied(429, "proxy_request_limit")
             self._request_counts[run_id] = used
+            try:
+                self._save_request_counts()
+            except OSError:
+                self._request_counts[run_id] = used - 1
+                raise Denied(503, "budget_state_unavailable") from None
         return run_id
 
     def read_key(self, provider: str) -> str:
@@ -714,6 +750,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path, default=PROFILE)
     parser.add_argument("--keys-dir", type=Path, default=KEYS_DIR, help="files named anthropic, deepseek and google")
     parser.add_argument("--leases-dir", type=Path, default=None, help="optional per-IP run leases for run_id/API auth")
+    parser.add_argument("--state-dir", type=Path, default=None, help="optional state dir to persist per-run API caps")
     args = parser.parse_args(argv)
     try:
         allow_hosts, deny_cidrs = load_network(args.profile)
@@ -730,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
                 deny_cidrs=deny_cidrs,
                 keys_dir=args.keys_dir,
                 leases_dir=args.leases_dir,
+                state_dir=args.state_dir,
             ),
         ]
     except _READ_ERRORS as error:

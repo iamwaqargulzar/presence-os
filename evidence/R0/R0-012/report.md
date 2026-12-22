@@ -56,7 +56,7 @@ All tests and deterministic gates ran locally on the final working tree on 2026-
 | `integration` (108 Django/PostgreSQL/RLS/devctl integration tests including kill drills, handshake/gate-timeout sudo tests + 9 Temporal worker integration tests) | passed |
 | `security` (`uv audit` 0 vulns, `pnpm audit` 0 vulns, `gitleaks` 0 leaks) | passed |
 | `supply-chain` (`make supply-chain`: python=35/lock=36, npm=32/lock=109, images=6, secrets_scanned=466, reviews_used=5, violations=0) | passed |
-| `protected-paths` (`tools/ci_run.py protected-paths`) | passed locally; verified fail-closed against `main` in review |
+| `protected-paths` (`tools/ci_run.py protected-paths` + `.github/workflows/ci.yml` base-commit step) | passed locally; verified fail-closed on GitHub Actions run `51086754175` (all 6 other stages passed on Ubuntu runner) |
 | `gate-selftest` (`tools/gate_selftest.sh`: all 12 seeded negative checks including `uv audit`, `scan-staged`, and GPL `supply-chain`) | passed |
 | `python3 tools/build_docs.py` | `links: ok` |
 
@@ -118,9 +118,8 @@ Not totaled across CLI sessions; all automated tests use the fake harness and lo
 
 - **Worker VM hardware verification open:** gVisor `runsc` runtime, real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime API-mode handshake behavior (`ANTHROPIC_BASE_URL` without a raw key in container env), live `revoke-login.sh`, and live container kill drills have not run on VM 140 yet.
 - **20 GB worktree disk quota:** `dev-worker.v1.json` declares `disk_gb: 20` and `run-sandbox` bounds all `tmpfs` mounts, but bind-mounted Git worktrees do not yet enforce a host XFS/ext4 project quota.
-- **Proxy request-cap persistence & dollar metering:** `proxy.py`'s per-run 500-request cap is held in memory (resets on proxy service restart) and does not meter provider USD directly (tracked cumulatively in `devctl/controller.py`; full response-body metering deferred to R1 per `ADR-0042`).
+- **Proxy dollar metering:** `proxy.py`'s per-run 500-request cap now persists across restarts via `--state-dir /var/lib/presence-proxy` (`StateDirectory=presence-proxy`), while provider-side USD metering (parsing response bodies) remains deferred to R1 per `ADR-0042` (cumulative USD tracking runs in `devctl/controller.py`).
 - **Fresh verification worktree dependencies in gate container:** `r0-default.v2.json` runs `make check` in a fresh detached worktree; on the Worker VM, either pre-warmed `.venv`/`node_modules` caches or a bootstrap step in the gate image/cache is needed before running `r0-default@2` inside the container.
-- **CI workflow self-modification boundary:** GitHub Actions executes `tools/ci_run.py` from the PR checkout; base-commit protected-path enforcement should also be checked in the workflow YAML before invoking PR scripts (owner-approved `.github/*` change).
 - **Pre-existing non-R0-012 observations:** `devctl/views.py` operator endpoints now authorize `Person.is_operator` from R0-004 even though older module docstrings still mention 403; `identity/audit.py` remains on its R0-004 shim.
 
 ## Docs updated
