@@ -5,6 +5,7 @@ credentials. Each test builds a throwaway git repository with a broken calc.py f
 """
 
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -244,6 +245,17 @@ class SandboxTests(SimpleTestCase):
         self.assertNotIn(body, text)
         self.assertTrue(text.startswith("before") and text.endswith("after"))
 
+    def test_scrub_fails_closed_when_unreadable_artifact_cannot_be_removed(self) -> None:
+        from unittest.mock import patch
+
+        target = self.tmp / "opaque.bin"
+        target.write_bytes(b"\x80\x81\x82")
+        with (
+            patch.object(Path, "unlink", side_effect=PermissionError("denied")),
+            self.assertRaises(sandbox.SandboxError),
+        ):
+            sandbox.scrub_artifacts(self.tmp, redact)
+
 
 class WorkerConformanceTests(FixtureMixin):
     """The same checks against both adapters, through the fake harness only."""
@@ -283,10 +295,34 @@ class WorkerConformanceTests(FixtureMixin):
                 self.assertEqual(usage["harness_cache_tokens"]["grade"], "X")  # never invented
                 self.assertEqual(adapter.get_measures()["parent"]["reasoning_tokens"]["grade"], "X")
                 self.assertEqual(adapter.collect_changed_files(), ["calc.py"])
-                self.assertTrue((spec.session_dir / "events.jsonl").read_text())
+                self.assertTrue((spec.session_dir.parent / "events.jsonl").read_text())
                 self.assertTrue(adapter.stop_tree())
                 self.assertEqual(adapter.session_id, session)
                 git.run(spec.workspace, "reset", "-q", "--hard")
+
+    def test_events_log_refuses_planted_symlink_and_kill_tolerates_permission_error(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        adapter, spec = self.adapter("claude", "success")
+        target = self.tmp / "outside.log"
+        target.write_text("untouched", encoding="utf-8")
+        events_link = spec.session_dir.parent / "events.jsonl"
+        events_link.unlink(missing_ok=True)
+        os.symlink(target, events_link)
+        try:
+            with self.assertRaises(OSError):
+                adapter.start(spec)
+            self.assertEqual(target.read_text(encoding="utf-8"), "untouched")
+        finally:
+            events_link.unlink(missing_ok=True)
+        # Under sudo run-sandbox, killpg raises PermissionError; kill_run_processes must not crash (review N3).
+        proc = MagicMock()
+        proc.poll.return_value = 0
+        with (
+            patch("presence_core.devctl.adapters.os.killpg", side_effect=PermissionError("root sudo")),
+            patch("presence_core.devctl.adapters._run_pids", return_value=[]),
+        ):
+            self.assertTrue(kill_run_processes("run-perm", 999999, grace=0.05, proc=proc))
 
     def test_handshake_fails_closed(self) -> None:
         cases = [("claude", s) for s in ("wrong_version", "wrong_model", "wrong_cwd")]
@@ -427,7 +463,7 @@ class ControllerTests(FixtureMixin):
                 self.assertEqual(provenance["final_state"], State.MERGE_CANDIDATE)
                 self.assertEqual(provenance["sandbox_profile_id"], sandbox.UNSANDBOXED)
                 self.assertTrue(provenance["diff_sha256"])
-                self.assertEqual(run.result["provenance"]["sha256"], dc.hashlib.sha256(record.read_bytes()).hexdigest())
+                self.assertEqual(run.result["provenance"]["sha256"], hashlib.sha256(record.read_bytes()).hexdigest())
 
     def test_subscription_run_never_starts_without_recorded_approval(self) -> None:
         submit: dict[str, Any] = {"task_id": "R9-001", "gate_policy_id": "fixture", "allowed_paths": ["*"]}
@@ -651,20 +687,52 @@ class ControllerTests(FixtureMixin):
         self.assertEqual((run.state, run.state_reason), (State.BLOCKED, "sandbox_unverified:no_sandbox_profile"))
 
         failing = [sys.executable, "-c", "import sys; print('{}'); sys.exit(3)"]
-        cases = [
-            ({"sandbox_verify": failing}, {}, "sandbox_unverified:verify_exit:3"),
-            ({}, {"ANTHROPIC_API_KEY": "x"}, "sandbox_unverified:credentials:env:ANTHROPIC_API_KEY"),
-            ({"sandbox_verify": ()}, {}, "sandbox_unverified:no_verify_command"),
+        bad_json = [sys.executable, "-c", "print('{}')"]
+        incomplete = [
+            sys.executable,
+            "-c",
+            'print(\'{"ok": true, "credential_class": "api", "checks": {"credential_sweep": {"ok": true}}}\')',
         ]
-        ok = [sys.executable, "-c", "print('{}')"]
-        for changes, env, reason in cases:
+        wrong_class = [
+            sys.executable,
+            "-c",
+            'print(\'{"ok": true, "credential_class": "subscription", "checks": {"credential_sweep": {"ok": true}}}\')',
+        ]
+        full_api_evidence = json.dumps(
+            {
+                "ok": True,
+                "credential_class": "api",
+                "checks": {
+                    name: {"ok": True}
+                    for name in (
+                        "credential_sweep",
+                        "gate_home_isolated",
+                        "read_only_root",
+                        "no_runtime_sockets",
+                        "not_root",
+                        "proxy_configured",
+                        "egress_denied:example.com",
+                    )
+                },
+            }
+        )
+        ok = [sys.executable, "-c", f"print({full_api_evidence!r})"]
+        cases: list[tuple[list[str] | tuple[str, ...], dict[str, str], str]] = [
+            (failing, {}, "sandbox_unverified:verify_exit:3"),
+            (bad_json, {}, "sandbox_unverified:bad_evidence:contract"),
+            (wrong_class, {}, "sandbox_unverified:bad_evidence:credential_class"),
+            (incomplete, {}, "sandbox_unverified:bad_evidence:missing_checks"),
+            (ok, {"ANTHROPIC_API_KEY": "x"}, "sandbox_unverified:credentials:env:ANTHROPIC_API_KEY"),
+            ((), {}, "sandbox_unverified:no_verify_command"),
+        ]
+        for verify_cmd, env, reason in cases:
             with self.subTest(reason=reason):
                 config = dataclasses.replace(
                     self.config,
                     sandbox_profile="dev-worker@1",
                     allow_unsandboxed=False,
                     worker_env={**self.config.worker_env, **env},
-                    **{"sandbox_verify": ok, **changes},
+                    sandbox_verify=verify_cmd,
                 )
                 run = self.settle(self.submit(config=config), config)
                 self.assertEqual(
@@ -677,6 +745,62 @@ class ControllerTests(FixtureMixin):
         newer = dataclasses.replace(config, sandbox_profile="dev-worker@2", sandbox_verify=ok)
         run = self.settle(self.submit(config=dataclasses.replace(newer, sandbox_profile="dev-worker@1")), newer)
         self.assertEqual(run.state_reason, "sandbox_unverified:profile_changed")
+
+    def test_failed_sandbox_stop_moves_run_to_orphaned_not_verifying(self) -> None:
+        config = dataclasses.replace(self.config, sandbox_stop=[sys.executable, "-c", "import sys; sys.exit(1)"])
+        run = self.settle(self.submit(config=config), config)
+        self.assertEqual(run.state, State.ORPHANED)
+        self.assertIn("tree_survived", run.state_reason)
+        self.assertNotIn(State.VERIFYING, self.transitions(run))
+
+    def test_handshake_failure_stops_sandbox_and_marks_orphaned_if_stop_fails(self) -> None:
+        stopped_file = self.tmp / "handshake-stopped"
+        stop_ok = [sys.executable, "-c", f"from pathlib import Path; Path({str(stopped_file)!r}).write_text('ok')"]
+        cfg_ok = dataclasses.replace(self.scenario("wrong_model"), sandbox_stop=stop_ok)
+        run_ok = self.settle(self.submit(config=cfg_ok), cfg_ok)
+        self.assertEqual(run_ok.state, State.WORKER_FAILED)
+        self.assertTrue(stopped_file.exists())
+
+        cfg_fail = dataclasses.replace(
+            self.scenario("wrong_model"), sandbox_stop=[sys.executable, "-c", "import sys; sys.exit(1)"]
+        )
+        run_fail = self.settle(self.submit(config=cfg_fail), cfg_fail)
+        self.assertEqual(run_fail.state, State.ORPHANED)
+        self.assertIn("tree_survived", run_fail.state_reason)
+
+    def test_gate_timeout_stops_sandbox_even_when_kill_raises_permission_error(self) -> None:
+        stopped_file = self.tmp / "gate-timeout-stopped"
+        stop_cmd = [sys.executable, "-c", f"from pathlib import Path; Path({str(stopped_file)!r}).write_text('ok')"]
+        slow_policy = dc.GatePolicy(
+            revision=1, commands=[[sys.executable, "-c", "import time; time.sleep(0.5)"]], timeout_seconds=1
+        )
+        config = dataclasses.replace(self.config, gate_policies={"fixture": slow_policy}, sandbox_stop=stop_cmd)
+        real_popen = subprocess.Popen
+
+        def fake_popen(args: Any, *rest: Any, **kwargs: Any) -> Any:
+            proc = real_popen(args, *rest, **kwargs)
+            if not any("time.sleep" in str(a) for a in args):
+                return proc
+
+            class _UnkillableProc:
+                returncode = 0
+
+                def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+                    if timeout == 1:
+                        raise subprocess.TimeoutExpired(cmd="gate", timeout=1)
+                    proc.kill()
+                    out, err = proc.communicate(timeout=timeout)
+                    return bytes(out or b""), bytes(err or b"")
+
+                def kill(self) -> None:
+                    raise PermissionError("root-owned sudo child")
+
+            return _UnkillableProc()
+
+        with mock.patch("presence_core.devctl.controller.subprocess.Popen", fake_popen):
+            run = self.settle(self.submit(config=config), config)
+        self.assertEqual((run.state, run.state_reason), (State.TIMED_OUT, "gate_timeout"))
+        self.assertTrue(stopped_file.exists())
 
     def test_gates_run_as_pinned_and_through_the_gate_user_prefix(self) -> None:
         run = self.submit()
@@ -766,7 +890,8 @@ class ControllerTests(FixtureMixin):
         git.add_worktree(self.repo, self.config.work_root / str(run.id) / "workspace", "main")
         counts = ctl.cleanup_orphans()
         self.assertEqual(
-            counts | {"worktrees": 0}, {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 1}
+            counts | {"worktrees": 0},
+            {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 1, "errors": 0},
         )
         self.assertEqual(counts["worktrees"], 1)
         self.assertFalse(stale.exists())

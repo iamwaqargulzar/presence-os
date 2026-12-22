@@ -1,6 +1,6 @@
 # Gate command contract (R0-001). CI (R0-002) and the gate runner (R0-011) call these targets.
 # Exit code 0 = pass, non-zero = fail. Renaming a target or changing its meaning is a breaking change.
-.PHONY: bootstrap fmt fmt-check lint typecheck test test-integration check audit scan-secrets scan-staged migrate \
+.PHONY: bootstrap fmt fmt-check lint typecheck test test-integration check audit supply-chain scan-secrets scan-staged migrate \
 	services-up services-down dev-core dev-web dev-worker
 
 # Local settings (.env, never committed); CI sets the same variables itself.
@@ -36,7 +36,7 @@ lint:
 	$(WEB) lint
 
 typecheck:
-	$(TEST_ENV) uv run mypy apps/core apps/worker contracts tools/ci_run.py tools/tests
+	$(TEST_ENV) uv run mypy apps/core apps/worker contracts tools/ci_run.py tools/supply_chain_check.py tools/tests
 	$(WEB) typecheck
 
 test:
@@ -69,6 +69,9 @@ services-down:
 audit:
 	uv audit --locked --preview-features audit-command
 	$(WEB) audit --audit-level high
+
+supply-chain:
+	python3 tools/supply_chain_check.py
 
 scan-secrets:
 	$(GITLEAKS) git --redact --log-opts=HEAD /repo  # this branch's history only, not every fetched branch

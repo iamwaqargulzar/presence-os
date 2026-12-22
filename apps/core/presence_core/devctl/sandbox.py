@@ -145,6 +145,9 @@ def _walk(root: Path, findings: list[str]) -> Iterable[Path]:
             yield Path(dirpath) / name
 
 
+_TEXT_ERRORS = (OSError, UnicodeDecodeError)
+
+
 def scrub_artifacts(session_dir: Path, redact: Callable[[Any], tuple[Any, int]]) -> dict[str, int]:
     """Re-redact every session artifact in place and return the hits per file (E-036, E-087).
 
@@ -157,8 +160,15 @@ def scrub_artifacts(session_dir: Path, redact: Callable[[Any], tuple[Any, int]])
     for path in sorted(p for p in session_dir.rglob("*") if p.is_file() and not p.is_symlink()):
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError, UnicodeDecodeError:
-            continue  # binary artifacts are not kept as evidence; shortcut: scan them too once a harness writes any
+        except _TEXT_ERRORS:
+            # Fail closed (review M6): unreadable/binary artifacts cannot be verified clean, so remove them or fail.
+            rel = path.relative_to(session_dir).as_posix()
+            try:
+                path.unlink()
+            except OSError as exc:
+                raise SandboxError(f"cannot scrub or remove unreadable artifact: {rel}") from exc
+            hits[f"removed_unreadable:{rel}"] = 1
+            continue
         clean, n = redact(text)
         if n:
             path.write_text(clean, encoding="utf-8")

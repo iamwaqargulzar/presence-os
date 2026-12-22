@@ -1,0 +1,663 @@
+#!/usr/bin/python3 -I
+"""Root launcher for development sandboxes (R0-012, ADR-0033 section 3).
+
+Installed root-owned at /usr/local/libexec/presence/run-sandbox. It is the only command presence-devctl may run
+through sudo, so every argument is untrusted: the launcher decides the image, user, mounts, network, environment and
+limits, and the caller chooses only a mode, a run and an allow-listed program. Anything it cannot check is refused.
+
+Standard library only, Python 3.12+ (the Worker VM's system Python). Newer syntax is not used on purpose.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, NoReturn
+
+DOCKER = "/usr/bin/docker"
+NFT = "/usr/sbin/nft"
+PROFILE = Path("/etc/presence/devsandbox/dev-worker.v1.json")
+SANDBOX_PROFILE = "/etc/presence/devsandbox/profile.json"  # where `verify` mounts it inside the container
+CONTROLLER_SETTINGS_CONTAINER = "/etc/presence/controller-settings.json"
+WORK_ROOT = Path("/var/lib/presence-devctl/runs")
+LEASES_DIR = Path("/run/presence-proxy/leases")
+DEFAULT_SUBNET_PREFIX = "10.88.0"
+API_SUBNET_PREFIX = "10.88.1"
+LEASE_GRACE_SECONDS = 120.0
+DEFAULT_MAX_API_REQUESTS = 500
+WORKER_UID = 21001
+GATE_UID = 21002
+DEV_GID = 21000
+RUN_MARKER = "PRESENCE_DEVCTL_RUN_ID"
+MANAGED_LABEL = "presence.sandbox.managed=true"
+RUN_LABEL = "presence.sandbox.run_id"
+API_NETWORK = "presence-sandbox-api"
+API_CONNECT_PROXY = "http://10.88.1.1:3128"
+API_PROXY = "http://10.88.1.1:3129"
+WORKER_PROGRAMS = frozenset({"claude", "prime-agent"})
+GATE_PROGRAMS = frozenset({"make", "python3", "uv", "pnpm"})
+# The docker client gets a fixed environment: DOCKER_HOST or DOCKER_CONFIG from a caller must not redirect it.
+CLIENT_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+
+_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}")
+_IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]{64})?")
+_PROXY = re.compile(r"http://[0-9.]+:[0-9]{1,5}")
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_PROFILE_ERRORS = (OSError, ValueError)
+_RUN_ERRORS = (OSError, subprocess.SubprocessError)
+
+
+class Refused(Exception):
+    """The request is outside what this launcher allows."""
+
+
+def canonical_uuid(value: str) -> str:
+    try:
+        parsed = str(uuid.UUID(value))
+    except ValueError:
+        parsed = ""
+    if not parsed or parsed != value:
+        raise Refused("run id is not a canonical UUID")
+    return parsed
+
+
+def load_profile(path: Path, *, trusted: bool) -> dict[str, Any]:
+    """The sandbox profile, checked for every property this launcher relies on.
+
+    `trusted` means a real run: the file must be a root-owned regular file that nobody else can write.
+    """
+    try:
+        info = path.lstat()
+        profile = json.loads(path.read_text(encoding="utf-8"))
+    except _PROFILE_ERRORS as exc:
+        raise Refused(f"profile unreadable: {type(exc).__name__}") from None  # never echo the file's content
+    if trusted and (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022):
+        raise Refused("profile must be a regular file that only root can write")
+    if not isinstance(profile, dict):
+        raise Refused("profile invalid: not an object")
+    network, resources = profile.get("network"), profile.get("resources")
+    network = network if isinstance(network, dict) else {}
+    resources = resources if isinstance(resources, dict) else {}
+    login = str(profile.get("harness_login_path", ""))
+    checks = {
+        "runtime": profile.get("runtime") == "runsc",
+        "read_only_root": profile.get("read_only_root") is True,
+        "docker_socket": profile.get("docker_socket") is False,
+        "image": bool(_IMAGE.fullmatch(str(profile.get("image", "")))),
+        "worker_user": bool(_NAME.fullmatch(str(profile.get("worker_user", "")))),
+        "gate_user": bool(_NAME.fullmatch(str(profile.get("gate_user", "")))),
+        "separate_users": profile.get("worker_user") != profile.get("gate_user"),
+        "not_root": "root" not in (profile.get("worker_user"), profile.get("gate_user")),
+        "network.mode": network.get("mode") == "egress-proxy",
+        # `host`, `none` and `bridge` are Docker's own networks; only the isolated one is acceptable.
+        "network.docker_network": bool(_NAME.fullmatch(str(network.get("docker_network", ""))))
+        and network.get("docker_network") not in ("host", "none", "bridge", "default"),
+        "network.proxy": bool(_PROXY.fullmatch(str(network.get("proxy", "")))),
+        "resources": all(
+            isinstance(resources.get(k), int | float) and not isinstance(resources.get(k), bool) and resources[k] > 0
+            for k in ("vcpus", "memory_mb", "pids")
+        ),
+        "harness_login_path": login.startswith("/") and os.path.normpath(login) == login and ":" not in login,
+    }
+    if bad := [name for name, ok in checks.items() if not ok]:
+        raise Refused("profile invalid: " + ",".join(bad))
+    return profile
+
+
+def run_from_cwd(work_root: Path, leaf: str) -> tuple[str, Path]:
+    """The run whose `leaf` directory is the current directory: exactly <work_root>/<uuid>/<leaf>, no symlinks."""
+    try:
+        cwd = Path(os.path.realpath(os.getcwd()))
+    except OSError:
+        raise Refused("current directory is gone") from None
+    base = cwd.parent
+    if cwd.name != leaf or base.parent != work_root:
+        raise Refused(f"current directory is not <work_root>/<run id>/{leaf}")
+    run_id = canonical_uuid(base.name)
+    marker = os.environ.get(RUN_MARKER)
+    if marker is not None and marker != run_id:
+        raise Refused(f"{RUN_MARKER} names another run")
+    return run_id, base
+
+
+def checked_dir(path: Path, *, required: bool) -> bool:
+    """True if `path` is a real directory reached without any symlink. A symlink is always refused.
+
+    presence-devctl owns the parent, so it could still swap the directory between this check and the mount. It is the
+    trusted controller; the worker cannot, because only the directory's contents are visible inside its container.
+    """
+    if os.path.realpath(path) != str(path):
+        raise Refused(f"{path.name} directory is a symlink")
+    if path.is_dir():
+        return True
+    if required or path.exists():
+        raise Refused(f"{path.name} directory is missing")
+    return False
+
+
+def session_path(value: str, session: Path, *, allow_root: bool) -> str:
+    """Map a host path inside this run's session directory to its path in the container."""
+    real = Path(os.path.realpath(value)) if value else Path("/")
+    if real == session and allow_root:
+        return "/session"
+    if session not in real.parents:
+        raise Refused("path argument is outside this run's session directory")
+    return f"/session/{real.relative_to(session).as_posix()}"
+
+
+def map_worker_args(args: list[str], base: Path, session: Path) -> list[str]:
+    """Rewrite the host paths the adapters pass: Claude Code's --settings and Prime's --session-dir."""
+    out: list[str] = []
+    pending = list(args)
+    expected_settings = base / "controller-settings.json"
+    while pending:
+        arg = pending.pop(0)
+        flag, has_value, value = arg.partition("=")
+        if flag not in ("--settings", "--session-dir"):
+            out.append(arg)
+            continue
+        if not has_value:
+            if not pending:
+                raise Refused(f"{flag} needs a value")
+            value = pending.pop(0)
+        if flag == "--settings":
+            real = Path(os.path.realpath(value)) if value else Path("/")
+            if real != expected_settings or Path(value).is_symlink():
+                raise Refused("--settings must point to this run's controller-settings.json")
+            mapped = CONTROLLER_SETTINGS_CONTAINER
+        else:
+            mapped = session_path(value, session, allow_root=True)
+        out += [f"{flag}={mapped}"] if has_value else [flag, mapped]
+    return out
+
+
+def program(command: list[str], allowed: frozenset[str]) -> list[str]:
+    if not command or command[0] not in allowed:
+        raise Refused("program not allowed; expected one of: " + ", ".join(sorted(allowed)))
+    return command
+
+
+def without_env_prefix(command: list[str]) -> list[str]:
+    """Drop the controller's `env -i NAME=value...` prefix (Controller._run_gates).
+
+    Its values describe the host (PATH, a host HOME), so none of them enter the container. Only this exact shape is
+    accepted: any other `env` option leaves `env` or the option as the program, which the allow list then refuses.
+    """
+    if command[:2] != ["env", "-i"]:
+        return command
+    rest = command[2:]
+    while rest and _ENV_ASSIGNMENT.fullmatch(rest[0]):
+        rest = rest[1:]
+    return rest
+
+
+def container(profile: dict[str, Any], role: str, run_id: str, user: str, *, model_api: bool) -> list[str]:
+    """The hardened `docker run` options every sandbox shares."""
+    resources = profile["resources"]
+    network = API_NETWORK if model_api else profile["network"]["docker_network"]
+    proxy = API_CONNECT_PROXY if model_api else profile["network"]["proxy"]
+    memory = f"{int(resources['memory_mb'])}m"
+    no_proxy = "localhost,127.0.0.1,10.88.1.1" if model_api else "localhost,127.0.0.1"
+    env = {
+        "HOME": f"/home/{user}",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TZ": "UTC",
+        "HTTP_PROXY": proxy,
+        "HTTPS_PROXY": proxy,
+        "NO_PROXY": no_proxy,
+        "http_proxy": proxy,
+        "https_proxy": proxy,
+        "no_proxy": no_proxy,
+        RUN_MARKER: run_id,
+    }
+    if model_api:
+        env |= {
+            "ANTHROPIC_BASE_URL": f"{API_PROXY}/anthropic",
+            "OPENAI_BASE_URL": f"{API_PROXY}/deepseek",
+            "GOOGLE_GEMINI_BASE_URL": f"{API_PROXY}/google",
+        }
+    return [
+        DOCKER,
+        "run",
+        "--rm",
+        "--init",
+        "--pull=never",  # the image is built on this host; its name must never be fetched from a public registry
+        "--runtime=runsc",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        f"--network={network}",
+        f"--cpus={resources['vcpus']}",
+        f"--memory={memory}",
+        f"--memory-swap={memory}",  # equal to --memory: no swap
+        f"--pids-limit={int(resources['pids'])}",
+        f"--user={user}",
+        "--workdir=/workspace",
+        f"--name=presence-sandbox-{role}-{run_id}",
+        f"--label={MANAGED_LABEL}",
+        f"--label={RUN_LABEL}={run_id}",
+        f"--label=presence.sandbox.role={role}",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=1g",
+        "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size=512m",
+        *(f"--env={name}={value}" for name, value in env.items()),
+    ]
+
+
+def ensure_firewall_loaded() -> None:
+    """Fail closed if the sandbox nftables table or its drop chains are missing after a reboot (review B5)."""
+    done = subprocess.run(  # noqa: S603 (fixed nftables table check, no shell)
+        [NFT, "list", "table", "inet", "presence_sandbox"],
+        env=CLIENT_ENV,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if (
+        done.returncode != 0
+        or "chain input" not in done.stdout
+        or "chain forward" not in done.stdout
+        or "drop" not in done.stdout
+    ):
+        raise Refused("sandbox firewall table inet presence_sandbox is missing or empty")
+
+
+def prepare_shared_tree(root: Path, *, skip_names: frozenset[str] = frozenset()) -> None:
+    """Symlink-safe (O_NOFOLLOW + fwalk + fchmod) group-permission repair for presence-dev (review N1/B2/M6)."""
+    if root.is_symlink() or os.path.realpath(root) != str(root) or not root.is_dir():
+        raise Refused(f"unsafe directory for permission repair: {root.name}")
+    root_str = str(root)
+    for dirpath, dirnames, filenames, dirfd in os.fwalk(root, follow_symlinks=False):
+        dir_st = os.fstat(dirfd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            continue
+        # Strip setuid/sticky bits and grant owner+group rwx + setgid so worker/gate/devctl share cleanly.
+        os.fchmod(dirfd, (stat.S_IMODE(dir_st.st_mode) & 0o0777) | 0o2770)
+        at_root = dirpath == root_str
+        kept: list[str] = []
+        for name in dirnames:
+            if at_root and name in skip_names:
+                continue
+            try:
+                child_st = os.lstat(name, dir_fd=dirfd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(child_st.st_mode) and not stat.S_ISLNK(child_st.st_mode):
+                kept.append(name)
+        dirnames[:] = kept
+        for name in filenames:
+            if at_root and name in skip_names:
+                continue
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+            except OSError:
+                continue  # refuses symlinks (ELOOP) and vanished entries without following
+            try:
+                file_st = os.fstat(fd)
+                if stat.S_ISREG(file_st.st_mode):
+                    # Strip setuid/setgid/sticky bits and grant group rw.
+                    os.fchmod(fd, (stat.S_IMODE(file_st.st_mode) & 0o0777) | 0o0660)
+            finally:
+                os.close(fd)
+
+
+def worker(
+    profile: dict[str, Any], work_root: Path, command: list[str], dry_run: bool, credential_class: str
+) -> tuple[str, list[str]]:
+    run_id, base = run_from_cwd(work_root, "workspace")
+    harness, *args = program(command, WORKER_PROGRAMS)
+    session = base / "session"
+    checked_dir(session, required=not dry_run)
+    claude_state = base / "claude-state"
+    if not dry_run:
+        if claude_state.is_symlink():
+            raise Refused("claude-state directory is a symlink")
+        claude_state.mkdir(mode=0o2770, exist_ok=True)
+        os.lchown(claude_state, WORKER_UID, DEV_GID)
+        prepare_shared_tree(base / "workspace", skip_names=frozenset({".git"}))
+        prepare_shared_tree(session)
+        prepare_shared_tree(claude_state)
+    elif claude_state.is_symlink():
+        raise Refused("claude-state directory is a symlink")
+    args = map_worker_args(args, base, session)
+    use_api_proxy = credential_class == "api"
+    user = profile["worker_user"]
+    argv = container(profile, "worker", run_id, user, model_api=use_api_proxy)
+    argv.append("--interactive")  # the adapters drive the harness over stdin
+    # Writable worker HOME + persistent claude-state (writable under gVisor and preserves --resume state, review B3).
+    argv += [
+        f"--tmpfs=/home/{user}:rw,nosuid,nodev,uid={WORKER_UID},gid={DEV_GID},mode=0700,size=1g",
+        f"--volume={claude_state}:/home/{user}/.claude:rw",
+        f"--volume={base}/workspace:/workspace:rw",
+        f"--volume={session}:/session:rw",
+    ]
+    # Keep worktree .git pointer and controller-settings.json read-only (outside /session, review B2/N2).
+    git_pointer = base / "workspace" / ".git"
+    if git_pointer.exists() and not git_pointer.is_symlink():
+        argv.append(f"--volume={git_pointer}:/workspace/.git:ro")
+    ctrl_settings = base / "controller-settings.json"
+    if ctrl_settings.is_symlink():
+        raise Refused("controller-settings.json is a symlink")
+    if ctrl_settings.exists():
+        argv.append(f"--volume={ctrl_settings}:{CONTROLLER_SETTINGS_CONTAINER}:ro")
+    # Subscription runs mount the harness login read-only on br-presence; API runs use br-presence-api with no login.
+    login = profile["harness_login_path"]
+    if not use_api_proxy and (dry_run or os.path.lexists(login)):
+        if not dry_run and not stat.S_ISREG(os.lstat(login).st_mode):
+            raise Refused("harness login is not a regular file")
+        argv.append(f"--volume={login}:{login}:ro")
+    return run_id, [*argv, profile["image"], harness, *args]
+
+
+def gate(profile: dict[str, Any], work_root: Path, command: list[str], dry_run: bool) -> tuple[str, list[str]]:
+    run_id, base = run_from_cwd(work_root, "verify")
+    command = program(without_env_prefix(command), GATE_PROGRAMS)
+    user = profile["gate_user"]
+    if not dry_run:
+        prepare_shared_tree(base / "verify", skip_names=frozenset({".git"}))
+    argv = container(profile, "gate", run_id, user, model_api=False)
+    # The clean worktree only: never the worker's session directory, never the harness login, never br-presence-api.
+    argv += [
+        f"--tmpfs=/home/{user}:rw,nosuid,nodev,uid={GATE_UID},gid={DEV_GID},mode=0700,size=2g",
+        f"--volume={base}/verify:/workspace:rw",
+    ]
+    git_pointer = base / "verify" / ".git"
+    if git_pointer.exists() and not git_pointer.is_symlink():
+        argv.append(f"--volume={git_pointer}:/workspace/.git:ro")
+    return run_id, [*argv, profile["image"], *command]
+
+
+def verify(
+    profile: dict[str, Any],
+    profile_path: Path,
+    work_root: Path,
+    run_id: str,
+    dry_run: bool,
+    credential_class: str,
+) -> list[str]:
+    use_api_proxy = credential_class == "api"
+    user = profile["worker_user"]
+    argv = container(profile, "verify", run_id, user, model_api=use_api_proxy)
+    argv += [
+        f"--tmpfs=/home/{user}:rw,nosuid,nodev,uid={WORKER_UID},gid={DEV_GID},mode=0700,size=256m",
+        f"--tmpfs=/home/{user}/.claude:rw,nosuid,nodev,uid={WORKER_UID},gid={DEV_GID},mode=0700,size=64m",
+        f"--volume={os.path.realpath(profile_path)}:{SANDBOX_PROFILE}:ro",
+    ]
+    for name in ("workspace", "session"):  # the session directory does not exist before a run's first start
+        path = work_root / run_id / name
+        if checked_dir(path, required=False):
+            argv.append(f"--volume={path}:/{name}:ro")
+    login = profile["harness_login_path"]
+    if not use_api_proxy and not dry_run and os.path.lexists(login):
+        if not stat.S_ISREG(os.lstat(login).st_mode):
+            raise Refused("harness login is not a regular file")
+        argv.append(f"--volume={login}:{login}:ro")
+    return [
+        *argv,
+        profile["image"],
+        "python3",
+        "-I",
+        "/opt/presence/verify-inside.py",
+        "--profile",
+        SANDBOX_PROFILE,
+        "--credential-class",
+        credential_class,
+    ]
+
+
+def lookup(run_id: str) -> list[str]:
+    return [DOCKER, "ps", "--all", "--quiet", f"--filter=label={MANAGED_LABEL}", f"--filter=label={RUN_LABEL}={run_id}"]
+
+
+def listing() -> list[str]:
+    # Include --all so created/exited containers are caught by revoke-login.sh and cleanup (review m2).
+    # Omit --quiet: Docker ignores a custom --format when both are set and prints container IDs instead of run IDs.
+    return [DOCKER, "ps", "--all", f"--filter=label={MANAGED_LABEL}", f'--format={{{{.Label "{RUN_LABEL}"}}}}']
+
+
+def active_containers() -> set[str]:
+    argv = [DOCKER, "ps", "--all", f"--filter=label={MANAGED_LABEL}", "--format={{.Names}}"]
+    return set(query(argv))
+
+
+def _check_leases_dir(leases_dir: Path, *, trusted: bool) -> None:
+    try:
+        info = leases_dir.lstat()
+    except OSError:
+        raise Refused("proxy leases directory is missing") from None
+    if not stat.S_ISDIR(info.st_mode) or os.path.realpath(leases_dir) != str(leases_dir):
+        raise Refused("proxy leases directory is not a real directory")
+    if trusted and (info.st_uid != 0 or info.st_mode & 0o022):
+        raise Refused("proxy leases directory permissions are unsafe")
+
+
+def allocate_lease(
+    leases_dir: Path,
+    *,
+    prefix: str,
+    run_id: str,
+    role: str,
+    credential_class: str,
+    active_fn: Callable[[], set[str]],
+    now: float | None = None,
+    trusted: bool = True,
+) -> str:
+    """Assign an unused static container IP and write its proxy lease atomically under lock (review B4/M7/N6)."""
+    _check_leases_dir(leases_dir, trusted=trusted)
+    ts = time.time() if now is None else now
+    lock_fd = os.open(leases_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        active = active_fn()
+        in_use: set[str] = set()
+        for path in leases_dir.glob("*.json"):
+            if path.is_symlink():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except _PROFILE_ERRORS:
+                data = None
+            container_name = data.get("container") if isinstance(data, dict) else None
+            created_at = data.get("created_at") if isinstance(data, dict) else None
+            if not isinstance(created_at, int | float):
+                try:
+                    created_at = path.stat().st_mtime
+                except OSError:
+                    created_at = 0.0
+            if isinstance(container_name, str) and container_name in active:
+                in_use.add(path.stem)
+            elif ts - float(created_at) <= LEASE_GRACE_SECONDS:
+                in_use.add(path.stem)
+            else:
+                path.unlink(missing_ok=True)
+
+        chosen = ""
+        for octet in range(2, 255):
+            candidate = f"{prefix}.{octet}"
+            if candidate not in in_use:
+                chosen = candidate
+                break
+        if not chosen:
+            raise Refused("no free sandbox IP addresses")
+
+        payload = {
+            "run_id": run_id,
+            "container": f"presence-sandbox-{role}-{run_id}",
+            "role": role,
+            "credential_class": credential_class,
+            "max_api_requests": DEFAULT_MAX_API_REQUESTS,
+            "created_at": ts,
+        }
+        tmp = leases_dir / f".{chosen}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.chmod(tmp, 0o644)  # parent directory is 0750 root:presence-proxy
+        os.replace(tmp, leases_dir / f"{chosen}.json")
+        return chosen
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def release_leases(leases_dir: Path, run_id: str) -> None:
+    """Remove every proxy lease owned by `run_id` after its containers are stopped."""
+    if not leases_dir.is_dir() or os.path.realpath(leases_dir) != str(leases_dir):
+        return
+    lock_fd = os.open(leases_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        for path in leases_dir.glob("*.json"):
+            if path.is_symlink():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except _PROFILE_ERRORS:
+                continue
+            if isinstance(data, dict) and data.get("run_id") == run_id:
+                path.unlink(missing_ok=True)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def with_ip(argv: list[str], ip: str) -> list[str]:
+    out = list(argv)
+    for idx, item in enumerate(out):
+        if item.startswith("--network="):
+            out.insert(idx + 1, f"--ip={ip}")
+            return out
+    raise Refused("missing --network flag")
+
+
+def query(argv: list[str]) -> list[str]:
+    done = subprocess.run(argv, env=CLIENT_ENV, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603
+    if done.returncode != 0:
+        raise Refused("docker query failed")  # unknown is not the same as none
+    return done.stdout.split()
+
+
+def repair_run_permissions(work_root: Path, run_id: str) -> None:
+    """After containers stop, make worker/gate-created files group-writable so devctl can scrub/delete (review B2/M6)."""
+    base = work_root / run_id
+    if not base.is_dir() or base.is_symlink() or os.path.realpath(base) != str(base):
+        return
+    for name in ("workspace", "session", "verify", "claude-state"):
+        target = base / name
+        if target.is_dir() and not target.is_symlink():
+            prepare_shared_tree(target, skip_names=frozenset({".git"}))
+
+
+def stop(run_id: str, work_root: Path = WORK_ROOT, leases_dir: Path = LEASES_DIR) -> int:
+    ids = query(lookup(run_id))
+    if ids:
+        # The result is judged by what is left: a --rm container can disappear on its own while this runs.
+        remove = [DOCKER, "rm", "--force", *ids]
+        subprocess.run(remove, env=CLIENT_ENV, capture_output=True, timeout=45, check=False)  # noqa: S603
+        if query(lookup(run_id)):
+            raise Refused("a container of this run is still present")
+    release_leases(leases_dir, run_id)
+    repair_run_permissions(work_root, run_id)
+    return 0
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise Refused(message)
+
+
+def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
+    """Split at the first `--`: the launcher's own options before it, the sandboxed command after it."""
+    cut = argv.index("--") if "--" in argv else len(argv)
+    own, command = argv[:cut], argv[cut + 1 :]
+    parser = Parser(prog="run-sandbox", allow_abbrev=False)
+    modes = parser.add_subparsers(dest="mode", required=True, parser_class=Parser)
+    for mode in ("worker", "gate", "verify", "stop", "list"):
+        sub = modes.add_parser(mode, allow_abbrev=False)
+        sub.add_argument("--dry-run", action="store_true", help="print the command as JSON and start nothing")
+        sub.add_argument("--profile", type=Path, help="with --dry-run only")
+        sub.add_argument("--work-root", type=Path, help="with --dry-run only")
+        if mode in ("worker", "verify"):
+            sub.add_argument(
+                "--credential-class",
+                choices=("subscription", "api"),
+                default="subscription",
+                help="subscription mounts the harness login (:ro) on br-presence; api uses br-presence-api",
+            )
+        if mode in ("verify", "stop"):
+            sub.add_argument("run_id")
+    args = parser.parse_args(own)
+    if not args.dry_run and (args.profile is not None or args.work_root is not None):
+        raise Refused("--profile and --work-root are allowed only with --dry-run")
+    if cut < len(argv) and args.mode not in ("worker", "gate"):
+        raise Refused(f"{args.mode} takes no command")
+    return args, command
+
+
+def main(argv: list[str]) -> int:
+    args, command = parse(argv)
+    dry_run: bool = args.dry_run
+    if not dry_run and os.geteuid() != 0:
+        raise Refused("must run as root (through sudo)")
+    profile_path: Path = args.profile or PROFILE
+    work_root = Path(os.path.realpath(args.work_root or WORK_ROOT))
+    if ":" in str(work_root):
+        raise Refused("work root contains ':'")
+    run_id: str | None = canonical_uuid(args.run_id) if args.mode in ("verify", "stop") else None
+    plan: dict[str, Any] = {}
+    if args.mode == "stop" and run_id is not None:
+        docker = lookup(run_id)
+        plan["then"] = [DOCKER, "rm", "--force", "<container ids>"]
+    elif args.mode == "list":
+        docker = listing()
+    else:
+        profile = load_profile(profile_path, trusted=not dry_run)
+        if not dry_run:
+            ensure_firewall_loaded()
+        if args.mode == "worker":
+            run_id, docker = worker(profile, work_root, command, dry_run, args.credential_class)
+        elif args.mode == "gate":
+            run_id, docker = gate(profile, work_root, command, dry_run)
+        else:
+            docker = verify(profile, profile_path, work_root, str(run_id), dry_run, args.credential_class)
+    if dry_run:
+        print(json.dumps({"mode": args.mode, "run_id": run_id, "argv": docker, **plan}, separators=(",", ":")))
+        return 0
+    if args.mode == "stop":
+        return stop(str(run_id), work_root=work_root)
+    if args.mode == "list":
+        for found in sorted(set(query(docker))):
+            print(canonical_uuid(found))
+        return 0
+    is_api_net = args.mode in ("worker", "verify") and args.credential_class == "api"
+    # Only `worker --credential-class api` is authorized to spend API keys on 10.88.1.1:3129; verify/gate never are.
+    lease_class = args.credential_class if args.mode == "worker" else args.mode
+    ip = allocate_lease(
+        LEASES_DIR,
+        prefix=API_SUBNET_PREFIX if is_api_net else DEFAULT_SUBNET_PREFIX,
+        run_id=str(run_id),
+        role=args.mode,
+        credential_class=lease_class,
+        active_fn=active_containers,
+    )
+    docker = with_ip(docker, ip)
+    os.execve(DOCKER, docker, CLIENT_ENV)  # noqa: S606 (no shell; replaces this process so signals and stdin pass)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refused as refused:
+        print(f"run-sandbox: refused: {refused}", file=sys.stderr)
+    except _RUN_ERRORS as failed:
+        print(f"run-sandbox: failed: {type(failed).__name__}", file=sys.stderr)
+    sys.exit(2)

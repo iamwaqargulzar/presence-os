@@ -239,17 +239,30 @@ class ProcessWorkerAdapter:
             raise RuntimeError("adapter already has a worker")  # one adapter instance per worker
         spec.session_dir.mkdir(parents=True, exist_ok=True)
         env = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ} | dict(spec.env) | {RUN_MARKER: spec.run_id}
-        proc = subprocess.Popen(  # noqa: S603 (pinned harness executable from settings, no shell)
-            [*self.command, *self.argv(spec, session_id, resume)],
-            cwd=spec.workspace,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,  # shortcut: stderr is dropped; keep a redacted copy once real runs need it
-            text=True,
-            start_new_session=True,  # its own process group, so stop_tree reaches every descendant
-        )
-        raw = (spec.session_dir / "events.jsonl").open("a", encoding="utf-8")
+        cmd = list(self.command)
+        # Tell run-sandbox whether to mount the subscription login or enable the API-key proxy (ADR-0042, ADR-0043).
+        if "--" in cmd and any(Path(part).name == "run-sandbox" for part in cmd) and "worker" in cmd:
+            cut = cmd.index("--")
+            cred_mode = "api" if spec.credential_class == CredentialClass.API else "subscription"
+            cmd = [*cmd[:cut], "--credential-class", cred_mode, *cmd[cut:]]
+        # Keep event log outside worker-writable session_dir and open with O_NOFOLLOW before spawning (review N2).
+        events_path = spec.session_dir.parent / "events.jsonl"
+        raw_fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
+        raw = os.fdopen(raw_fd, "a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(  # noqa: S603 (pinned harness executable from settings, no shell)
+                [*cmd, *self.argv(spec, session_id, resume)],
+                cwd=spec.workspace,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,  # shortcut: stderr is dropped; keep a redacted copy once real runs need it
+                text=True,
+                start_new_session=True,  # its own process group, so stop_tree reaches every descendant
+            )
+        except BaseException:
+            raw.close()
+            raise
         run = _Run(spec=spec, proc=proc, session_id=session_id, raw=raw)
         self.run = run
         threading.Thread(target=self._read, args=(run,), daemon=True).start()
@@ -309,24 +322,27 @@ def kill_run_processes(
         for target in _run_pids(run_id, pgid):
             try:
                 os.kill(target, sig)
-            except ProcessLookupError:
+            except ProcessLookupError, PermissionError:
                 pass
         if pgid is not None:
             try:
                 os.killpg(pgid, sig)
-            except ProcessLookupError:
+            except ProcessLookupError, PermissionError:
+                # Under sudo run-sandbox the child is root-owned (review N3); container stop terminates it.
                 pass
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             if proc is not None:
                 proc.poll()  # reap our direct child so it does not linger as a zombie
-            if not _alive(run_id, pgid):
+            if not _alive(run_id, pgid, proc=proc):
                 return True
             time.sleep(0.05)
-    return not _alive(run_id, pgid)
+    return not _alive(run_id, pgid, proc=proc)
 
 
-def _alive(run_id: str, pgid: int | None) -> bool:
+def _alive(run_id: str, pgid: int | None, proc: subprocess.Popen[str] | None = None) -> bool:
+    if proc is not None and proc.poll() is None:
+        return True
     return bool(_run_pids(run_id, pgid))
 
 
@@ -417,13 +433,16 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
 
     @staticmethod
     def settings_file(spec: RunSpec) -> Path:
-        path = spec.session_dir / "controller-settings.json"
+        # Place controller-settings.json outside worker-writable session_dir and open with O_NOFOLLOW (review N2).
+        path = spec.session_dir.parent / "controller-settings.json"
         settings: dict[str, Any] = {"disableAllHooks": True, "enableAllProjectMcpServers": False}
         if spec.harness_login:
             # The harness reads its own login; its file tools must not (E-087). '//' makes the path absolute in
             # Claude Code permission rules. Shell reads are not covered by these rules: ADR-0043 records that gap.
             settings["permissions"] = {"deny": [f"Read(/{spec.harness_login})", f"Edit(/{spec.harness_login})"]}
-        path.write_text(json.dumps(settings))
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(settings))
         return path
 
     def opening(self, spec: RunSpec) -> list[dict[str, Any]]:

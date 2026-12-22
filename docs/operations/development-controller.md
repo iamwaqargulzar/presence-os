@@ -1,6 +1,6 @@
 # Development Controller Runbook
 
-> R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
+> R0-011 / R0-012, 2026-12-22. Decisions: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md), [ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md), [ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md), [ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md). Code: `apps/core/presence_core/devctl/`, `infra/devsandbox/`.
 
 The development controller turns one task contract into one verified candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
 
@@ -8,7 +8,7 @@ The development controller turns one task contract into one verified candidate b
 1. Check the pinned harness versions in `apps/core/presence_core/ai/registry_seed.json` against the Worker VM: `claude --version` and `prime-agent --version`. A mismatch makes the startup handshake refuse the run (on 2026-12-02 the seed pins Claude Code 2.1.331 while 2.1.332 is installed on the development machine). Change the seed, not the check.
 2. For Prime, start `prime-agent --mode rpc` once by hand and compare its first lines with [prime-worker-adapter.md](../ai/prime-worker-adapter.md#implementation-status-r0-011-2026-12-02).
 3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
-4. The Worker VM has no production secrets and no management-LAN access (R0-009). Gates run without a sandbox until R0-012.
+4. The Worker VM has no production secrets and no management-LAN access (R0-009). Apply [dev-sandbox.md](../runbooks/dev-sandbox.md) (`infra/devsandbox/install.sh`) so every worker and gate runs inside a verified `runsc` container (`dev-worker@1`, gate policy `r0-default@2`).
 
 ## Commands
 All commands are `uv run python apps/core/manage.py devctl <action>`.
@@ -23,6 +23,7 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
+| `cleanup` | Recovers expired leases, stops orphaned processes and containers (`run-sandbox list`/`stop`), cleans finished worktrees, and prunes run artifacts past their 90-day `retain_until` retention window. |
 
 The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
 
@@ -45,4 +46,7 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
 
 ## What the controller records
-Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log (redacted) under the run's artifact folder, and the candidate branch and commit.
+Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log and scrubbed session artifacts under the run's artifact folder (90-day retention), `sandbox-evidence.json`, `provenance.json` (`contracts/schemas/run-provenance.schema.json`, hash audited as `devctl.provenance_written`), and the candidate branch and commit.
+
+## Release verification note (PR #10 finding N2)
+The PostgreSQL trigger on `DevelopmentRun` checks only the **shape** of `result.gates` when entering `MERGE_CANDIDATE`, not where those exit codes came from: a compromised runtime database role could still walk valid state transitions with a forged `result` payload. Therefore `MERGE_CANDIDATE` is never sufficient release evidence on its own—`R0-010` and the Release Controller **must re-run the gate policy independently on the candidate commit** (and CI on the pull request must pass) before merging or promoting.

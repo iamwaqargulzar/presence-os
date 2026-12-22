@@ -18,9 +18,22 @@ class GitError(Exception):
     pass
 
 
+# Disable hooks, fsmonitor, custom ssh and smudge/clean filters so a worker cannot hijack host git (review B2).
+SAFE_GIT_FLAGS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "filter.lfs.process=false",
+)
+
+
 def run(cwd: Path, *args: str, stdin: bytes | None = None, env: Mapping[str, str] | None = None) -> bytes:
     done = subprocess.run(  # noqa: S603 (fixed git argv, no shell)
-        ["git", *args],  # noqa: S607 (git from PATH, like every gate)
+        ["git", *SAFE_GIT_FLAGS, *args],  # noqa: S607 (git from PATH, like every gate)
         cwd=cwd,
         input=stdin,
         capture_output=True,
@@ -84,15 +97,20 @@ def _stage(workspace: Path) -> None:
     run(workspace, "add", "--all")
 
 
+def _nul_paths(raw: bytes) -> list[str]:
+    """Decode `-z` NUL-delimited git paths so non-ASCII filenames are never quoted (review M2)."""
+    return [item.decode("utf-8", errors="surrogateescape") for item in raw.split(b"\0") if item]
+
+
 def changed_files(workspace: Path, base: str = "HEAD") -> list[str]:
     _stage(workspace)
-    return run(workspace, "diff", "--cached", "--name-only", "--no-renames", base).decode().split()
+    return _nul_paths(run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", base))
 
 
 def worker_diff(workspace: Path, start_commit: str) -> tuple[bytes, list[str]]:
     """The worker's whole change against the pinned commit, including anything it committed itself."""
     _stage(workspace)
-    files = run(workspace, "diff", "--cached", "--name-only", "--no-renames", start_commit).decode().split()
+    files = _nul_paths(run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", start_commit))
     return run(workspace, "diff", "--cached", "--binary", "--no-renames", start_commit), files
 
 

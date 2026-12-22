@@ -73,6 +73,10 @@ Generated 2026-12-22 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0038-audit-and-trace-correlation.md`](../docs/adrs/ADR-0038-audit-and-trace-correlation.md) — ADR-0038 — Audit Schema, Redaction and Trace Correlation
 - [`docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`](../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) — ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
 - [`docs/adrs/ADR-0040-in-repo-development-controller.md`](../docs/adrs/ADR-0040-in-repo-development-controller.md) — ADR-0040 — In-Repo Deterministic Development Controller
+- [`docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md`](../docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md) — ADR-0041 — Separate Sandbox Unix Accounts and Root Launcher
+- [`docs/adrs/ADR-0042-egress-proxy-api-key-injection.md`](../docs/adrs/ADR-0042-egress-proxy-api-key-injection.md) — ADR-0042 — Egress Proxy API-Key Injection for Development Sandboxes
+- [`docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`](../docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md) — ADR-0043 — Harness Subscription Login Isolation and Residual Risk
+- [`docs/adrs/ADR-0044-in-house-egress-proxy.md`](../docs/adrs/ADR-0044-in-house-egress-proxy.md) — ADR-0044 — In-House Egress Allow-List and API-Key Proxy
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
 ## ai
@@ -158,6 +162,7 @@ Generated 2026-12-22 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/handoff/log/2026-12-02-r0-011-development-controller.md`](../docs/handoff/log/2026-12-02-r0-011-development-controller.md) — Session Handoff — 2026-12-02 — R0-011 development controller
 - [`docs/handoff/log/2026-12-02-r0-overnight-coordination.md`](../docs/handoff/log/2026-12-02-r0-overnight-coordination.md) — Session Handoff — 2026-12-02 — R0 overnight coordination
 - [`docs/handoff/log/2026-12-08-r0-012-partial.md`](../docs/handoff/log/2026-12-08-r0-012-partial.md) — Session Handoff — 2026-12-08 — R0-012 partial (usage limit)
+- [`docs/handoff/log/2026-12-22-r0-012-complete.md`](../docs/handoff/log/2026-12-22-r0-012-complete.md) — Session Handoff — 2026-12-22 — R0-012 sandbox & supply-chain implementation ready for draft PR
 
 ## infrastructure
 - [`docs/infrastructure/backup-disaster-recovery.md`](../docs/infrastructure/backup-disaster-recovery.md) — Backup, Disaster Recovery, RPO/RTO
@@ -202,6 +207,7 @@ Generated 2026-12-22 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/runbooks/backup-restore-drill.md`](../docs/runbooks/backup-restore-drill.md) — Runbook — Backup Restore Drill
 - [`docs/runbooks/connector-api-change.md`](../docs/runbooks/connector-api-change.md) — Runbook — External API / Connector Change
 - [`docs/runbooks/custom-domain-onboarding.md`](../docs/runbooks/custom-domain-onboarding.md) — Runbook — Custom Domain Onboarding
+- [`docs/runbooks/dev-sandbox.md`](../docs/runbooks/dev-sandbox.md) — Development Sandbox Runbook (Worker VM)
 - [`docs/runbooks/developer-bootstrap.md`](../docs/runbooks/developer-bootstrap.md) — Developer Bootstrap
 - [`docs/runbooks/infrastructure-baseline.md`](../docs/runbooks/infrastructure-baseline.md) — Runbook — Infrastructure Baseline (R0-009)
 - [`docs/runbooks/model-harness-qualification.md`](../docs/runbooks/model-harness-qualification.md) — Runbook — Model/Harness Qualification

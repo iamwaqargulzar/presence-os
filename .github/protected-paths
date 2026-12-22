@@ -1,28 +1,43 @@
-# Protected paths (R0-002, E-030, E-031). A pull request that changes any of these fails CI
+# Protected paths (R0-002, E-030, E-031, R0-012). A pull request that changes any of these fails CI
 # until the owner reviews it and adds the label 'owner-approved-protected-change'.
 # A worker must never add that label. Patterns use fnmatch: '*' also matches '/'.
 .github/*
+.githooks/*
+.dockerignore
 Makefile
+GNUmakefile
+makefile
 compose.yaml
 tools/ci_run.py
+tools/supply_chain_check.py
 tools/gate_selftest.sh
 tools/tests/*
 specs/*
 contracts/tests/*
+infra/devsandbox/*
+infra/tests/*
+apps/core/presence_core/devctl/*
+apps/core/presence_core/settings.py
 AGENTS.md
 CLAUDE.md
-.gitleaksignore
-# Harness settings and gate configuration a worker could use to steer the next session or weaken the gates
-# (moved here from the controller's own list in R0-012).
+*/CLAUDE.md
 .claude/*
+*/.claude/*
 .mcp.json
+.gitleaksignore
+.python-version
 pyproject.toml
 uv.lock
+uv.toml
 .pre-commit-config.yaml
+.npmrc
+*/.npmrc
+pnpm-workspace.yaml
+*/pnpm-workspace.yaml
+.pnpmfile.cjs
+*/.pnpmfile.cjs
 apps/web/package.json
 apps/web/pnpm-lock.yaml
 apps/web/tsconfig*.json
 apps/web/biome.json
 apps/web/eslint.config.*
-# Sandbox profiles and gate policies (R0-012): a run pins them by revision.
-infra/devsandbox/*

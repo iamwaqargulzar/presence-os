@@ -97,6 +97,7 @@ class Config:
     sandbox_stop: Sequence[str] = ()  # + run id; stops the run's container (a killed `docker run` leaves it running)
     sandbox_list: Sequence[str] = ()  # prints the run id of each live sandbox, one per line
     gate_run_as: Sequence[str] = ()  # prefix that runs a gate command as the gate user, in its own sandbox
+    artifact_retention_days: int = RETENTION_DAYS  # from the sandbox profile (review m3)
 
     @classmethod
     def from_settings(cls) -> Config:
@@ -117,6 +118,7 @@ class Config:
             sandbox_stop=c.get("sandbox_stop", ()),
             sandbox_list=c.get("sandbox_list", ()),
             gate_run_as=c.get("gate_run_as", ()),
+            artifact_retention_days=int(profile["artifact_retention_days"]) if profile else RETENTION_DAYS,
         )
 
 
@@ -348,6 +350,39 @@ def controller_llm_alert(run: DevelopmentRun, model_calls: int) -> bool:
     return True
 
 
+def _run_interruptible(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    on_timeout: Callable[[], object] | None = None,
+) -> tuple[int, bytes, bytes]:
+    """Run a child with a timeout even when it is root-owned (`sudo`) and `proc.kill()` raises PermissionError."""
+    proc = subprocess.Popen(  # noqa: S603 (caller supplies fixed argv, no shell)
+        list(argv),
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if on_timeout is not None:
+            on_timeout()
+        try:
+            proc.kill()
+        except ProcessLookupError, PermissionError:
+            pass
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return proc.returncode, stdout, stderr
+
+
 class Controller:
     """Implements presence_core.ai.interfaces.DevelopmentController. One instance per controller process."""
 
@@ -513,6 +548,8 @@ class Controller:
         workspace, session, _ = self._paths(run)
         contract = git.show(self.config.repo, run.start_commit, run.spec_path) or b""
         env = dict(self.config.worker_env)
+        cmd = self.config.harness_commands.get(run.pins["harness"], ())
+        in_container = any(Path(part).name == "run-sandbox" for part in cmd)
         return RunSpec(
             run_id=str(run.id),
             task_contract=contract.decode(),
@@ -526,6 +563,8 @@ class Controller:
             env=env,
             limits=Limits(**run.limits),
             harness_login=self.config.harness_login,
+            container_workspace="/workspace" if in_container else None,
+            container_session_dir="/session" if in_container else None,
         )
 
     def launch_worker(self, run: DevelopmentRun) -> None:
@@ -556,8 +595,13 @@ class Controller:
             else:
                 session = adapter.start(spec)
         except HandshakeError as e:
+            sandbox_stopped = self._stop_sandbox(run)
+            tree_stopped = adapter.stop_tree() if adapter.run is not None else True
             self._event(run, [(EventType.WORKER_FAILED, "parent", {"handshake": list(e.mismatches)})])
-            self._move(run, State.WORKER_FAILED, f"handshake:{e}"[:200])
+            if not (sandbox_stopped and tree_stopped):
+                self._move(run, State.ORPHANED, f"handshake:{e};tree_survived"[:200], process_group_id=None)
+            else:
+                self._move(run, State.WORKER_FAILED, f"handshake:{e}"[:200], process_group_id=None)
             return
         self.workers[run.id] = adapter
         self._move(
@@ -567,7 +611,7 @@ class Controller:
             process_group_id=adapter.pgid,
             worker_host=self.host,
             worker_started_at=timezone.now(),
-            artifact_ref=str(spec.session_dir / "events.jsonl"),
+            artifact_ref=str(spec.session_dir.parent / "events.jsonl"),
         )
 
     def verify_sandbox(self, run: DevelopmentRun, spec: RunSpec) -> str | None:
@@ -588,17 +632,46 @@ class Controller:
             return "credentials:" + ",".join(findings[:3])
         if not self.config.sandbox_verify:
             return None if self.config.allow_unsandboxed else "no_verify_command"
+        cred_mode = "api" if spec.credential_class == CredentialClass.API else "subscription"
+        verify_cmd = [*self.config.sandbox_verify, "--credential-class", cred_mode, str(run.id)]
         try:
-            done = subprocess.run(  # noqa: S603 (operator-installed launcher from settings, no shell)
-                [*self.config.sandbox_verify, str(run.id)], capture_output=True, timeout=300, check=False
+            returncode, stdout, _stderr = _run_interruptible(
+                verify_cmd, timeout=300, on_timeout=lambda: self._stop_sandbox(run)
             )
         except (OSError, subprocess.TimeoutExpired) as e:
             return f"verify:{type(e).__name__}"
         evidence = self.config.work_root / str(run.id) / "sandbox-evidence.json"
         evidence.parent.mkdir(parents=True, exist_ok=True)
-        text, _ = redact(done.stdout.decode(errors="replace"))
+        text, _ = redact(stdout.decode(errors="replace"))
         evidence.write_text(text)
-        return None if done.returncode == 0 else f"verify_exit:{done.returncode}"
+        if returncode != 0:
+            return f"verify_exit:{returncode}"
+        # Validate the full evidence JSON contract instead of trusting exit code 0 alone (review M3).
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return "bad_evidence:json"
+        checks = parsed.get("checks") if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict) or parsed.get("ok") is not True or not isinstance(checks, dict) or not checks:
+            return "bad_evidence:contract"
+        if parsed.get("credential_class") != cred_mode:
+            return "bad_evidence:credential_class"
+        required_checks = {
+            "credential_sweep",
+            "gate_home_isolated",
+            "read_only_root",
+            "no_runtime_sockets",
+            "not_root",
+            "proxy_configured",
+            "egress_denied:example.com",
+        }
+        if cred_mode != "api":
+            required_checks.add("api_proxy_blocked")
+        if not required_checks.issubset(checks):
+            return "bad_evidence:missing_checks"
+        if not all(isinstance(v, dict) and v.get("ok") is True for v in checks.values()):
+            return "bad_evidence:check_failed"
+        return None
 
     def monitor_worker(self, run: DevelopmentRun) -> None:
         adapter = self.workers.get(run.id)
@@ -624,25 +697,54 @@ class Controller:
         elif status in (WorkerStatus.FAILED, WorkerStatus.STOPPED):
             self._finish_worker(run, adapter, State.WORKER_FAILED, adapter._require().reason or "failed")
 
+    def _prior_totals(self, run: DevelopmentRun) -> dict[str, Any]:
+        """Cumulative worker consumption from earlier attempts/resumes of this run (review B7)."""
+        totals: dict[str, Any] = {
+            "wall_seconds": Decimal(0),
+            "model_calls": 0,
+            "tokens": 0,
+            "retries": 0,
+            "tool_calls": 0,
+            "usd": Decimal(0),
+        }
+        for rec in UsageRecord.objects.filter(run=run, actor_class__in=("worker_parent", "worker_child")):
+            u = rec.usage or {}
+            m = rec.measures or {}
+            totals["model_calls"] += int((u.get("model_calls") or {}).get("value") or 0)
+            totals["tokens"] += int((u.get("input_tokens") or {}).get("value") or 0) + int(
+                (u.get("output_tokens") or {}).get("value") or 0
+            )
+            totals["tool_calls"] += int((u.get("tool_calls") or {}).get("value") or 0)
+            totals["retries"] += int((m.get("retries") or {}).get("value") or 0)
+            if (usd := (u.get("cost_usd") or {}).get("value")) is not None:
+                totals["usd"] += Decimal(str(usd))
+            if (wall := (m.get("wall_seconds") or {}).get("value")) is not None:
+                totals["wall_seconds"] += Decimal(str(wall))
+        return totals
+
     def _over_limit(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, limits: Limits) -> str | None:
+        prior = self._prior_totals(run)
         started = run.worker_started_at or timezone.now()
-        if (timezone.now() - started).total_seconds() > limits.wall_seconds:
+        elapsed = Decimal(str(max((timezone.now() - started).total_seconds(), 0.0)))
+        if prior["wall_seconds"] + elapsed > Decimal(str(limits.wall_seconds)):
             return "wall_seconds"
         usage = adapter._require().usage.values()
         children = [u for actor, u in adapter._require().usage.items() if actor != "parent"]
         checks = {
-            "model_calls": sum(u.model_calls for u in usage) > limits.model_calls,
-            "tokens": sum(u.input_tokens + u.output_tokens for u in usage) > limits.tokens,
+            "model_calls": prior["model_calls"] + sum(u.model_calls for u in usage) > limits.model_calls,
+            "tokens": prior["tokens"] + sum(u.input_tokens + u.output_tokens for u in usage) > limits.tokens,
             "children": len(children) > limits.children,
             "child_depth": any(u.depth > limits.child_depth for u in children),
-            "retries": sum(u.retries for u in usage) > limits.retries,
-            "tool_calls": sum(u.tool_calls for u in usage) > limits.tool_calls,
-            "usd": sum((u.cost_usd or Decimal(0) for u in usage), Decimal(0)) > Decimal(limits.usd),
+            "retries": prior["retries"] + sum(u.retries for u in usage) > limits.retries,
+            "tool_calls": prior["tool_calls"] + sum(u.tool_calls for u in usage) > limits.tool_calls,
+            "usd": prior["usd"] + sum((u.cost_usd or Decimal(0) for u in usage), Decimal(0)) > Decimal(limits.usd),
         }
         return next((name for name, hit in checks.items() if hit), None)
 
     def _finish_worker(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, new: State, reason: str) -> None:
-        stopped = adapter.stop_tree() & self._stop_sandbox(run)
+        # Stop the sandbox container FIRST so sudo run-sandbox exits cleanly before reaping (review N3).
+        sandbox_stopped = self._stop_sandbox(run)
+        stopped = adapter.stop_tree() and sandbox_stopped
         self.workers.pop(run.id, None)
         self._event(run, list((e.type, e.actor, dict(e.data)) for e in adapter.stream_events()))
         if new == State.VERIFYING and (over := self._over_limit(run, adapter, Limits(**run.limits))):
@@ -667,6 +769,9 @@ class Controller:
         if not stopped:
             logger.error("stop_tree_incomplete", extra={"fields": {"run": str(run.id)}})
             reason = f"{reason};tree_survived"
+            # Never advance to VERIFYING while processes or containers may still mutate workspace (review B6).
+            if new == State.VERIFYING:
+                new = State.ORPHANED
         self._move(run, new, reason[:200], process_group_id=None)
 
     def _stop_sandbox(self, run: DevelopmentRun) -> bool:
@@ -711,7 +816,14 @@ class Controller:
         env = {k: os.environ[k] for k in GATE_ENV if k in os.environ} | {"HOME": gate_home.name}
         started = time.monotonic()
         with gate_home:
-            self._run_gates(policy, verify, env, result, self.config.gate_run_as)
+            self._run_gates(
+                policy,
+                verify,
+                env,
+                result,
+                self.config.gate_run_as,
+                on_command_done=lambda: self._stop_sandbox(run),
+            )
         with transaction.atomic():
             UsageRecord.objects.create(
                 run=run,
@@ -735,26 +847,36 @@ class Controller:
         env: Mapping[str, str],
         result: dict[str, Any],
         run_as: Sequence[str] = (),
+        on_command_done: Callable[[], object] | None = None,
     ) -> None:
         # `env -i` carries the scrubbed environment across the run-as prefix (sudo resets it).
         prefix = [*run_as, "env", "-i", *(f"{k}={v}" for k, v in env.items())] if run_as else []
         for command in policy.commands:
             t0 = time.monotonic()
+            stopped_on_timeout = False
+
+            def _stop_once() -> None:
+                nonlocal stopped_on_timeout
+                if not stopped_on_timeout and on_command_done is not None:
+                    stopped_on_timeout = True
+                    on_command_done()
+
             try:
-                done = subprocess.run(  # noqa: S603 (gate commands come from controller settings, not the worker)
+                code_int, stdout, stderr = _run_interruptible(
                     [*prefix, *command],
                     cwd=verify,
                     env=env,
-                    capture_output=True,
                     timeout=policy.timeout_seconds,
-                    check=False,
+                    on_timeout=_stop_once,
                 )
-                code: int | None = done.returncode
-                tail, _ = redact(
-                    done.stdout.decode(errors="replace")[-2000:] + done.stderr.decode(errors="replace")[-2000:]
-                )
+                code: int | None = code_int
+                tail, _ = redact(stdout.decode(errors="replace")[-2000:] + stderr.decode(errors="replace")[-2000:])
             except subprocess.TimeoutExpired:
                 code, tail = None, "timeout"
+            finally:
+                # Always stop any lingering gate sandbox container and repair permissions on verify/ (review N3/B2).
+                if not stopped_on_timeout and on_command_done is not None:
+                    on_command_done()
             result["gates"].append(
                 {"command": list(command), "exit_code": code, "seconds": round(time.monotonic() - t0, 3), "tail": tail}
             )
@@ -801,7 +923,8 @@ class Controller:
         if run.worker_host and run.worker_host != self.host:
             self._move(run, State.ORPHANED, f"worker_on:{run.worker_host}")  # cannot reach it; operator decides
             return State.ORPHANED
-        stopped = kill_run_processes(str(run.id), run.process_group_id) & self._stop_sandbox(run)
+        sandbox_stopped = self._stop_sandbox(run)
+        stopped = kill_run_processes(str(run.id), run.process_group_id) and sandbox_stopped
         self._move(
             run,
             State.ORPHANED,
@@ -818,12 +941,12 @@ class Controller:
         run = DevelopmentRun.objects.get(id=run_id)
         if not TRANSITIONS[State(run.state)]:
             return
+        self._stop_sandbox(run)
         adapter = self.workers.pop(run.id, None)
         if adapter is not None:
             adapter.stop_tree()
         elif run.process_group_id and run.worker_host == self.host:
             kill_run_processes(str(run.id), run.process_group_id)
-        self._stop_sandbox(run)
         self._move(run, State.CANCELLED, "cancel_requested", process_group_id=None)
         self._cleanup(run)
 
@@ -860,12 +983,20 @@ class Controller:
         base = self.config.work_root / str(run.id)
         workspace, session, _ = self._paths(run)
         redactions = sandbox.scrub_artifacts(session, redact)
+        claude_state = base / "claude-state"
+        if claude_state.is_dir() and not claude_state.is_symlink():
+            for k, v in sandbox.scrub_artifacts(claude_state, redact).items():
+                redactions[f"claude-state/{k}"] = v
         diff_sha = None
         if workspace.exists():
             try:
                 diff, _ = git.worker_diff(workspace, run.start_commit)
-                (base / "changes.diff").write_bytes(diff)
                 diff_sha = hashlib.sha256(diff).hexdigest()
+                # Redact persisted diff artifact before long-term storage (review M6); diff_sha records raw hash.
+                clean_diff, diff_hits = redact(diff.decode("utf-8", errors="replace"))
+                if diff_hits:
+                    redactions["changes.diff"] = diff_hits
+                (base / "changes.diff").write_text(clean_diff, encoding="utf-8")
             except git.GitError:
                 logger.warning("provenance_diff_failed", extra={"fields": {"run": str(run.id)}})
         now = timezone.now()
@@ -893,7 +1024,7 @@ class Controller:
             "candidate": run.result.get("candidate"),
             "sandbox_evidence": str(evidence) if evidence.exists() else None,
             "written_at": now.isoformat(),
-            "retain_until": (now + timedelta(days=RETENTION_DAYS)).isoformat(),
+            "retain_until": (now + timedelta(days=self.config.artifact_retention_days)).isoformat(),
         }
         base.mkdir(parents=True, exist_ok=True)
         path = base / "provenance.json"
@@ -913,7 +1044,7 @@ class Controller:
     def cleanup_orphans(self) -> dict[str, int]:
         """Find and stop what no live run owns (R0-012): lost controllers, stray processes and sandboxes,
         worktrees of finished runs, and session artifacts past retention. Safe to run at any time."""
-        counts = {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 0}
+        counts = {"recovered": 0, "processes": 0, "sandboxes": 0, "worktrees": 0, "expired": 0, "errors": 0}
         now = timezone.now()
         for run in DevelopmentRun.objects.filter(state__in=(State.LEASED, State.WORKSPACE_READY, State.WORKER_RUNNING)):
             lease = TaskLease.objects.filter(run=run, released_at__isnull=True).first()
@@ -922,46 +1053,68 @@ class Controller:
                 counts["recovered"] += 1
         busy = {str(i) for i in DevelopmentRun.objects.filter(state__in=LEASED_STATES).values_list("id", flat=True)}
         for run_id in marked_runs() - busy:
-            kill_run_processes(run_id, None)  # a marked process whose run is finished, gone or unknown
-            counts["processes"] += 1
+            if kill_run_processes(run_id, None):  # a marked process whose run is finished, gone or unknown
+                counts["processes"] += 1
+            else:
+                counts["errors"] += 1
         if self.config.sandbox_list:
             listed = subprocess.run(  # noqa: S603 (operator-installed launcher from settings, no shell)
                 list(self.config.sandbox_list), capture_output=True, timeout=60, check=False
             )
-            for run_id in set(listed.stdout.decode().split()) - busy:
-                if self.config.sandbox_stop:
-                    subprocess.run([*self.config.sandbox_stop, run_id], capture_output=True, timeout=60, check=False)  # noqa: S603
-                    counts["sandboxes"] += 1
+            if listed.returncode != 0:
+                counts["errors"] += 1
+                logger.warning("sandbox_list_failed", extra={"fields": {"exit_code": listed.returncode}})
+            else:
+                for run_id in set(listed.stdout.decode().split()) - busy:
+                    if self.config.sandbox_stop:
+                        stopped = subprocess.run(  # noqa: S603
+                            [*self.config.sandbox_stop, run_id], capture_output=True, timeout=60, check=False
+                        )
+                        if stopped.returncode == 0:
+                            counts["sandboxes"] += 1
+                        else:
+                            counts["errors"] += 1
         if self.config.work_root.exists():
             runs = {str(r.id): r for r in DevelopmentRun.objects.all()}
             for base in self.config.work_root.iterdir():
-                run = runs.get(base.name)
-                finished = run is None or run.state == State.MERGE_CANDIDATE or not TRANSITIONS[State(run.state)]
+                found = runs.get(base.name)
+                finished = found is None or found.state == State.MERGE_CANDIDATE or not TRANSITIONS[State(found.state)]
                 if not finished:
                     continue  # still running or resumable: its workspace holds the session's work
                 if any((base / p).exists() for p in ("workspace", "verify")):
-                    counts["worktrees"] += 1
-                    if run is not None:
-                        self._cleanup(run)  # also writes the provenance record a crashed controller missed
+                    if found is not None:
+                        self._cleanup(found)  # also writes the provenance record a crashed controller missed
+                        counts["worktrees"] += 1
                     else:
+                        removed_any = False
                         for path in (base / "workspace", base / "verify"):
+                            if not path.exists():
+                                continue
                             try:
                                 git.remove_worktree(self.config.repo, path)
+                                removed_any = True
                             except git.GitError:
+                                counts["errors"] += 1
                                 logger.warning("worktree_cleanup_failed", extra={"fields": {"path": str(path)}})
+                        if removed_any:
+                            counts["worktrees"] += 1
                 if self._expired(base, now):
-                    shutil.rmtree(base, ignore_errors=True)
-                    counts["expired"] += 1
+                    try:
+                        shutil.rmtree(base)
+                        counts["expired"] += 1
+                    except OSError:
+                        counts["errors"] += 1
+                        logger.warning("expired_cleanup_failed", extra={"fields": {"path": str(base)}})
         git.run(self.config.repo, "worktree", "prune")
-        orphans = sum(counts.values())
+        orphans = sum(v for k, v in counts.items() if k != "errors")
         logger.info("orphan_cleanup", extra={"fields": {**counts, "orphans": orphans}})
         return counts
 
     @staticmethod
-    def _expired(base: Path, now: Any) -> bool:
+    def _expired(base: Path, now: datetime) -> bool:
         try:
             record = json.loads((base / "provenance.json").read_text())
-            return datetime.fromisoformat(record["retain_until"]) < now
+            return bool(datetime.fromisoformat(record["retain_until"]) < now)
         except OSError, ValueError, KeyError, TypeError:
             return False  # no readable record: keep it; the operator decides
 

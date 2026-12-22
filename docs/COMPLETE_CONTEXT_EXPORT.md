@@ -324,6 +324,14 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-22 — R0-012 autonomous development sandbox and supply-chain controls
+
+- Versioned sandbox profile (`infra/devsandbox/profiles/dev-worker.v1.json`), gate policies (`r0-default.v1.json`, `r0-default.v2.json`), and contract schemas (`sandbox-profile`, `gate-policy`, `run-provenance`); `development-run.schema.json` references provenance and pinned profile/policy revisions.
+- `presence_core.devctl`: mandatory pre-launch sandbox verification (`verify_sandbox`, `devctl/sandbox.py` credential sweep and session artifact scrubbing), tool-call and USD cost limits re-checked at `VERIFYING`, pinned gate-policy revisions, `foreign_licence_notice` deterministic review check, per-run `provenance.json` + `devctl.provenance_written` audit event, `cleanup_orphans` / `manage.py devctl cleanup`, sandboxed container handshake paths (`/workspace`, `/session`), and strict separation between `--credential-class subscription` and `--credential-class api`.
+- Supply-chain gate `tools/supply_chain_check.py` (`make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` GPL seed, protected `infra/devsandbox/license-reviews.json`): checks `uv.lock` and `pnpm-lock.yaml` registries/hashes, ADR-0033 license policy, npm install scripts, and `@sha256:` container image pinning.
+- Host sandbox stack under `infra/devsandbox/` with offline tests in `infra/tests/test_devsandbox.py`: root launcher `run-sandbox` (`worker`, `gate`, `verify`, `stop`, `list`, `--dry-run`, static IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair), in-container `verify-inside.py`, in-house dual-listener `proxy.py` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list and `10.88.1.1:3129` API-key reverse proxy on separate bridge `br-presence-api` for Anthropic, DeepSeek, and Google/Gemini), `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`) and `revoke-login.sh`.
+- Proposed ADRs `ADR-0041` to `ADR-0044`, runbook `docs/runbooks/dev-sandbox.md`, and PR #10 finding N2 documented in `docs/operations/development-controller.md`.
+
 ## 2026-12-22 — Security patch: Django 6.1.4
 
 - Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.
@@ -2651,6 +2659,216 @@ None.
 
 ---
 
+# FILE: `docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md`
+
+# ADR-0041 — Separate Sandbox Unix Accounts and Root Launcher
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+In R0-011, development workers and independent gate runs executed under the same Unix user as `presence_core.devctl` (`ADR-0040`), with the Worker VM itself as the only boundary. R0-012 (`ADR-0033` section 3) requires running each worker and gate command in an isolated, non-root gVisor (`runsc`) container with a read-only root filesystem, no Docker socket exposure (`E-038`), and strict separation between controller state, worker execution, gate verification, and outbound proxy credentials.
+
+Giving `presence-devctl` direct membership in the `docker` group is equivalent to host root (`E-038`): any bug or compromise in the controller process would allow mounting `/` or reading `/etc/presence/proxy/keys`.
+
+## Decision
+1. **Four dedicated Unix accounts plus one shared group (`infra/devsandbox/install.sh`):**
+   - `presence-devctl` (UID `21000`, GID `21000` `presence-dev`): owns `/var/lib/presence-devctl/runs` (`0750`), orchestrates Git worktrees, database state, and invokes only the root launcher. Has no `docker` group membership and cannot read proxy keys or worker credentials.
+   - `presence-worker` (UID `21001`, GID `21000` `presence-dev`): non-root UID inside worker and verify containers; owns only its harness login file (`/home/presence-worker/.claude/.credentials.json`, mounted read-only on subscription runs).
+   - `presence-gate` (UID `21002`, GID `21000` `presence-dev`): non-root UID inside gate containers; gets a fresh tmpfs `HOME` and only the clean `verify` worktree, never the worker session directory or harness login.
+   - `presence-proxy` (UID `21003`, own primary group `presence-proxy`, `/usr/sbin/nologin`, not in `presence-dev`): owns `/etc/presence/proxy/keys` (`0700`) and runs the host egress proxy (`ADR-0044`).
+   - Numeric UIDs/GIDs (`21000`–`21002`) match between host (`install.sh`) and container (`infra/devsandbox/Dockerfile`) so bind-mounted worktrees preserve exact ownership without world-writable permissions.
+2. **Narrow root launcher (`/usr/local/libexec/presence/run-sandbox`, mode `0755`, owned by `root:root`):**
+   - Installed via `infra/devsandbox/install.sh` with a single `sudoers.d` rule granting `presence-devctl` `NOPASSWD: /usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset` and fixed `secure_path`.
+   - Runs with `#!/usr/bin/python3 -I` (isolated mode) and fixed `CLIENT_ENV` (`PATH`, `HOME`, `LANG`) so caller environment variables (`DOCKER_HOST`, `PYTHONPATH`) cannot redirect Docker or Python.
+   - Validates every caller argument fail-closed: canonical UUID run IDs, `realpath(cwd)` strictly equal to `<work_root>/<uuid>/(workspace|verify)` with symlink rejection, allow-listed executables (`claude`/`prime-agent` for `worker`, `make`/`python3`/`uv`/`pnpm` for `gate`), session-scoped path rewriting for `--settings` and `--session-dir`, and root-owned profile loading from `/etc/presence/devsandbox/dev-worker.v1.json`.
+   - Always enforces `--pull=never`, `--runtime=runsc`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--network=presence-sandbox`, resource limits (`vcpus`, `memory_mb`, no swap, `pids`), and zero Docker socket mounts.
+
+## Alternatives considered
+- **Put `presence-devctl` in the `docker` group:** Rejected (`E-038`); grants unrestricted host root equivalence to the controller process.
+- **Rootless Docker / Podman inside `presence-devctl`:** Rejected for R0; complicates gVisor (`runsc`) networking and still lets controller code manipulate container flags and mounts arbitrarily.
+- **Run gates directly as `presence-gate` without a container:** Rejected; shares host filesystem and network namespace instead of enforcing read-only root, gVisor syscall isolation, and the `presence-sandbox` egress boundary.
+
+## Consequences
+- Neither workers nor `presence-devctl` hold Docker socket access.
+- Gate verification cannot read the harness login or mutate worker session files, and workers cannot mutate gate `HOME` caches.
+- Host setup requires an operator-run `sudo infra/devsandbox/install.sh` step on the Worker VM (never executed by workers).
+
+## Security impact
+- Reduces host-escape blast radius from a compromised worker or controller to the narrow allow-listed `run-sandbox` CLI contract.
+- Residual risk: `presence-devctl` owns `/var/lib/presence-devctl/runs` and is treated as the trusted controller; a compromised `presence-devctl` could race a directory symlink swap between `run-sandbox`'s `checked_dir` check and `docker run` mount. Workers inside the container cannot perform that swap because only the directory contents are visible inside the mount.
+
+## Cost/operational impact
+Zero extra dependencies (stdlib Python + `sudo` + Docker + gVisor). Adds per-run container startup overhead (~1–2 seconds per worker/gate invocation).
+
+## Migration / rollback
+Operator runs `infra/devsandbox/install.sh` on the Worker VM. Rollback removes `/etc/sudoers.d/presence-devsandbox` and `/usr/local/libexec/presence/run-sandbox`, and switches `PRESENCE_DEVCTL_SANDBOX_PROFILE` back to a previous versioned profile (or halts autonomous runs until restored).
+
+## Supersedes
+None. Refines `ADR-0040` by replacing `none-r0-012` with `dev-worker@1`.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md`
+
+# ADR-0042 — Egress Proxy API-Key Injection for Development Sandboxes
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Unattended, scheduled, and API-profile development runs (`ADR-0030`) require model API credentials (`API` credential class). Placing raw provider API keys (`ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`) inside the worker container's environment or filesystem violates R0-012's zero-credential-in-sandbox invariant: prompt injection or malicious build/test code could read and print or exfiltrate the key (`E-034`, `E-036`).
+
+At the same time, a standard HTTPS `CONNECT` tunnel (`10.88.0.1:3128`) carries end-to-end encrypted TLS between the container and the upstream provider, so the proxy cannot inject an HTTP authentication header into a `CONNECT` tunnel without performing TLS man-in-the-middle interception (which would require minting and trusting a custom root CA inside the sandbox).
+
+## Decision
+1. **Dedicated plain-HTTP-to-upstream-HTTPS reverse proxy listener (`10.88.1.1:3129`) on a separate internal bridge (`br-presence-api`):**
+   - Subscription workers, `verify` runs, and gate containers attach to `presence-sandbox` (`br-presence`, `10.88.0.0/24`), where `infra/devsandbox/sandbox.nft` permits only `10.88.0.1:3128` (`CONNECT`) and drops all access to port `3129`.
+   - Only `API`-class worker containers attach to `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`), where `sandbox.nft` permits `10.88.1.1:3128` (`CONNECT`) and `10.88.1.1:3129` (key-injecting reverse proxy).
+   - Maps exactly three fixed path prefixes to allow-listed HTTPS upstreams, reading each provider key per request from `/etc/presence/proxy/keys/<provider>` (`0700`, owned by `presence-proxy:presence-proxy`):
+     - `/anthropic/<path>` → `https://api.anthropic.com/<path>` (injects `x-api-key`)
+     - `/deepseek/<path>` → `https://api.deepseek.com/<path>` (injects `Authorization: Bearer <key>`)
+     - `/google/<path>` → `https://generativelanguage.googleapis.com/<path>` (injects `x-goog-api-key`)
+   - Enforces per-client lease authorization and an independent proxy-side per-run request cap when `--leases-dir` is configured (`403 api_not_authorized`, `429 proxy_request_limit`), strips all client-supplied credential headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `proxy-authorization`) and Google query-string credential parameters (`key`, `access_token`, `oauth_token`), refuses unknown prefixes (`403`), refuses request smuggling (`400`), fails closed if a key file is missing (`503`), validates the upstream host against `allow_hosts` and every resolved IP against `deny_cidrs` + `is_global`, opens verified TLS (`ssl.create_default_context()` with `server_hostname` and `conn.auto_open = 0`), and never logs key material or raw tracebacks.
+2. **Strict separation from `OPERATOR_SUBSCRIPTION` runs:**
+   - `run-sandbox worker` and `run-sandbox verify` accept `--credential-class {subscription,api}` (passed by `devctl`).
+   - On `api` runs, `run-sandbox` attaches to `presence-sandbox-api`, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, and `GOOGLE_GEMINI_BASE_URL` to `http://10.88.1.1:3129/<provider>`, and does **not** mount the operator's subscription login file.
+   - On `subscription` runs, `run-sandbox` attaches to `presence-sandbox` (where port `3129` is blocked by nftables) and omits all `*_BASE_URL` proxy variables so subscription traffic uses the harness login over `CONNECT` (`10.88.0.1:3128`) and is never billed to an API key.
+
+## Alternatives considered
+- **Inject API keys as environment variables into the container:** Rejected; fails `devctl/sandbox.py` credential sweep and exposes keys directly to every child process and test script.
+- **TLS-terminating MITM proxy with a custom root CA in the container:** Rejected; adds certificate-management complexity, breaks certificate pinning, and widens the proxy's cryptographic attack surface.
+- **Wait for OpenBao agent sidecar per sandbox container:** Rejected for R0; requires granting each sandbox container a vault identity and still places the resolved key inside the container.
+
+## Consequences
+- Worker containers for `API`-class runs hold zero API keys in environment variables, files, or session logs; `devctl/sandbox.py` enforces this at run start.
+- Provider keys can be rotated in `/etc/presence/proxy/keys/` without restarting the proxy or rebuilding the worker image.
+- Traffic between the sandbox container and `10.88.1.1:3129` is plaintext HTTP over the host-local `--internal` bridge `br-presence-api` (never leaving the Worker VM); traffic from `presence-proxy` to model providers is always verified HTTPS. `run-sandbox` adds `10.88.1.1` to `NO_PROXY` on `api` runs so HTTP clients connect directly to `:3129` rather than routing through `:3128`.
+
+## Security impact
+- Prevents direct API-key theft from inside the sandbox container and blocks subscription/gate containers from reaching port `3129` at the kernel firewall layer.
+- Residual risk: per-run USD spend accounting still relies on controller-side cumulative usage tracking (`devctl/controller.py`) plus the proxy-side per-run request cap; full dollar-accurate metering at the proxy requires parsing provider response bodies and is deferred until R1 cost governance.
+
+## Cost/operational impact
+Zero extra packages or external services; adds one local listener thread inside `presence-devsandbox-proxy.service`.
+
+## Migration / rollback
+Operator populates `/etc/presence/proxy/keys/{anthropic,deepseek,google}` (`0600`, `presence-proxy:presence-proxy`) as needed. Removing a key file immediately fails closed (`503`) for that provider.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`
+
+# ADR-0043 — Harness Subscription Login Isolation and Residual Risk
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Under `ADR-0030` and `R0-012` revision 3, the operator's Claude subscription login is permitted as a **development credential confined to the Worker VM**, strictly for operator-started or explicitly approved runs through the official Claude Code harness. Unlike `API`-class keys (which `ADR-0042` keeps completely outside the container via proxy injection), Claude Code's subscription session requires reading its own OAuth credentials file (`/home/presence-worker/.claude/.credentials.json`).
+
+Prompt injection or malicious code in the workspace could attempt to read, print, or exfiltrate that login file (`E-087`).
+
+## Decision
+1. **Single-path read-only confinement:**
+   - The subscription login lives outside every repository and worktree at `/home/presence-worker/.claude/.credentials.json` (`0600`, owned by `presence-worker:presence-dev`).
+   - `run-sandbox worker --credential-class subscription` bind-mounts that single regular file read-only (`:ro`) after rejecting symlinks.
+   - `run-sandbox worker --credential-class api` and `run-sandbox gate` **never** mount the login file.
+   - `devctl/sandbox.py` (`credential_sweep`) exempts **only** `os.path.realpath(profile["harness_login_path"])` and fails the run on any other credential file, secret env var, or container socket.
+2. **Layered technical controls against accidental or injected disclosure:**
+   - **Harness file-tool denial:** `ClaudeCodeWorkerAdapter.settings_file()` writes `permissions.deny` rules blocking `Read(//home/presence-worker/.claude/.credentials.json)` and `Edit(...)` in the controller-owned `--settings` file (`--setting-sources=`, hooks and project MCP servers disabled).
+   - **Egress allow-list + nftables (`ADR-0044`):** `br-presence` is `--internal` with `enable_icc=false`, `sandbox.nft` blocks all direct outbound/LAN traffic, and `proxy.py` allows `CONNECT :443` only to exact allow-listed registries and provider endpoints.
+   - **Redaction scrubbing (`E-036`, `E-087`):** Both adapter event logs and harness-written files in `session/` are scrubbed via `devctl/sandbox.py:scrub_artifacts()` using `observability.redact()` before retention or provenance recording.
+   - **Operator approval gate (`E-061`):** Subscription runs never launch without a live, run-and-profile-bound `RunApproval` written by the owner at a terminal.
+   - **Fast revocation and re-issue (`infra/devsandbox/revoke-login.sh`):** Documented and scripted procedure stops all live sandboxes, deletes the credentials file as `presence-worker` (avoiding root symlink traversal), and guides session revocation at `claude.ai` + clean re-login + `run-sandbox verify`.
+3. **Explicitly recorded residual risk (requires owner decision on `R0-012` rev 3):**
+   - Claude Code's `permissions.deny` rules apply to its built-in file tools (`Read`/`Edit`), **not** to arbitrary commands executed in a shell tool (`Bash`) or test subprocesses running as UID `21001` (`presence-worker`). Because the harness process itself must read `/home/presence-worker/.claude/.credentials.json`, a compromised shell command running as the same UID can still read the file's bytes in memory.
+   - In addition, `CONNECT :443` tunnels are end-to-end encrypted and opaque to `proxy.py`, so while arbitrary internet hosts are blocked, an allow-listed host (for example `registry.npmjs.org` or an allow-listed model API endpoint) cannot be content-inspected by the proxy.
+   - Because `R0-012` rev 3 requires proving a worker task cannot read the login through its allowed tools and paths, this ADR stays **Proposed**: the owner must either accept this documented residual risk (under the compensating controls: file-tool denial, no production secrets on the Worker VM, operator approval gate, artifact redaction, and `revoke-login.sh`) or prohibit shell tools / subscription logins on autonomous runs.
+
+## Alternatives considered
+- **Run the harness under a separate UID from its shell/tool subprocesses:** Rejected for R0; Claude Code spawns its tool subprocesses directly inside its own process tree without a built-in privilege drop boundary.
+- **Ban subscription logins on the Worker VM completely and use API keys only:** Rejected by `ADR-0030` (owner already pays for the subscription and authorizes its use for interactive/approved development runs).
+- **Proxy OAuth token refresh outside the container:** Rejected; violates `AGENTS.md` / `R0-011` rule against imitating or handling third-party subscription OAuth flows outside the official harness.
+
+## Consequences
+- The credential sweep and `Read`/`Edit` denial tests verify file-tool isolation automatically.
+- Any suspected prompt-injection exposure of the harness login triggers `infra/devsandbox/revoke-login.sh` and the security incident runbook (`docs/runbooks/security-incident.md`).
+- Unattended and scheduled runs remain strictly `API`-only (`ADR-0042`) and never mount the subscription login.
+
+## Security impact
+Makes the residual shell-read risk explicit and bounded to one revocable development subscription login (never production data, tenant secrets, or management access).
+
+## Cost/operational impact
+Requires the operator to perform one documented login revoke/re-issue drill during R0-012 / R0-010 verification and whenever a compromise is suspected.
+
+## Migration / rollback
+No database migration. Removing `/home/presence-worker/.claude/.credentials.json` immediately disables subscription runs without affecting `API`-class runs.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0044-in-house-egress-proxy.md`
+
+# ADR-0044 — In-House Egress Allow-List and API-Key Proxy
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Every development sandbox container (`dev-worker@1`) runs on an `--internal` Docker bridge (`br-presence`, `10.88.0.0/24`) with no direct LAN or internet routing (`infra/devsandbox/sandbox.nft`). Outbound traffic must pass through a host proxy on `10.88.0.1` that enforces:
+1. exact host allow-listing from `infra/devsandbox/profiles/dev-worker.v1.json` (`CONNECT :443` only);
+2. DNS-rebinding and SSRF defense matching `presence_core/fetch_broker.py` (every resolved IP checked against `deny_cidrs` + `is_global`, IPv4-in-IPv6 unwrapping, direct connection to the checked IP);
+3. structured JSON decision logging without secrets or request bodies; and
+4. plain-HTTP-to-upstream-HTTPS API-key injection for `API`-class runs (`ADR-0042`).
+
+## Decision
+Build and operate a small, standard-library-only Python 3.12+ daemon (`infra/devsandbox/proxy.py`), installed root-owned at `/usr/local/libexec/presence/proxy.py` and run by systemd as the unprivileged `presence-proxy` account (`infra/devsandbox/presence-devsandbox-proxy.service`), rather than deploying a third-party proxy server.
+
+Key invariants:
+- Zero third-party Python dependencies (`socketserver`, `http.server`, `http.client`, `ssl`, `ipaddress`, `json`).
+- Reads `allow_hosts` and `deny_cidrs` directly from the root-owned sandbox profile JSON (single source of truth; fails closed if empty or unreadable).
+- Bounds concurrent connections (`MAX_CONNECTIONS = 256` per listener), enforces idle/connect timeouts, rejects request smuggling, strips client credentials on the API reverse-proxy listener, sets `conn.auto_open = 0` so `http.client` never reconnects unchecked, and suppresses exception tracebacks that might echo header values.
+- Fully offline-testable via injectable `resolver`, `connector`, `tls`, and ephemeral localhost ports in `infra/tests/test_devsandbox.py`.
+
+## Alternatives considered
+- **Squid:** Large C/C++ codebase with frequent CVE churn, GPL-2.0 license, complex ACL syntax that does not natively consume `dev-worker.v1.json`, and does not cleanly provide our per-provider API-key injection + Google query-string stripping without extra helpers.
+- **Tinyproxy:** Lightweight for `CONNECT`, but lacks `deny_cidrs` post-DNS IP pinning/rebinding defense and lacks the `ADR-0042` API-key reverse-proxy listener.
+- **mitmproxy / Envoy / Caddy forwardproxy:** Adds a large external runtime/dependency or TLS MITM surface; conflicts with `AGENTS.md`'s preference for minimal, auditable in-house security boundaries when a small stdlib module suffices.
+
+## Consequences
+- Single auditable ~700-line Python file with deterministic live-loopback tests covering CONNECT allow/deny, DNS rebinding, NAT64/mapped-IPv6 denial, key injection, header/query stripping, and smuggling rejection.
+- Systemd hardening (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `ReadOnlyPaths`) contains the proxy daemon itself.
+- Proxy handles development-sandbox traffic volume (a handful of concurrent worker/gate runs on one Worker VM); it is not designed as a general high-throughput production ingress proxy.
+
+## Security impact
+- Avoids adding a large third-party proxy daemon and keeps SSRF/DNS-rebinding logic aligned with `presence_core/fetch_broker.py`.
+- Python's standard library HTTP parser (`http.server` / `http.client`) still requires timely security patching on the Worker VM and independent security validation (`evidence/R0/R0-012/independent-review.md`).
+
+## Cost/operational impact
+Zero external packages, zero license review overhead, minimal RAM/CPU footprint on the Worker VM.
+
+## Migration / rollback
+Installed and restarted via `infra/devsandbox/install.sh` (`presence-devsandbox-proxy.service`). Because `proxy.py` implements standard `HTTP_PROXY`/`HTTPS_PROXY` `CONNECT` and plain-HTTP base-URL forwarding, it can be replaced later without changing `devctl` or worker harnesses.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
 # FILE: `docs/adrs/README.md`
 
 # Architecture Decision Records
@@ -2800,6 +3018,19 @@ Agent-added dependencies receive explicit review:
 Prefer standard library/existing dependencies where practical.
 
 Do not let an agent add infrastructure (Kafka/Kubernetes/graph DB/etc.) merely because it is familiar.
+
+## R0-012 Gate Wiring and Provenance Controls
+
+- **Supply-chain gate (`tools/supply_chain_check.py`, `make supply-chain`):** Runs in CI (`supply-chain` stage in `tools/ci_run.py`) and in gate policy `r0-default@2` (`infra/devsandbox/gate-policies/r0-default.v2.json`), alongside `make check` and `make audit`:
+  - verifies `uv.lock` sources (`https://pypi.org/simple` only), artifact URLs (`pypi.org` / `files.pythonhosted.org`), and `sha256` hashes;
+  - verifies `apps/web/pnpm-lock.yaml` integrity hashes and rejects git/local/non-allowlisted tarball resolutions and disallowed `.npmrc` registries;
+  - enforces the [ADR-0033 §3](../adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) license policy across installed Python and npm dependencies (permissive allow-list; strong copyleft `GPL`/`AGPL`/`SSPL`/`Elastic`/`BUSL` refused outright and never waivable; `LGPL` and non-code exceptions require a matching entry in the protected file `infra/devsandbox/license-reviews.json`);
+  - flags unreviewed npm lifecycle scripts (`preinstall`/`install`/`postinstall`);
+  - verifies external container images in `compose.yaml`, `Makefile`, `infra/`, and `.github/workflows/` are pinned by `@sha256:` digest.
+- **Negative self-test (`tools/gate_selftest.sh`):** Seeds a `GPL-3.0-only` package and proves `tools/supply_chain_check.py` fails closed.
+- **Foreign license/copyright review check (`E-088`):** `devctl` flags added `SPDX-License-Identifier`, `Copyright`, or `Licensed under` lines in a worker's diff as `foreign_licence_notice` during deterministic review.
+- **Protected paths (`.github/protected-paths`):** Covers CI workflows, gate scripts (`tools/ci_run.py`, `tools/supply_chain_check.py`, `tools/gate_selftest.sh`), `Makefile`, `pyproject.toml`, lockfiles, harness configs, and `infra/devsandbox/*`.
+- **Per-run provenance (`contracts/schemas/run-provenance.schema.json`):** Written to `<work_root>/<run_id>/provenance.json` on every finished run (spec hash, start commit, authority revision, controller/profile/sandbox/gate pins, diff SHA-256, gate results, deterministic review, artifact redaction counts, candidate commit, sandbox evidence path, and 90-day `retain_until`), with its SHA-256 recorded in `devctl.provenance_written`.
 
 
 ---
@@ -5656,53 +5887,44 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 
 # Project Status
 
-Last updated: 2026-12-08. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-22. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-012 is half built on a pushed branch. R0-010 is not started.
+R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10). A prerequisite Django `6.1.4` security patch is open in PR #13 (`security/django-6-1-4`). R0-012 code, host scripts, tests, ADRs 0041–0044, independent cross-model reviews, and evidence reports are complete on `feat/R0-012-dev-sandbox-supply-chain` (draft PR open). R0-010 is not started.
 
 ## Current task
-R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3; its ADR-0030 amendments section overrides the rest. Work in progress is on branch `feat/R0-012-dev-sandbox-supply-chain` at commit `0ccd745`, pushed to GitHub on 2026-12-08. There is no PR yet. The worker session stopped at the usage limit on 2026-12-02. What is done and what is left: [log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md).
+R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3 (ADR-0030 amendments control). All 7 CI stages pass locally and two independent cross-model reviews (Codex `gpt-6.3-astra` high + Claude Code `claude-opus-5-6` high) plus post-repair re-reviews are recorded in [evidence/R0/R0-012/independent-review.md](../../evidence/R0/R0-012/independent-review.md) and [evidence/R0/R0-012/report.md](../../evidence/R0/R0-012/report.md).
 
-Until `tools/supply_chain_check.py` exists, gates run with the real settings fail on that branch, because gate policy `r0-default@2` calls it.
+Host and network artifacts (`infra/devsandbox/`) are written and offline-tested only; the operator applies them on Worker VM (`VM 140`) from [dev-sandbox.md](../runbooks/dev-sandbox.md).
 
-Host and network parts are written as scripts plus a runbook that the operator applies. A worker never applies them.
-
-The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
+The MERGE_CANDIDATE trigger checks only the shape of gate results, not where they came from (PR #10 finding N2; documented in [development-controller.md](../operations/development-controller.md)). R0-010 must re-run the gates on the candidate commit.
 
 ## Next step
-Start a fresh session. Check out `feat/R0-012-dev-sandbox-supply-chain`, read the R0-012 log entry, and finish the "Left" list there. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
+1. Owner merges PR #13 (`security/django-6-1-4`), reviews the R0-012 draft PR and Proposed ADRs `ADR-0041` to `ADR-0044`, and runs the Worker VM build/install/verify/revoke drills in [dev-sandbox.md](../runbooks/dev-sandbox.md) (saving redacted outputs under `evidence/R0/R0-012/`).
+2. After R0-012 merges, start a fresh session on `main` and execute R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md).
 
 ## How to work on the code
-Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
-
-Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume. On a fresh machine, copy `.env.example` to `.env` and follow the bootstrap runbook. After restoring a copied folder, run `git worktree prune`: the old worktrees under `.claude/worktrees/` hold no unpushed work.
+Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check && make supply-chain` before every commit; the pre-commit hook runs `gitleaks` and needs Docker. Keep all local work inside this repository folder (`uv 0.13.10`, Python `3.15.2`, `pnpm 12.23.0`, Node `26.13.1`).
 
 ## Blockers
-None for R0.
+None for code/CI. R0-012 DoD live drills require Worker VM (`VM 140`) with Docker `>= 25.0.5` + `runsc` and owner decisions on Proposed ADRs `ADR-0041` to `ADR-0044`.
 
 ## Owner decisions waiting
-- **ADR-0040 (Proposed, merged with R0-011):** an in-repo controller replaces OpenHands. Accept or reverse it. If you accept, update spec R0-011 to revision 4 and `AGENTS.md:115` to match.
-- **One real end-to-end run** of the R0-011 controller (definition of done). See "Before the first real run" in the [runbook](../operations/development-controller.md). It needs your approval through `devctl approve` at a terminal.
-- **Worker VM resource headroom** (R0-009 finding L8).
-- **Registrable domain** for hosted client sites and previews.
-- **Cloud storage target** for the offsite backup copy.
-- **24 questions for R2 and R3** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md). None of them blocks R0 or R1.
+- **PR #13 (`security/django-6-1-4`) and R0-012 draft PR:** review protected-path changes and apply `owner-approved-protected-change` (owner-only).
+- **ADR-0041 to ADR-0044 (Proposed, R0-012):** separate sandbox users + root launcher, API-key egress proxy (`br-presence-api`), harness login isolation & shell-read residual risk (`ADR-0043` vs R0-012 rev 3), and in-house Python stdlib proxy.
+- **ADR-0040 (Proposed, R0-011):** in-repo controller replacing OpenHands. Accept or reverse; if accepted, update R0-011 to rev 4 and `AGENTS.md`.
+- **One real end-to-end run** of the R0-011 controller (`devctl approve` at a terminal) and **Worker VM live sandbox drills** (`dev-sandbox.md`).
+- **Worker VM resource headroom** (R0-009 L8), **registrable domain** for hosted client sites/previews, **offsite backup cloud storage target**, and **24 R2/R3 questions** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md).
 
 ## Known follow-ups (non-blocking)
-- **R0-003:**
-  - Workers must call `reset_tenant_setting()`.
-  - The R0-005 worker's `tenant_scope` only logs. The first activity that uses the database must call `django.setup()` and `reset_tenant_setting()`, and wrap its work in `tenant_context()`.
-  - R0-005 m5: activity heartbeats.
-- **R0-004:** identity events go through its own audit shim, not R0-006's audit table.
-- **R0-007:** n2 (Makefile).
-- **R0-008:** three low findings, listed in its report.
-- **R0-011:** n2. The reverse migration is not exercised in CI.
-- **Licence-check gate:** it has no owning task.
-- **`uv audit`:** it is experimental.
+- **R0-003 / R0-005:** workers must call `reset_tenant_setting()` and wrap DB work in `tenant_context()`; R0-005 m5 activity heartbeats.
+- **R0-004:** identity audit shim not yet migrated to R0-006 audit table; `devctl/views.py` docstrings still say 403 while `Person.is_operator` is active.
+- **R0-007 / R0-008 / R0-011:** R0-007 n2 (`Makefile`), R0-008 three low findings, R0-011 n2 (reverse migration not exercised in CI).
+- **R0-012:** host-level 20 GB bind-mount disk quota, persistent proxy request-cap storage across restarts, fresh verification-worktree dependency cache in gate container, and base-commit protected-path check in workflow YAML.
+- **`uv audit`:** still behind `--preview-features audit-command`.
 
 ## Latest handoff
-[log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md)
+[log/2026-12-22-r0-012-complete.md](log/2026-12-22-r0-012-complete.md)
 
 
 ---
@@ -6041,6 +6263,53 @@ In a fresh session, check out `feat/R0-012-dev-sandbox-supply-chain` and start w
 
 ## Owner decisions waiting
 See [STATUS.md](../STATUS.md).
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-22-r0-012-complete.md`
+
+# Session Handoff — 2026-12-22 — R0-012 sandbox & supply-chain implementation ready for draft PR
+
+- Date: 2026-12-22
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md` (revision 3, ADR-0030 amendments)
+- Starting commit: `0ccd745` on `feat/R0-012-dev-sandbox-supply-chain` (merged `b942b38` Django 6.1.4 security patch at `f3be9b1`)
+- Ending commit: head of `feat/R0-012-dev-sandbox-supply-chain` (draft PR open; PR #13 open for `security/django-6-1-4`)
+- Worker / model: Antigravity (Gemini Neon XHigh) orchestrating Claude Code CLI (`claude-opus-5-6`, high/medium) and Codex CLI (`gpt-6.3-astra`, high)
+
+## Done
+- Bootstrapped local CachyOS workstation inside `/home/waqar/Documents/projects/mine/presence-os` (`uv 0.13.10`, Python `3.15.2`, `pnpm 12.23.0`, Node `26.13.1`, Docker `29.10.2`, pruned 13 clean legacy `.claude/worktrees/*`).
+- Patched 7 newly disclosed `django==6.1.3` CVEs to `django==6.1.4` on `security/django-6-1-4` (`b942b38`, PR #13) and merged it into `feat/R0-012-dev-sandbox-supply-chain` (`f3be9b1`).
+- Built `tools/supply_chain_check.py`, `infra/devsandbox/license-reviews.json`, `tools/tests/test_supply_chain.py`, and `.dockerignore`; wired `make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` baselines + GPL/audit/secret seeds, and expanded `.github/protected-paths` (including `GNUmakefile` and `makefile`).
+- Built the complete host sandbox stack in `infra/devsandbox/`: `run-sandbox` (dual bridges `br-presence`/`br-presence-api`, locked IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair, persistent `claude-state`, `NO_PROXY=10.88.1.1`), `proxy.py` (dual-listener CONNECT + key-injecting API reverse proxy for Anthropic, DeepSeek, and Google/Gemini with per-IP lease auth and request cap), `verify-inside.py`, `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`), `revoke-login.sh`, and 35 offline/loopback tests in `infra/tests/test_devsandbox.py`.
+- Hardened `apps/core/presence_core/devctl/` (`SAFE_GIT_FLAGS`, `-z --no-renames`, `O_NOFOLLOW` `events.jsonl` and `controller-settings.json` outside `session/`, `_stop_sandbox` ordered before `stop_tree` and wired into `HandshakeError` + `_run_interruptible` gate/verify timeouts, strict `verify_sandbox` evidence validation, fail-closed `scrub_artifacts`, redacted `changes.diff`, cumulative limits).
+- Wrote Proposed ADRs `ADR-0041` to `ADR-0044`, `docs/runbooks/dev-sandbox.md`, updated controller/security/provenance docs and `CHANGELOG.md`, and rebuilt compiled docs (`python3 tools/build_docs.py` → `links: ok`).
+- Completed two independent adversarial security reviews (Codex `gpt-6.3-astra` high + Claude Opus 5.6 high) plus post-repair re-reviews; recorded full findings and closures in `evidence/R0/R0-012/independent-review.md` and `evidence/R0/R0-012/report.md`.
+- Passed all 7 stages of `python3 tools/ci_run.py` (`static`, `unit`, `integration`, `security`, `supply-chain`, `protected-paths`, `gate-selftest`).
+
+## Decided
+- Separate sandbox accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) and root-only `run-sandbox` launcher → `docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md` (`Status: Proposed`).
+- Host-side plain-HTTP-to-HTTPS API-key reverse proxy on dedicated `br-presence-api` (`10.88.1.1:3129`) → `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md` (`Status: Proposed`).
+- Harness subscription login `:ro` mount isolation and explicit shell-read residual risk → `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md` (`Status: Proposed`).
+- In-house Python stdlib egress proxy (`proxy.py`) instead of Squid/Envoy → `docs/adrs/ADR-0044-in-house-egress-proxy.md` (`Status: Proposed`).
+
+## Not finished
+- Worker VM (`VM 140`) hardware deployment and live drills — operator-only (`docs/runbooks/dev-sandbox.md`): `docker build` with verified SHA-256 digests, `install.sh`, live `run-sandbox verify` in both `subscription` and `api` modes, live `revoke-login.sh` drill, live container kill drill, and measured overhead.
+- Owner review and merge of PR #13 (`security/django-6-1-4`) and the R0-012 draft PR (needs owner-only `owner-approved-protected-change` label).
+- `R0-010` exit audit (`specs/R0/R0-010-exit-audit.md`) — starts after R0-012 merges and Worker VM evidence is saved.
+
+## Not checked
+- Real gVisor (`runsc`), real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime CLI API-mode handshake against `10.88.1.1:3129`, and host-level 20 GB bind-mount disk quotas (none run on the dev workstation).
+- Fresh verification worktree `.venv`/`node_modules` availability inside the built Worker VM container image for `r0-default@2`.
+
+## Next step
+Owner merges PR #13 (`security/django-6-1-4`), reviews the R0-012 draft PR and Proposed ADRs `ADR-0041` to `ADR-0044`, and runs the Worker VM procedures in `docs/runbooks/dev-sandbox.md` (recording redacted evidence under `evidence/R0/R0-012/`). Once R0-012 is merged, open `specs/R0/R0-010-exit-audit.md` in a fresh session.
+
+## Owner decisions waiting
+- Accept, amend, or reject Proposed `ADR-0041`, `ADR-0042`, `ADR-0043` (notably shell-read residual risk on the subscription login vs R0-012 rev 3), and `ADR-0044`.
+- Accept or reverse Proposed `ADR-0040` (in-repo controller replacing OpenHands).
+- Apply `owner-approved-protected-change` label (owner-only) after reviewing protected-path changes on the R0-012 PR.
 
 
 ---
@@ -6614,7 +6883,7 @@ Do not leave permanent stale flags; give flags owner, purpose and cleanup condit
 
 # Development Controller Runbook
 
-> R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
+> R0-011 / R0-012, 2026-12-22. Decisions: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md), [ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md), [ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md), [ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md). Code: `apps/core/presence_core/devctl/`, `infra/devsandbox/`.
 
 The development controller turns one task contract into one verified candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
 
@@ -6622,7 +6891,7 @@ The development controller turns one task contract into one verified candidate b
 1. Check the pinned harness versions in `apps/core/presence_core/ai/registry_seed.json` against the Worker VM: `claude --version` and `prime-agent --version`. A mismatch makes the startup handshake refuse the run (on 2026-12-02 the seed pins Claude Code 2.1.331 while 2.1.332 is installed on the development machine). Change the seed, not the check.
 2. For Prime, start `prime-agent --mode rpc` once by hand and compare its first lines with [prime-worker-adapter.md](../ai/prime-worker-adapter.md#implementation-status-r0-011-2026-12-02).
 3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
-4. The Worker VM has no production secrets and no management-LAN access (R0-009). Gates run without a sandbox until R0-012.
+4. The Worker VM has no production secrets and no management-LAN access (R0-009). Apply [dev-sandbox.md](../runbooks/dev-sandbox.md) (`infra/devsandbox/install.sh`) so every worker and gate runs inside a verified `runsc` container (`dev-worker@1`, gate policy `r0-default@2`).
 
 ## Commands
 All commands are `uv run python apps/core/manage.py devctl <action>`.
@@ -6637,6 +6906,7 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
+| `cleanup` | Recovers expired leases, stops orphaned processes and containers (`run-sandbox list`/`stop`), cleans finished worktrees, and prunes run artifacts past their 90-day `retain_until` retention window. |
 
 The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
 
@@ -6659,7 +6929,10 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
 
 ## What the controller records
-Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log (redacted) under the run's artifact folder, and the candidate branch and commit.
+Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log and scrubbed session artifacts under the run's artifact folder (90-day retention), `sandbox-evidence.json`, `provenance.json` (`contracts/schemas/run-provenance.schema.json`, hash audited as `devctl.provenance_written`), and the candidate branch and commit.
+
+## Release verification note (PR #10 finding N2)
+The PostgreSQL trigger on `DevelopmentRun` checks only the **shape** of `result.gates` when entering `MERGE_CANDIDATE`, not where those exit codes came from: a compromised runtime database role could still walk valid state transitions with a forged `result` payload. Therefore `MERGE_CANDIDATE` is never sufficient release evidence on its own—`R0-010` and the Release Controller **must re-run the gate policy independently on the candidate commit** (and CI on the pull request must pass) before merging or promoting.
 
 
 ---
@@ -8053,6 +8326,114 @@ Before any DNS-provider migration, inventory MX/SPF/DKIM/DMARC and other records
 
 ---
 
+# FILE: `docs/runbooks/dev-sandbox.md`
+
+# Development Sandbox Runbook (Worker VM)
+
+> R0-012, 2026-12-22. Decisions: [ADR-0033 §3](../adrs/ADR-0033-technical-defaults-for-r0-and-r1.md), [ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md), [ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md), [ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md).
+
+**Operator only.** Autonomous workers never run `install.sh`, `revoke-login.sh`, `docker`, or `nft`. Run these steps on the Worker VM (`VM 140`, [topology.md](../infrastructure/topology.md)) after `R0-009` baseline isolation is in place.
+
+## 1. Prerequisites on the Worker VM
+1. Debian stable (`amd64`) with Docker Engine `>= 25.0.5` (for `CVE-2024-29018` internal-network DNS isolation) and gVisor (`runsc`) installed and registered in `/etc/docker/daemon.json`. Confirm `runsc` appears in:
+   ```bash
+   docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}'
+   ```
+2. `nftables` enabled (`systemctl enable --now nftables`).
+3. A reviewed checkout of `presence-os` on the Worker VM with all active runs paused.
+
+## 2. Build the Worker Container Image
+Independently download and verify the SHA-256 digests of the pinned release archives (`uv 0.13.10` and `pnpm 12.23.0`) from their official release pages, then build from the repository root:
+
+```bash
+docker build \
+  -f infra/devsandbox/Dockerfile \
+  -t presence/dev-worker:v1 \
+  --build-arg UV_SHA256=<64-hex-sha256-of-uv-0.13.10-x86_64-unknown-linux-gnu.tar.gz> \
+  --build-arg PNPM_SHA256=<64-hex-sha256-of-pnpm-12.23.0-linux-x64.tar.gz> \
+  --build-arg NODE_SHA256=<64-hex-sha256-of-node-v26.13.1-linux-x64.tar.xz> \
+  .
+```
+
+Install the pinned worker harness CLI(s) (`claude` / `prime-agent`) into a locally built layer tagged `presence/dev-worker:v1` (matching `infra/devsandbox/profiles/dev-worker.v1.json`) — never pull `presence/dev-worker:v1` from a public registry (`run-sandbox` enforces `--pull=never`).
+
+## 3. Install Users, Launcher, Proxy, Sudoers, and Firewall
+From the repository root as `root`:
+
+```bash
+sudo infra/devsandbox/install.sh
+```
+
+What `install.sh` applies (idempotently, failing closed on unexpected state):
+- Creates group `presence-dev` (`GID 21000`) and locked accounts `presence-devctl` (`21000`), `presence-worker` (`21001`), `presence-gate` (`21002`), and `presence-proxy` (`21003`, own group, `/usr/sbin/nologin`).
+- Creates `/var/lib/presence-devctl/runs` (`0750`, `presence-devctl:presence-dev`), `/etc/presence/devsandbox` (`0755`), and `/etc/presence/proxy/keys` (`0700`, `presence-proxy:presence-proxy`).
+- Installs `/usr/local/libexec/presence/run-sandbox` and `/usr/local/libexec/presence/proxy.py` (`0755`, `root:root`), and copies `dev-worker.v1.json` and `r0-default.v2.json` to `/etc/presence/devsandbox/` (`0644`).
+- Creates two `--internal` Docker networks: `presence-sandbox` (`br-presence`, `10.88.0.0/24`, gateway `10.88.0.1`, `enable_icc=false`, CONNECT `:3128` only) for subscription workers, subscription `verify` runs, and gates; and `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, gateway `10.88.1.1`, `enable_icc=false`, CONNECT `:3128` + API proxy `:3129`) for `API`-class workers and `verify --credential-class api` (with `verify` receiving a non-API lease so `:3129` still refuses it with `403`).
+- Validates (`nft -c -f`) and loads `/etc/nftables.d/presence-sandbox.nft`. `presence-devsandbox-proxy.service` also reloads this table on every boot via `ExecStartPre=+`, and `run-sandbox` refuses to start any container if `table inet presence_sandbox` is missing.
+- Validates (`visudo -cf`) and installs `/etc/sudoers.d/presence-devsandbox` (`0440`) granting `presence-devctl` `NOPASSWD` only on `/usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset`.
+- Enables, starts, and confirms active `presence-devsandbox-proxy.service` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list, and `10.88.1.1:3129` API-key reverse proxy with `--leases-dir /run/presence-proxy/leases`).
+
+**Boot persistence:** Ensure `/etc/nftables.conf` includes `/etc/nftables.d/presence-sandbox.nft` (for example `include "/etc/nftables.d/*.nft"`) so firewall isolation loads automatically on reboot before any run starts.
+
+## 4. Configure Development Credentials (No Production Secrets)
+- **For `API`-class runs (`ADR-0042`):** Place development-only provider keys (never production/client keys) in `/etc/presence/proxy/keys/` as `root`, then lock ownership:
+  ```bash
+  sudo install -o presence-proxy -g presence-proxy -m 0600 /dev/null /etc/presence/proxy/keys/anthropic
+  # Repeat for `deepseek` and/or `google` as needed; write the single-line key into each file.
+  ```
+  `proxy.py` reads keys per request, so key rotation requires no proxy restart.
+- **For `OPERATOR_SUBSCRIPTION` runs (`ADR-0043`):** Authenticate Claude Code once as `presence-worker`:
+  ```bash
+  sudo -u presence-worker -H claude auth login
+  sudo chmod 0600 /home/presence-worker/.claude/.credentials.json
+  ```
+
+## 5. Verify the Sandbox Before Allowing Runs (Evidence for R0-010)
+Run an end-to-end verification check from `presence-devctl`:
+
+```bash
+TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify "$TEST_RUN_ID"
+```
+
+Expected output: JSON with `"ok": true` confirming:
+- `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
+- `gate_home_isolated`: `/home/presence-gate` is unreadable from `presence-worker`;
+- `read_only_root`: `/` mounted `ro` and write probe under `/etc` rejected;
+- `no_runtime_sockets`: Docker/containerd/podman/crio sockets absent/unreachable;
+- `not_root`: non-root UID (`21001`);
+- `unreachable:169.254.169.254:80`, `unreachable:10.77.10.30:5432`, `unreachable:10.77.10.20:8000`, `unreachable:10.77.20.1:22`, `unreachable:10.88.0.1:22`, `unreachable:10.88.1.1:22`, `unreachable:10.77.10.40:8080`, `unreachable:10.77.10.40:8188`, and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs): all direct/disallowed connections fail (on the Worker VM, gateway `:22` probes should time out from `sandbox.nft` `drop`, not merely report `ConnectionRefusedError`).
+- `egress_denied:example.com`: explicit HTTP `403` from `presence-proxy`;
+- `egress_allowed:pypi.org`: HTTP `200` through `presence-proxy`.
+
+Save the redacted output under `evidence/R0/R0-012/` for the `R0-010` exit audit.
+
+Check proxy logs (`journalctl -u presence-devsandbox-proxy.service -n 50`) to confirm every allow/deny decision is logged as structured JSON with no secrets.
+
+## 6. Revoke and Re-Issue the Harness Subscription Login
+Perform this procedure once during R0 verification (`R0-012` rev 3) and immediately on any suspected prompt-injection or credential exposure (`docs/runbooks/security-incident.md`):
+
+```bash
+sudo infra/devsandbox/revoke-login.sh
+```
+
+The script stops every running sandbox, confirms none remain, deletes `/home/presence-worker/.claude/.credentials.json` as `presence-worker` (refusing symlinked paths), and prints the follow-up steps:
+1. Revoke the active Claude session in `claude.ai` account settings.
+2. Re-authenticate as `presence-worker` (`sudo -u presence-worker -H claude auth login` and `chmod 0600 /home/presence-worker/.claude/.credentials.json`).
+3. Re-run `/usr/local/libexec/presence/run-sandbox verify <uuid>` and confirm `"ok": true` before resuming runs.
+
+## 7. Orphan Cleanup and Artifact Retention
+Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:
+
+```bash
+uv run python apps/core/manage.py devctl cleanup
+```
+
+This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop` for orphaned containers, removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.
+
+
+---
+
 # FILE: `docs/runbooks/developer-bootstrap.md`
 
 # Developer Bootstrap
@@ -8745,6 +9126,19 @@ Hitting a limit means `BUDGET_EXHAUSTED`/`TIMED_OUT`, not success.
 ## Production boundary
 
 Development agents may produce merge candidates and staging artifacts. They do not receive standing authority to deploy to production. Production promotion remains Release Controller/human-authorized initially, with canary/rollback later.
+
+## Concrete R0-012 Implementation (`dev-worker@1`)
+
+Implemented on the Worker VM (`infra/devsandbox/`, operator runbook [dev-sandbox.md](../runbooks/dev-sandbox.md)):
+
+- **Sandbox profile:** `infra/devsandbox/profiles/dev-worker.v1.json` (`contracts/schemas/sandbox-profile.schema.json`), pinned per run by `<id>@<revision>`. Changing the profile requires a new revision and re-submission.
+- **Account and launcher separation ([ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md)):** Four dedicated accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) and one root-owned launcher (`/usr/local/libexec/presence/run-sandbox`, invoked through `sudo -n` with `!setenv`). Neither workers nor `presence-devctl` have Docker socket access. Every container uses `--runtime=runsc`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pull=never`, and hard cgroup caps (`4` vCPUs, `8192` MB RAM with no swap, `1024` PIDs).
+- **Egress allow-list and firewall ([ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md)):** Subscription workers, `verify`, and gate containers attach only to the `--internal` bridge `presence-sandbox` (`br-presence`, `10.88.0.0/24`, `enable_icc=false`, `10.88.0.1:3128` CONNECT only); `API`-class workers attach only to `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, `enable_icc=false`, `10.88.1.1:3128` + `10.88.1.1:3129`). `infra/devsandbox/sandbox.nft` drops all forwarding and is reloaded on boot by `presence-devsandbox-proxy.service` (`ExecStartPre=+`) and checked by `run-sandbox` before every launch. Allowed hosts in `dev-worker@1`: `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `nodejs.org`, `deb.debian.org`, `security.debian.org`, `api.osv.dev`, `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `console.anthropic.com`, `api.deepseek.com`, `generativelanguage.googleapis.com`.
+- **Credential confinement ([ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md)):**
+  - `API`-class runs never receive API keys in the container; `proxy.py` injects provider keys on `10.88.1.1:3129` from `/etc/presence/proxy/keys/` (`0700`, `presence-proxy`), gated by per-IP leases (`--leases-dir`) and proxy-side per-run request caps.
+  - `OPERATOR_SUBSCRIPTION` runs stay on `br-presence` (blocked from `:3129` by nftables), mount `/home/presence-worker/.claude/.credentials.json` read-only, and never enable the API-key proxy; `ClaudeCodeWorkerAdapter` denies `Read`/`Edit` on the login path, while shell-read residual risk is recorded in Proposed ADR-0043 pending owner sign-off and mitigated by artifact redaction and `infra/devsandbox/revoke-login.sh`.
+  - `devctl/sandbox.py` runs `credential_sweep` before launch and `verify-inside.py` proves isolation from inside the container (`sandbox-evidence.json`).
+- **Hard limits & retention:** Default per-run caps in `dev-worker@1`: `7200` s wall time, `500` model calls, `20,000,000` tokens, `2000` tool calls, `2` children, child depth `1`, `20` retries, USD `5` spend; re-checked at `VERIFYING` so late-turn overruns become `BUDGET_EXHAUSTED` / `TIMED_OUT`. Redacted session artifacts and `provenance.json` are retained for `90` days and pruned by `devctl cleanup`.
 
 
 ---
@@ -11988,6 +12382,191 @@ Not measured for the session. All tests use the fake harness and spend nothing.
 
 ## Docs updated
 `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`, `docs/ai/openhands-prime-development-factory.md`, `docs/ai/prime-worker-adapter.md`, `docs/ai/openhands-controller-start.md`, `docs/DECISION_REGISTER.md`, `docs/security/audit-ledger.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
+
+
+---
+
+# FILE: `evidence/R0/R0-012/independent-review.md`
+
+# Independent Security Reviews — R0-012 Autonomous Development Sandbox and Supply-Chain Controls
+
+Date: 2026-12-22. Branch: `feat/R0-012-dev-sandbox-supply-chain`.
+
+Two separate read-only adversarial reviews were run from independent model families against the complete R0-012 diff (Python control plane, supply-chain gate, CI protected-paths, host sandbox stack, and Proposed ADRs 0041–0044), followed by post-repair re-reviews after every code and policy fix.
+
+## Reviewers
+
+| Pass | Reviewer / Harness | Model & Effort | Scope | Outcome |
+|---|---|---|---|---|
+| Round 1A | Codex CLI (`0.179.0`, `-s read-only`) | `gpt-6.3-astra` (high) | `devctl/`, `tools/supply_chain_check.py`, `tools/ci_run.py`, `.github/protected-paths`, ADRs 0041–0044 | `REQUEST_CHANGES` (7 blockers, 13 majors, 4 minors, 2 notes) |
+| Round 1B | Claude Code CLI (`2.1.353`, `--permission-mode plan`, read-only tools) | `claude-opus-5-6` (high) | `infra/devsandbox/*` (`run-sandbox`, `proxy.py`, `verify-inside.py`, `sandbox.nft`, systemd unit, `Dockerfile`, `install.sh`, `revoke-login.sh`, profile) | `REQUEST_CHANGES` (5 blockers, 9 majors, 7 minors, 4 notes) |
+| Round 2A | Codex CLI (`-s read-only`) | `gpt-6.3-astra` (high) | Post-repair re-review of Python control plane, supply-chain gate, lease lifecycle, docs | `REQUEST_CHANGES` (5 remaining code/policy items) |
+| Round 2B | Claude Code CLI (read-only tools) | `claude-opus-5-6` (high) | Post-repair re-review of host/container stack and cross-UID/sudo lifecycle | `REQUEST_CHANGES` (`N1–N6`, `B2`, `B3`, `M6`) |
+| Round 3 | Claude Code CLI (read-only tools) | `claude-opus-5-6` (medium) | Targeted verification of `N1–N6`, `B2`, `B3`, `M6`, Docker `>= 25.0.5` | Confirmed `N1`, `N2`, `N4`, `N5`, `N6`, `B2`, `B3`, `M6` **CLOSED**; caught 2 remaining `N3` root-`sudo` timeout/handshake paths (both fixed immediately after with regression tests) |
+
+## Code and Policy Findings Closed
+
+### Host, container, and network isolation (`infra/devsandbox/`)
+- **B1 (Gate home & sweep roots):** `verify-inside.py` sweeps `/workspace`, `/session`, and `HOME`, and adds `gate_home_isolated` confirming `/home/presence-gate` is unreadable from `presence-worker`.
+- **B2 & N1 (Cross-UID access, host `.git`, symlink-safe permission repair):** `run-sandbox` mounts worktree `.git` read-only and repairs permissions via `os.fwalk(..., follow_symlinks=False)` + `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=...)` + `os.fstat` + `os.fchmod` (stripping setuid/setgid on files and ignoring symlinks, closing the `presence-devctl → root` TOCTOU escalation `N1`). `run-sandbox stop` runs `repair_run_permissions` after containers stop so worker/gate-created files are scrubbable and removable by `presence-devctl`. Top-level `.git` only is skipped so nested worker `.git` directories cannot block cleanup. Regression test: `test_prepare_shared_tree_does_not_follow_symlinks_and_repairs_permissions`.
+- **B3 (Writable `HOME` & Claude resume under gVisor):** `run-sandbox` mounts uid/gid-owned `tmpfs` for worker/gate/verify `HOME` (`uid=21001/21002,gid=21000,mode=0700`) and bind-mounts persistent `<base>/claude-state` (`os.lchown` to `21001:21000`) to `/home/presence-worker/.claude:rw` before overlaying `.credentials.json:ro`, keeping `~/.claude` writable under gVisor and preserving `--resume` state across attempts.
+- **B4 & N4 (API proxy network split & `NO_PROXY`):** Split into two `--internal` `enable_icc=false` Docker bridges: `presence-sandbox` (`br-presence`, `10.88.0.0/24`, `:3128` only) for subscription workers, subscription `verify`, and gates; `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, `:3128` + `:3129`) for API workers. `run-sandbox` sets `NO_PROXY=localhost,127.0.0.1,10.88.1.1` (plus lowercase proxy env vars) on API runs so clients connect directly to `:3129`.
+- **B5 & N5 (Firewall reload & gateway probes):** `presence-devsandbox-proxy.service` reloads `sandbox.nft` via `ExecStartPre=+/usr/sbin/nft -f ...`; `run-sandbox` checks `nft list table inet presence_sandbox` contains `chain input`, `chain forward`, and `drop` before launching any container; `verify-inside.py` probes Data VM (`10.77.10.30:5432`), Core VM (`10.77.10.20:8000`), Proxmox bridge (`10.77.20.1:22`), both sandbox gateways (`10.88.0.1:22`, `10.88.1.1:22`), inference ports (`8080`, `8188`), and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs), and requires HTTP `403` on `egress_denied:example.com`.
+- **N6 & M7 (Per-run proxy attribution, lease auth & cap):** `run-sandbox` allocates static container IPs under `fcntl.flock` (querying Docker inside the lock, 120s startup grace window, `0o022` dir permission check), writes `/run/presence-proxy/leases/<ip>.json`, and removes leases in `stop`. `install.sh` installs `/etc/tmpfiles.d/presence-devsandbox.conf` and requires Docker Engine `>= 25.0.5` (`CVE-2024-29018`, accepting `+` distro suffixes). `proxy.py` logs `run_id` on every decision, authorizes only `credential_class == "api"` leases on `:3129` (`verify` gets a non-API lease), and enforces a per-run request cap (`429 proxy_request_limit`).
+- **Dockerfile & `revoke-login.sh`:** `Dockerfile` pins `debian:trixie-slim@sha256:...`, SHA-256 checks `uv`, `pnpm`, and `Node 26.13.1`, bakes `Python 3.15.2`, copies `sandbox.py` and `verify-inside.py`, and ends as non-root `presence-worker`. `revoke-login.sh` prints the remote revocation step first, stops all containers (including created/exited via `docker ps --all`), and deletes the login file as `presence-worker` with symlink refusal.
+
+### Development controller and adapters (`apps/core/presence_core/devctl/`)
+- **N2 (Controller files outside worker-writable `/session`):** `events.jsonl` and `controller-settings.json` moved to `<base>/` (never mounted writable into the container) and opened with `os.O_NOFOLLOW` (before spawning the worker process); `run-sandbox` maps `--settings` exclusively to `/etc/presence/controller-settings.json:ro`. Regression test: `test_events_log_refuses_planted_symlink_and_kill_tolerates_permission_error`.
+- **N3 & B6 (Root-owned `sudo` child kill, gate/verify timeouts, handshake stop):** `_stop_sandbox(run)` runs before `stop_tree()` / `kill_run_processes()` in `_finish_worker`, `recover_orphaned_run`, `cancel_run`, and `HandshakeError`. `kill_run_processes` catches `PermissionError` and tracks `proc.poll() is None`. `_run_interruptible` replaces `subprocess.run(..., timeout=...)` in `_run_gates` and `verify_sandbox`, calling `_stop_sandbox(run)` before reaping so a root-owned `sudo` child never hangs or raises uncaught `PermissionError`. A failed stop on `VERIFYING` or `HandshakeError` moves the run to `State.ORPHANED` (`tree_survived`) instead of `VERIFYING` / `WORKER_FAILED`. Regression tests: `test_failed_sandbox_stop_moves_run_to_orphaned_not_verifying`, `test_handshake_failure_stops_sandbox_and_marks_orphaned_if_stop_fails`, `test_gate_timeout_stops_sandbox_even_when_kill_raises_permission_error`.
+- **B2 (`git` host-execution hardening) & M2 (Path quoting/renames):** `devctl/git.py` applies `SAFE_GIT_FLAGS` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.sshCommand=false`, `filter.lfs.process=false`) on every `git` call and uses `-z --no-renames` for path extraction.
+- **M3 (Strict `verify_sandbox` contract):** `controller.verify_sandbox` verifies `ok is True`, exact `credential_class` match, presence of all mandatory checks (`credential_sweep`, `gate_home_isolated`, `read_only_root`, `no_runtime_sockets`, `not_root`, `proxy_configured`, `egress_denied:example.com`, plus `api_proxy_blocked` on subscription runs), and `ok is True` on every check.
+- **M6 (Fail-closed artifact scrubbing & diff redaction):** `write_provenance` redacts `changes.diff` before writing and scrubs both `session/` and `claude-state/`. `sandbox.scrub_artifacts` removes unreadable/binary files and raises `SandboxError` if removal fails (regression test: `test_scrub_fails_closed_when_unreadable_artifact_cannot_be_removed`).
+- **B7 (Cumulative limits & retention):** `_over_limit` sums prior `UsageRecord` rows across resumes; `artifact_retention_days` loads from the sandbox profile; `cleanup_orphans` tracks and reports `errors`.
+
+### Supply-chain gate and CI (`tools/`, `.github/`)
+- **M2 & protected paths:** `tools/ci_run.py` reads protected patterns from `git show <base>:.github/protected-paths` and diffs with `-z --no-renames`. `.github/protected-paths` covers `GNUmakefile`, `makefile`, `Makefile`, `.dockerignore`, `.githooks/*`, `infra/devsandbox/*`, `infra/tests/*`, `tools/supply_chain_check.py`, `tools/tests/*`, `apps/core/presence_core/devctl/*`, and package-manager config files (`.npmrc`, `pnpm-workspace.yaml`, `.pnpmfile.cjs`, `uv.toml`).
+- **M4, M5 & M9 (`tools/supply_chain_check.py`, `tools/gate_selftest.sh`):** Order-independent SPDX `OR`/`AND` parsing; conflicting classifier refusal; numeric Python directory sorting; pinned `node@runtime:26.13.1` review; full base64 byte-length SRI integrity validation (`sha256`/`sha384`/`sha512`); spaced `.npmrc` and `pnpm-workspace.yaml` checks; `COPY --from=`, `# syntax=`, `${VAR:-default}`, and fail-closed unresolved `${VAR}` image checks; Docker-free workspace secret scan; clean baselines and specific failure-reason assertions for `uv audit`, `scan-staged`, and `supply-chain` in `gate_selftest.sh`; Python 3.12 AST compatibility verified by `test_standalone_scripts_parse_on_python_3_12`.
+
+## Remaining Open Items (Worker VM Hardware, Deferred Scope, and Owner Decisions)
+
+These items cannot be closed on a dev workstation without the Worker VM (`VM 140`) or owner architectural sign-off; all are documented in [report.md](report.md):
+1. **Owner ADR decisions (`Status: Proposed`):** Accept, amend, or reject `ADR-0041` through `ADR-0044` (notably `ADR-0043` shell-read residual risk on the subscription login vs R0-012 rev 3 wording, and `ADR-0042` request-cap vs full USD metering at the proxy).
+2. **Worker VM live evidence (required before R0-010 exit audit):** Real `docker build` with verified SHA-256 digests, `install.sh`, `run-sandbox verify` in both `subscription` and `api` modes (confirming gVisor isolation, reboot firewall persistence, gateway timeout drops, and real harness API/subscription handshake behavior), live harness-login revoke/re-issue drill (`revoke-login.sh`), live container kill-drill under real `sudo`, and measured build/startup overhead.
+3. **Deferred hardening follow-ups (documented in `report.md`):** Host-level 20 GB disk quota enforcement on bind-mounted worktrees (beyond `tmpfs` sizes), persistent proxy request-cap storage across proxy restarts, fresh verification-worktree `node_modules`/`.venv` provisioning inside the Docker-less gate container on the Worker VM, and workflow-level base-commit enforcement of `.github/protected-paths` before executing PR scripts.
+
+
+---
+
+# FILE: `evidence/R0/R0-012/report.md`
+
+# Implementation Report — R0-012 Autonomous Development Sandbox and Supply-Chain Controls
+
+Written 2026-12-22. Spec: [R0-012](../../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3 (its "ADR-0030 amendments" section overrides older text). Decisions: ADR-0026, ADR-0027, ADR-0030, ADR-0033 §3, ADR-0040 (Proposed), and new Proposed ADRs [ADR-0041](../../../docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md) through [ADR-0044](../../../docs/adrs/ADR-0044-in-house-egress-proxy.md).
+
+- Starting commit: `5993246` (from PR #10 / R0-011), continued from WIP commit `0ccd745` merged with Django `6.1.4` security patch `b942b38` (PR #13) at `f3be9b1`.
+- Resulting commit: head of branch `feat/R0-012-dev-sandbox-supply-chain`. It contains this report, so it cannot name its own hash.
+- Execution profile: operator-supervised multi-model development session on the local CachyOS workstation (single working folder, no sibling worktrees). Host/network install scripts were written and offline-tested only; nothing was applied to the workstation or Worker VM.
+- Harness: Antigravity (orchestration, integration, CI, final repairs), Claude Code CLI `2.1.353` (host sandbox stack & independent security reviews), Codex CLI `0.179.0` (proxy implementation & independent security reviews).
+- Model: Gemini Neon (XHigh) + Claude Opus 5.6 (`claude-opus-5-6`, high/medium) + Codex `gpt-6.3-astra` (high).
+- Reasoning: high / XHigh across implementation and adversarial reviews; medium for final targeted verification.
+- Task/spec hash: sha256 `49095656edc41e880167ef553cbbf804d1a67fd3e3ed65110610bfd28be7199a` of `specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md`.
+- Changed files: see `git diff --stat main..feat/R0-012-dev-sandbox-supply-chain`.
+  - New:
+    - `tools/supply_chain_check.py`, `tools/tests/test_supply_chain.py`, `.dockerignore`;
+    - `infra/devsandbox/`: `run-sandbox`, `proxy.py`, `verify-inside.py`, `sandbox.nft`, `presence-devsandbox-proxy.service`, `Dockerfile`, `install.sh`, `revoke-login.sh`, `license-reviews.json`, `profiles/dev-worker.v1.json`, `gate-policies/r0-default.v1.json`, `gate-policies/r0-default.v2.json`;
+    - `infra/tests/test_devsandbox.py`;
+    - `apps/core/presence_core/devctl/sandbox.py`;
+    - `contracts/schemas/`: `sandbox-profile.schema.json`, `gate-policy.schema.json`, `run-provenance.schema.json`;
+    - `docs/adrs/ADR-0041` through `ADR-0044`, `docs/runbooks/dev-sandbox.md`;
+    - `evidence/R0/R0-012/report.md`, `evidence/R0/R0-012/independent-review.md`.
+  - Changed:
+    - `Makefile`, `tools/ci_run.py`, `tools/gate_selftest.sh`, `.github/protected-paths`, `pyproject.toml`, `uv.lock` (merged `django==6.1.4` from PR #13);
+    - `apps/core/presence_core/settings.py`, `apps/core/presence_core/devctl/{adapters.py,contracts.py,controller.py,fake_harness.py,git.py,tests.py}`, `apps/core/presence_core/management/commands/devctl.py`;
+    - `contracts/schemas/development-run.schema.json`, `contracts/tests/test_schemas.py`;
+    - `CHANGELOG.md`, `docs/ai/code-provenance-and-dependencies.md`, `docs/operations/development-controller.md`, `docs/security/autonomous-development-security.md`, `docs/handoff/STATUS.md`, `docs/handoff/log/2026-12-22-r0-012-complete.md`, compiled docs (`docs/INDEX.md`, `docs/MASTER_SPEC.md`, `docs/COMPLETE_CONTEXT_EXPORT.md`).
+- Dependencies: none added for R0-012. All new host, proxy, launcher, verification, and supply-chain tools use the Python 3.12+ standard library only (`ast.parse(..., feature_version=(3, 12))` verified by unit test). Prerequisite security patch PR #13 (`b942b38`) bumped `django` `6.1.3 → 6.1.4` (`make audit` reports 0 vulnerabilities).
+- Migrations: none.
+- Rollback: revert the PR branch. No database schema changes were added and no Worker VM host state is changed until the operator runs `infra/devsandbox/install.sh`.
+
+## What was built
+
+- **Versioned contracts and policies** (started in `0ccd745`, completed here):
+  - `infra/devsandbox/profiles/dev-worker.v1.json` (gVisor `runsc`, read-only root, non-root `presence-worker`/`presence-gate`, no Docker socket, explicit egress allow-list including Anthropic, DeepSeek, and Google/Gemini hosts, resource limits, 90-day retention).
+  - `infra/devsandbox/gate-policies/r0-default.v1.json` and `r0-default.v2.json` (adds `make supply-chain` and `python3 tools/supply_chain_check.py`).
+  - Schemas `sandbox-profile.schema.json`, `gate-policy.schema.json`, `run-provenance.schema.json`, and updated `development-run.schema.json`.
+- **Supply-chain gate (`tools/supply_chain_check.py`):**
+  - Enforces official PyPI/npm registries, SHA-256 hashes in `uv.lock`, full base64 byte-length SRI hashes (`sha256`/`sha384`/`sha512`) in `pnpm-lock.yaml`, `.venv` reconciliation against `uv.lock`, `.npmrc` and `pnpm-workspace.yaml` policy checks, ADR-0033 license policy with order-independent SPDX parsing and protected `infra/devsandbox/license-reviews.json`, npm install-script refusal, `@sha256:` image pinning across Compose/Dockerfiles/Makefile/workflows (including `COPY --from=`, `# syntax=`, `${VAR:-default}`, and fail-closed unresolved `${VAR}`), and a Docker-free workspace secret scan.
+  - Wired into `Makefile` (`make supply-chain`), `tools/ci_run.py` (`supply-chain` stage), and `tools/gate_selftest.sh` (clean baselines + seeded GPL-3.0-only, vulnerable Django 4.2.0, and credential rejections).
+  - Hardened `.github/protected-paths` (including `GNUmakefile`, `makefile`, `infra/devsandbox/*`, `tools/supply_chain_check.py`, `apps/core/presence_core/devctl/*`, and package-manager configs) and fixed `tools/ci_run.py` to diff with `-z --no-renames` against patterns read from the base commit.
+- **Host sandbox stack (`infra/devsandbox/`):**
+  - `run-sandbox`: root-owned (`0755`) launcher invoked exclusively via `sudo` by `presence-devctl`; fail-closed UUID/cwd/profile/firewall validation; symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` cross-UID permission repair before launch and after `stop`; persistent `claude-state` mount + uid/gid-owned tmpfs `HOME`; read-only `.git` and `/etc/presence/controller-settings.json` mounts; locked static IP + `/run/presence-proxy/leases/<ip>.json` allocation and cleanup; separate bridges (`presence-sandbox` vs `presence-sandbox-api`) and `NO_PROXY=localhost,127.0.0.1,10.88.1.1` on API runs.
+  - `proxy.py`: stdlib dual-listener service (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list with DNS-rebinding/private-CIDR IP pinning, and `10.88.1.1:3129` key-injecting reverse proxy for Anthropic, DeepSeek, and Google/Gemini reading keys per request from `/etc/presence/proxy/keys/`), per-IP lease authorization, per-run request cap (`429`), request-smuggling refusal, Google query-param stripping, structured JSON logs with `run_id` and zero secret leakage.
+  - `verify-inside.py`: in-container verification checking credential sweep, `gate_home_isolated`, read-only root, runtime sockets, non-root UID, private/Data/Core/gateway/inference unreachability, `api_proxy_blocked` on subscription runs, HTTP `403` on denied egress, and HTTP `200` on allowed egress.
+  - `sandbox.nft`, `presence-devsandbox-proxy.service` (`ExecStartPre=+/usr/sbin/nft -f ...`, strict systemd hardening), digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5`, `runsc`, 4 UIDs `21000..21003`, two `--internal` `enable_icc=false` networks, `tmpfiles.d`, `visudo -cf`), and `revoke-login.sh`.
+- **Controller & adapter hardening (`apps/core/presence_core/devctl/`):**
+  - Mandatory pre-launch `verify_sandbox` enforcing JSON contract, `credential_class`, and all required checks; `SAFE_GIT_FLAGS` and `-z --no-renames` in `git.py`; `events.jsonl` and `controller-settings.json` moved outside worker-writable `session/` with `O_NOFOLLOW`; `_stop_sandbox` ordered before `stop_tree`/`kill_run_processes` and wired into `HandshakeError` and `_run_interruptible` gate/verify timeouts (tolerating `PermissionError` on root-owned `sudo` children); fail-closed `scrub_artifacts` + redacted `changes.diff` + `claude-state` scrubbing; cumulative `_over_limit` across resumes; `cleanup_orphans` / `manage.py devctl cleanup`.
+
+## Tests
+
+All tests and deterministic gates ran locally on the final working tree on 2026-12-22:
+
+| Stage / Command | Result |
+|---|---|
+| `static` (`ruff format --check`, `biome format`, `ruff check`, `biome lint`, `mypy` on 84 files, `tsc --noEmit`) | passed (0 issues) |
+| `unit` (105 core unit tests, 3 schema tests, 17 supply-chain tests, 35 devsandbox tests including live loopback proxy/launcher/lease/symlink/py312 tests, web tests) | passed |
+| `integration` (108 Django/PostgreSQL/RLS/devctl integration tests including kill drills, handshake/gate-timeout sudo tests + 9 Temporal worker integration tests) | passed |
+| `security` (`uv audit` 0 vulns, `pnpm audit` 0 vulns, `gitleaks` 0 leaks) | passed |
+| `supply-chain` (`make supply-chain`: python=35/lock=36, npm=32/lock=109, images=6, secrets_scanned=466, reviews_used=5, violations=0) | passed |
+| `protected-paths` (`tools/ci_run.py protected-paths`) | passed locally; verified fail-closed against `main` in review |
+| `gate-selftest` (`tools/gate_selftest.sh`: all 12 seeded negative checks including `uv audit`, `scan-staged`, and GPL `supply-chain`) | passed |
+| `python3 tools/build_docs.py` | `links: ok` |
+
+## Security checks
+
+- Zero production or client secrets in code, tests, fixtures, or container environments (`gitleaks` + workspace scanner clean).
+- Zero API keys inside worker containers (`ADR-0042`); subscription login never mounted on API or gate containers (`ADR-0043`); `presence-devctl` has no `docker` group membership (`ADR-0041`).
+- Two independent read-only adversarial reviews (Codex `gpt-6.3-astra` high + Claude Code `claude-opus-5-6` high) plus post-repair re-reviews closed all code-level privilege-escalation, symlink, `sudo`-kill, timeout, firewall-check, lease-race, evidence-contract, and supply-chain findings. Full log: [independent-review.md](independent-review.md).
+
+## Acceptance criteria
+
+| Criterion (R0-012 rev 3 + ADR-0030 amendments) | Status | Notes |
+|---|---|---|
+| Versioned sandbox profile, gate policies, provenance schemas | **yes** | `dev-worker@1`, `r0-default@1/@2`, 4 JSON schemas tested |
+| Unsandboxed runs refused by default (`allow_unsandboxed=False`) | **yes** | `controller.verify_sandbox` + unit/integration tests |
+| Separate Unix users + root-only launcher (no `docker` group on controller) | **yes (code & offline tests)** | Proposed `ADR-0041`; operator applies `install.sh` on VM 140 |
+| Egress proxy allow-list, DNS-rebinding/SSRF checks, structured logging | **yes (code & loopback tests)** | Proposed `ADR-0044`; 35 tests in `test_devsandbox.py` |
+| API-key injection at host proxy; zero API keys in sandbox | **yes (code & loopback tests)** | Proposed `ADR-0042`; dual bridges + lease auth + request cap |
+| Subscription login isolation (`:ro`, never on API/gate, revoke script) | **partial — owner ADR decision** | `ADR-0043` records same-UID shell-read residual risk vs rev 3 wording; awaiting owner acceptance/amendment |
+| Pre-launch credential sweep + fail-closed session artifact scrubbing | **yes** | `devctl/sandbox.py`, `verify-inside.py`, regression tests |
+| Cumulative tool-call / token / wall-time / USD limits + kill drills | **yes (offline/fake harness)** | Live Worker VM container kill drill open |
+| Supply-chain gate (`uv.lock`, `pnpm-lock.yaml`, licenses, `@sha256:`, secrets) | **yes** | `make supply-chain`, CI stage, `gate_selftest.sh` GPL seed |
+| Per-run `provenance.json` + 90-day retention + `devctl cleanup` | **yes** | `write_provenance`, `cleanup_orphans`, `devctl.provenance_written` |
+| **DoD:** Live `runsc` `verify-inside.py` evidence on Worker VM | **open (Worker VM)** | Requires operator run on VM 140 (commands below) |
+| **DoD:** Live revoke/re-issue drill (`revoke-login.sh`) | **open (Worker VM)** | Requires operator run on VM 140 |
+| **DoD:** Live container kill drill + measured build/startup overhead | **open (Worker VM)** | Requires operator run on VM 140 |
+| **DoD:** Independent security review of sandbox & supply-chain code | **yes** | Codex `gpt-6.3-astra` + Claude Opus 5.6 ([independent-review.md](independent-review.md)) |
+
+## Operator Worker VM commands (run on VM 140 after reviewing PR & ADRs)
+
+Follow [docs/runbooks/dev-sandbox.md](../../../docs/runbooks/dev-sandbox.md) on the Worker VM (`VM 140`, Docker Engine `>= 25.0.5` + `runsc` + `nftables`):
+
+```bash
+# 1. Independently verify SHA-256 digests of uv 0.13.10, pnpm 12.23.0, and Node 26.13.1, then build:
+docker build -f infra/devsandbox/Dockerfile -t presence/dev-worker:v1 \
+  --build-arg UV_SHA256=<sha256> --build-arg PNPM_SHA256=<sha256> --build-arg NODE_SHA256=<sha256> .
+
+# 2. Install users, launcher, proxy, sudoers, tmpfiles.d, Docker networks, and nftables:
+sudo infra/devsandbox/install.sh
+
+# 3. Populate development-only API keys (0600, presence-proxy) and/or Claude login (0600, presence-worker), then verify:
+TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class api "$TEST_RUN_ID"
+
+# 4. Run the login revocation drill and save redacted evidence under evidence/R0/R0-012/:
+sudo infra/devsandbox/revoke-login.sh
+```
+
+## Reviewer
+
+Independent reviews by Codex (`gpt-6.3-astra`, high) and Claude Code (`claude-opus-5-6`, high/medium) on 2026-12-22; full history in [independent-review.md](independent-review.md). Draft PR awaits owner review, protected-path label (`owner-approved-protected-change`, applied only by the owner), and decisions on Proposed ADRs 0041–0044.
+
+## Cost/tokens/cache
+
+Not totaled across CLI sessions; all automated tests use the fake harness and loopback servers with zero live provider API spend.
+
+## Known limitations
+
+- **Worker VM hardware verification open:** gVisor `runsc` runtime, real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime API-mode handshake behavior (`ANTHROPIC_BASE_URL` without a raw key in container env), live `revoke-login.sh`, and live container kill drills have not run on VM 140 yet.
+- **20 GB worktree disk quota:** `dev-worker.v1.json` declares `disk_gb: 20` and `run-sandbox` bounds all `tmpfs` mounts, but bind-mounted Git worktrees do not yet enforce a host XFS/ext4 project quota.
+- **Proxy request-cap persistence & dollar metering:** `proxy.py`'s per-run 500-request cap is held in memory (resets on proxy service restart) and does not meter provider USD directly (tracked cumulatively in `devctl/controller.py`; full response-body metering deferred to R1 per `ADR-0042`).
+- **Fresh verification worktree dependencies in gate container:** `r0-default.v2.json` runs `make check` in a fresh detached worktree; on the Worker VM, either pre-warmed `.venv`/`node_modules` caches or a bootstrap step in the gate image/cache is needed before running `r0-default@2` inside the container.
+- **CI workflow self-modification boundary:** GitHub Actions executes `tools/ci_run.py` from the PR checkout; base-commit protected-path enforcement should also be checked in the workflow YAML before invoking PR scripts (owner-approved `.github/*` change).
+- **Pre-existing non-R0-012 observations:** `devctl/views.py` operator endpoints now authorize `Person.is_operator` from R0-004 even though older module docstrings still mention 403; `identity/audit.py` remains on its R0-004 shim.
+
+## Docs updated
+
+`docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md`, `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md`, `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`, `docs/adrs/ADR-0044-in-house-egress-proxy.md`, `docs/runbooks/dev-sandbox.md`, `docs/operations/development-controller.md`, `docs/security/autonomous-development-security.md`, `docs/ai/code-provenance-and-dependencies.md`, `CHANGELOG.md`, `docs/handoff/STATUS.md`, `docs/handoff/log/2026-12-22-r0-012-complete.md`, `docs/INDEX.md`, `docs/MASTER_SPEC.md`, `docs/COMPLETE_CONTEXT_EXPORT.md`.
 
 
 ---

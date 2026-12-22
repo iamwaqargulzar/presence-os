@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+.mypy_cache
+.ruff_cache
+.pytest_cache
+__pycache__
+apps/web/node_modules
+apps/web/.next
+reports
+var
+*.log
+*.pem
+*.key
+.claude

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-22 — R0-012 autonomous development sandbox and supply-chain controls
+
+- Versioned sandbox profile (`infra/devsandbox/profiles/dev-worker.v1.json`), gate policies (`r0-default.v1.json`, `r0-default.v2.json`), and contract schemas (`sandbox-profile`, `gate-policy`, `run-provenance`); `development-run.schema.json` references provenance and pinned profile/policy revisions.
+- `presence_core.devctl`: mandatory pre-launch sandbox verification (`verify_sandbox`, `devctl/sandbox.py` credential sweep and session artifact scrubbing), tool-call and USD cost limits re-checked at `VERIFYING`, pinned gate-policy revisions, `foreign_licence_notice` deterministic review check, per-run `provenance.json` + `devctl.provenance_written` audit event, `cleanup_orphans` / `manage.py devctl cleanup`, sandboxed container handshake paths (`/workspace`, `/session`), and strict separation between `--credential-class subscription` and `--credential-class api`.
+- Supply-chain gate `tools/supply_chain_check.py` (`make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` GPL seed, protected `infra/devsandbox/license-reviews.json`): checks `uv.lock` and `pnpm-lock.yaml` registries/hashes, ADR-0033 license policy, npm install scripts, and `@sha256:` container image pinning.
+- Host sandbox stack under `infra/devsandbox/` with offline tests in `infra/tests/test_devsandbox.py`: root launcher `run-sandbox` (`worker`, `gate`, `verify`, `stop`, `list`, `--dry-run`, static IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair), in-container `verify-inside.py`, in-house dual-listener `proxy.py` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list and `10.88.1.1:3129` API-key reverse proxy on separate bridge `br-presence-api` for Anthropic, DeepSeek, and Google/Gemini), `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`) and `revoke-login.sh`.
+- Proposed ADRs `ADR-0041` to `ADR-0044`, runbook `docs/runbooks/dev-sandbox.md`, and PR #10 finding N2 documented in `docs/operations/development-controller.md`.
+
 ## 2026-12-22 — Security patch: Django 6.1.4
 
 - Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.

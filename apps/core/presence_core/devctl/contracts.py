@@ -148,6 +148,8 @@ class RunSpec:
     env: Mapping[str, str] = field(default_factory=dict)  # never production secrets (ADR-0027)
     limits: Limits = Limits()
     harness_login: str | None = None  # the harness's own login file; its tools are denied it (R0-012)
+    container_workspace: str | None = None  # inside a sandbox container the harness reports /workspace
+    container_session_dir: str | None = None  # and /session rather than the host worktree paths
 
 
 class HandshakeError(Exception):
@@ -164,8 +166,8 @@ def handshake_mismatches(spec: RunSpec, observed: Mapping[str, Any], checked: Se
         "version": spec.harness_version,
         "model": spec.provider_model_id,
         "reasoning": dict(spec.reasoning),
-        "cwd": str(spec.workspace.resolve()),
-        "session_dir": str(spec.session_dir.resolve()),
+        "cwd": spec.container_workspace or str(spec.workspace.resolve()),
+        "session_dir": spec.container_session_dir or str(spec.session_dir.resolve()),
     }
     bad = [f"{name}:{observed.get(name)!r}" for name in checked if observed.get(name) != expected.get(name)]
     if observed.get("children"):
