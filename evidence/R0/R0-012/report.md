@@ -52,11 +52,11 @@ All tests and deterministic gates ran locally on the final working tree on 2026-
 | Stage / Command | Result |
 |---|---|
 | `static` (`ruff format --check`, `biome format`, `ruff check`, `biome lint`, `mypy` on 84 files, `tsc --noEmit`) | passed (0 issues) |
-| `unit` (105 core unit tests, 3 schema tests, 17 supply-chain tests, 35 devsandbox tests including live loopback proxy/launcher/lease/symlink/py312 tests, web tests) | passed |
+| `unit` (105 core unit tests, 3 schema tests, 17 supply-chain tests, 36 devsandbox tests including live loopback proxy/launcher/lease/persistence/symlink/py312 tests, web tests) | passed |
 | `integration` (108 Django/PostgreSQL/RLS/devctl integration tests including kill drills, handshake/gate-timeout sudo tests + 9 Temporal worker integration tests) | passed |
 | `security` (`uv audit` 0 vulns, `pnpm audit` 0 vulns, `gitleaks` 0 leaks) | passed |
 | `supply-chain` (`make supply-chain`: python=35/lock=36, npm=32/lock=109, images=6, secrets_scanned=466, reviews_used=5, violations=0) | passed |
-| `protected-paths` (`tools/ci_run.py protected-paths` + `.github/workflows/ci.yml` base-commit step) | passed locally; verified fail-closed on GitHub Actions run `51086754175` (all 6 other stages passed on Ubuntu runner) |
+| `protected-paths` (`tools/ci_run.py protected-paths` + `.github/workflows/ci.yml` base-commit step) | passed locally; verified fail-closed on GitHub Actions run `51090070606` (all 6 other stages passed on Ubuntu runner; protected-paths expanded to cover security test suites and PresenceBench verifier) |
 | `gate-selftest` (`tools/gate_selftest.sh`: all 12 seeded negative checks including `uv audit`, `scan-staged`, and GPL `supply-chain`) | passed |
 | `python3 tools/build_docs.py` | `links: ok` |
 

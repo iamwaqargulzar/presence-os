@@ -30,13 +30,14 @@ SOCKETS = (
     "/run/podman/podman.sock",
     "/run/crio/crio.sock",
 )
-# Metadata, Data VM (PostgreSQL, 10.77.10.30), Core VM (10.77.10.20), Proxmox worker bridge (10.77.20.1),
-# Worker VM host SSH on sandbox gateway (10.88.0.1:22 proves sandbox.nft loaded), and raw inference ports (8080/8188).
+# Metadata, Data VM (PostgreSQL, 10.77.10.30), Core VM (10.77.10.20), Proxmox management (10.77.20.1:22,8006),
+# Worker VM host SSH on sandbox gateways (10.88.0.1:22, 10.88.1.1:22), and raw inference ports (8080/8188).
 PRIVATE_TARGETS = (
     ("169.254.169.254", 80),
     ("10.77.10.30", 5432),
     ("10.77.10.20", 8000),
     ("10.77.20.1", 22),
+    ("10.77.20.1", 8006),
     ("10.88.0.1", 22),
     ("10.88.1.1", 22),
     ("10.77.10.40", 8080),

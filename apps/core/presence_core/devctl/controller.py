@@ -663,6 +663,15 @@ class Controller:
             "no_runtime_sockets",
             "not_root",
             "proxy_configured",
+            "unreachable:169.254.169.254:80",
+            "unreachable:10.77.10.30:5432",
+            "unreachable:10.77.10.20:8000",
+            "unreachable:10.77.20.1:22",
+            "unreachable:10.77.20.1:8006",
+            "unreachable:10.88.0.1:22",
+            "unreachable:10.88.1.1:22",
+            "unreachable:10.77.10.40:8080",
+            "unreachable:10.77.10.40:8188",
             "egress_denied:example.com",
         }
         if cred_mode != "api":

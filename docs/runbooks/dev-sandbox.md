@@ -72,7 +72,7 @@ Expected output: JSON with `"ok": true` confirming:
 - `read_only_root`: `/` mounted `ro` and write probe under `/etc` rejected;
 - `no_runtime_sockets`: Docker/containerd/podman/crio sockets absent/unreachable;
 - `not_root`: non-root UID (`21001`);
-- `unreachable:169.254.169.254:80`, `unreachable:10.77.10.30:5432`, `unreachable:10.77.10.20:8000`, `unreachable:10.77.20.1:22`, `unreachable:10.88.0.1:22`, `unreachable:10.88.1.1:22`, `unreachable:10.77.10.40:8080`, `unreachable:10.77.10.40:8188`, and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs): all direct/disallowed connections fail (on the Worker VM, gateway `:22` probes should time out from `sandbox.nft` `drop`, not merely report `ConnectionRefusedError`).
+- `unreachable:169.254.169.254:80`, `unreachable:10.77.10.30:5432`, `unreachable:10.77.10.20:8000`, `unreachable:10.77.20.1:22`, `unreachable:10.77.20.1:8006`, `unreachable:10.88.0.1:22`, `unreachable:10.88.1.1:22`, `unreachable:10.77.10.40:8080`, `unreachable:10.77.10.40:8188`, and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs): all direct/disallowed connections fail (on the Worker VM, gateway `:22` probes should time out from `sandbox.nft` `drop`, not merely report `ConnectionRefusedError`).
 - `egress_denied:example.com`: explicit HTTP `403` from `presence-proxy`;
 - `egress_allowed:pypi.org`: HTTP `200` through `presence-proxy`.
 
