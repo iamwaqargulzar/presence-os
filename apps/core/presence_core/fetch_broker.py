@@ -343,6 +343,11 @@ def _request(
         sock = connector(address, target.port, remaining)
     except OSError:
         raise FetchError("connect") from None
+    remaining = deadline - time.monotonic()  # connect time counts against the whole-fetch deadline
+    if remaining <= 0:
+        sock.close()
+        raise FetchError("timeout")
+    sock.settimeout(remaining)
     # A watchdog shuts the current socket at the deadline, so a server that trickles bytes (TLS handshake, headers
     # or body) cannot hold the fetch open. It holds a list because wrapping for TLS replaces the socket object.
     current = [sock]
@@ -357,26 +362,31 @@ def _request(
         conn.sock = sock  # connected to the checked address; http.client never resolves the name itself
         conn.request("GET", target.path, headers={"User-Agent": "PresenceFetchBroker/1", "Accept-Encoding": "identity"})
         response = conn.getresponse()
-        headers = {k.lower(): v for k, v in response.getheaders()}
-        if response.status in _REDIRECTS:
-            return response.status, headers, b""
-        content_type = headers.get("content-type", "").split(";")[0].strip().lower()
-        if content_type not in policy.content_types:
-            raise FetchDenied("content_type")
-        length = headers.get("content-length", "")
-        if length.isdigit() and int(length) > policy.max_bytes:
-            raise FetchDenied("too_large")
-        body = bytearray()
-        while not response.isclosed():  # http.client closes the socket once the announced length is read
-            sock.settimeout(max(deadline - time.monotonic(), 0.001))  # no single read may outlast the deadline
-            if not (chunk := response.read1(65536)):
-                break
-            body += chunk
-            if len(body) > policy.max_bytes:
+        try:
+            if time.monotonic() >= deadline:  # http.client reads the watchdog's cut as the end of the headers
+                raise FetchError("timeout")
+            headers = {k.lower(): v for k, v in response.getheaders()}
+            if response.status in _REDIRECTS:
+                return response.status, headers, b""
+            content_type = headers.get("content-type", "").split(";")[0].strip().lower()
+            if content_type not in policy.content_types:
+                raise FetchDenied("content_type")
+            length = headers.get("content-length", "")
+            if length.isdigit() and int(length) > policy.max_bytes:
                 raise FetchDenied("too_large")
-        if time.monotonic() >= deadline:
-            raise FetchError("timeout")
-        return response.status, headers, bytes(body)
+            body = bytearray()
+            while not response.isclosed():  # http.client closes the socket once the announced length is read
+                sock.settimeout(max(deadline - time.monotonic(), 0.001))  # no single read may outlast the deadline
+                if not (chunk := response.read1(65536)):
+                    break
+                body += chunk
+                if len(body) > policy.max_bytes:
+                    raise FetchDenied("too_large")
+            if time.monotonic() >= deadline:
+                raise FetchError("timeout")
+            return response.status, headers, bytes(body)
+        finally:
+            response.close()
     except OSError, http.client.HTTPException, ValueError:
         if time.monotonic() >= deadline:
             raise FetchError("timeout") from None

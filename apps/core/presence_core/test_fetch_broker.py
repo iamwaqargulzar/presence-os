@@ -42,6 +42,7 @@ DNS: dict[str, list[str]] = {
 
 
 class Handler(BaseHTTPRequestHandler):
+    slow_headers_lines: ClassVar[int] = 0
     redirects: ClassVar[dict[str, str]] = {
         "/to-private": "http://10.0.0.5/",
         "/to-loopback-name": "http://internal.example/",
@@ -95,6 +96,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"x")
                 self.wfile.flush()
                 time.sleep(0.1)
+        elif path in ("/slow-headers", "/slow-redirect-headers"):
+            # Each line arrives well inside a 1 s socket timeout; only the watchdog ends it.
+            status_line = b"HTTP/1.1 302 Found\r\n" if path == "/slow-redirect-headers" else b"HTTP/1.1 200 OK\r\n"
+            self.wfile.write(status_line)
+            for i in range(40):
+                Handler.slow_headers_lines += 1
+                self.wfile.write(b"X-Trickle-%d: x\r\n" % i)
+                self.wfile.flush()
+                time.sleep(0.25)
+            self.wfile.write(b"\r\n")
         else:
             self.send_error(404)
 
@@ -413,6 +424,38 @@ class FetchTlsTests(FetchBrokerTestCase):
         self.assertEqual(caught.exception.reason, "timeout")
         self.assertLess(time.monotonic() - started, 2.5, "the 100 x 0.1 s trickle must be cut at about 1 s")
         self.assertFalse(self.decisions[-1]["over_deadline"])
+
+    def test_https_header_trickle_hits_the_whole_fetch_deadline(self) -> None:
+        """Fails if the watchdog still holds the pre-TLS socket: no single header read outlasts the socket timeout."""
+        for path in ("/slow-headers", "/slow-redirect-headers"):
+            with self.subTest(path=path):
+                Handler.slow_headers_lines = 0
+                started = time.monotonic()
+                with self.assertRaises(FetchError) as caught:
+                    self.https(f"https://public.example{path}", FetchPolicy(timeout=1.0, deny_networks=()))
+                self.assertEqual(caught.exception.reason, "timeout")
+                self.assertGreaterEqual(Handler.slow_headers_lines, 2, "server must have entered the header loop")
+                self.assertLess(time.monotonic() - started, 2.5, "40 x 0.25 s header trickle must cut at ~1 s")
+                self.assertIs(self.decisions[-1]["over_deadline"], False)
+
+    def test_slow_connect_counts_against_watchdog_deadline(self) -> None:
+        def slow_connect(address: IPAddress, port: int, timeout: float) -> socket.socket:
+            time.sleep(0.45)
+            return self.connect(address, port, timeout, self.tls_server)
+
+        Handler.slow_headers_lines = 0
+        started = time.monotonic()
+        with self.assertRaises(FetchError) as caught:
+            self.fetch(
+                "https://public.example/slow-headers",
+                FetchPolicy(timeout=0.8, deny_networks=()),
+                connector=slow_connect,
+                tls=self.tls_client,
+            )
+        elapsed = time.monotonic() - started
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertLess(elapsed, 1.25, f"connect delay must not push deadline past 0.8 s (ran {elapsed:.2f} s)")
+        self.assertIs(self.decisions[-1]["over_deadline"], False)
 
     def test_https_trickled_handshake_hits_the_deadline(self) -> None:
         """Regression check: CPython bounds the whole handshake by the socket timeout, and the watchdog backs it."""

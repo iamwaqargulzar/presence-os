@@ -19,9 +19,13 @@ from presence_core.audit import AuditEvent, append_audit
 from presence_core.models import SecretReference
 from presence_core.tenancy import tenant_context
 
-_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_NAME = re.compile(r"\A[a-z][a-z0-9_-]{0,62}\Z")
 ENVIRONMENTS = ("production", "staging", "development")
 _HIDDEN = "SecretValue(<hidden>)"
+
+
+def _valid_namespace(name: str, property_key: str, environment: str) -> bool:
+    return bool(_NAME.match(name) and (not property_key or _NAME.match(property_key)) and environment in ENVIRONMENTS)
 
 
 class SecretError(Exception):
@@ -147,7 +151,7 @@ def create(
     property_key: str = "",
 ) -> SecretReference:
     """Store `value` in the secrets store and return the reference that business code keeps instead."""
-    if not _NAME.match(name) or (property_key and not _NAME.match(property_key)) or environment not in ENVIRONMENTS:
+    if not _valid_namespace(name, property_key, environment):
         raise ValueError("invalid secret name, property or environment")
     with tenant_context(tenant_id):
         namespace = {"property_key": property_key, "environment": environment, "name": name}
@@ -170,8 +174,10 @@ def resolve(tenant_id: UUID, reference_id: UUID, *, caller: str, purpose: str, s
         if reference is None or reference.revoked_at is not None:
             _audit(tenant_id, "secret.resolve", "denied", caller, reference_id, purpose=purpose)
             outcome: SecretError = SecretNotFound(str(reference_id))
-        elif reference.backend != store.name or reference.path != secret_path(
-            tenant_id, reference.property_key, reference.environment, reference.name
+        elif (
+            not _valid_namespace(reference.name, reference.property_key, reference.environment)
+            or reference.backend != store.name
+            or reference.path != secret_path(tenant_id, reference.property_key, reference.environment, reference.name)
         ):
             _audit(tenant_id, "secret.resolve", "denied", caller, reference_id, purpose=purpose)
             outcome = SecretNotFound(str(reference_id))  # a reference pointing outside its own namespace

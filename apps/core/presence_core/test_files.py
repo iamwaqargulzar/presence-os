@@ -264,6 +264,39 @@ class FilePipelineTests(TenantIsolationTestCase):
         with self.subTest("leave available"), self.assertRaises(DatabaseError), tenant_context(TENANT_A):
             objects.update(state=FileState.REJECTED, rejection_reason="x")
 
+    def test_runtime_role_can_set_scan_version_only_with_the_scan(self) -> None:
+        """Every edge here is a valid one, so only the guard's evidence rule can refuse the forged update."""
+        version = "ClamAV 1.4.3/27000/test"
+        with tenant_context(TENANT_A):
+            file_id = FileObject.objects.create(
+                tenant_id=TENANT_A, declared_name="a.txt", declared_type="text/plain", size=5, sha256="0" * 64
+            ).pk
+        objects = FileObject.objects.filter(pk=file_id)
+        steps: list[tuple[FileState, dict[str, str], str]] = [  # state, its valid evidence, forged scan_version
+            (FileState.QUARANTINED, {}, "forged"),
+            (FileState.TYPE_VALIDATED, {"detected_type": "text/plain"}, "forged"),
+            (FileState.LIMITS_CHECKED, {}, "forged"),
+            (FileState.SCANNED, {"scan_version": version}, ""),
+            (FileState.PARSED, {}, "tampered"),
+            (FileState.AVAILABLE, {}, "tampered"),
+        ]
+        for state, evidence, forged in steps:
+            with (
+                self.subTest(state=state, scan_version=forged),
+                self.assertRaisesMessage(DatabaseError, "file evidence changes only with its step"),
+                tenant_context(TENANT_A),
+            ):
+                objects.update(state=state, **(evidence | {"scan_version": forged}))
+            with tenant_context(TENANT_A):
+                self.assertEqual(objects.update(state=state, **evidence), 1)
+        with tenant_context(TENANT_A):
+            self.assertEqual(objects.get().scan_version, version)
+
+        infected = self.ingest("b.txt", "text/plain", b"x", FakeScanner("Eicar-Test-Signature"))
+        with tenant_context(TENANT_A):
+            file = FileObject.objects.get(pk=infected)
+        self.assertEqual((file.state, file.scan_version), (FileState.REJECTED, version))
+
     def test_file_table_isolation(self) -> None:
         self.assert_crud_isolated(
             FileObject,
