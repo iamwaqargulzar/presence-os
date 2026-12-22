@@ -33,6 +33,8 @@ class Person(AbstractBaseUser):
     # Pointers, not authority: the tenants to look in for this person's memberships, each re-read under that
     # tenant's RLS context. A stale entry finds nothing. Tenant tables get no cross-tenant policy (R0-003).
     tenant_ids = ArrayField(models.UUIDField(), default=list, blank=True)
+    # A session carries the epoch it was opened under; raising this number invalidates every session of the person.
+    session_epoch = models.PositiveIntegerField(default=1)
 
     USERNAME_FIELD = "id"
     EMAIL_FIELD = "email"
@@ -138,7 +140,10 @@ class Membership(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["person", "profile"], name="membership_person_profile")]
+        constraints = [
+            models.UniqueConstraint(fields=["person", "profile"], name="membership_person_profile"),
+            models.UniqueConstraint(fields=["tenant", "id"], name="membership_tenant_id"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.person_id} {self.role} {self.profile_id}"
@@ -155,6 +160,15 @@ class Invitation(models.Model):
     grants_operator = models.BooleanField(default=False)  # only bootstrap_operator sets it
     accepted_by = models.ForeignKey(Person, null=True, blank=True, on_delete=models.SET_NULL)
     accepted_at = models.DateTimeField(null=True, blank=True)
+    # The membership this invitation created. Composite (tenant_id, granted_membership_id) FK in migration 0004.
+    granted_membership = models.ForeignKey(
+        Membership,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        db_constraint=False,
+        related_name="granting_invitations",
+    )
     revoked_at = models.DateTimeField(null=True, blank=True)
     # An unused invitation must not outlive its address's holder (a reassigned or re-registered address).
     expires_at = models.DateTimeField(default=invitation_expiry)

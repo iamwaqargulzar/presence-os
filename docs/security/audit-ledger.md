@@ -23,7 +23,7 @@ Every row has `id` and `occurred_at` (UTC, set by the database; no role may supp
 |---|---|
 | `action` | Dotted event name from the catalogue below. |
 | `result` | `success`, `denied` or `failure`. |
-| `actor` | `user:<id>`, `service:<name>` or `operator:<id>`. An ID, never an email. |
+| `actor` | `user:<id>`, `service:<name>` or `operator:<id>`; `anonymous` for a sign-in attempt by nobody known. An ID, never an email. |
 | `tenant_id` | The tenant the event is about. Empty means a platform event. Never taken from context. |
 | `profile_id` | Profile in that tenant (tenant events only). |
 | `authority_source` | Where the authority came from: `session`, `grant:<id>`, `break_glass`. |
@@ -45,8 +45,10 @@ Every string and the whole `detail` object pass through the redaction layer befo
 |---|---|---|
 | `auth.login` | Google sign-in (R0-004) | success |
 | `auth.login_failed` | Google sign-in (R0-004); platform event when no tenant is known | failure, denied |
-| `auth.logout` | sign-out (R0-004) | success |
-| `auth.profile_switch` | profile switch (R0-004) | success, denied |
+| `auth.logout` | sign-out (R0-004); platform event | success |
+| `auth.profile_switch` | profile switch (R0-004); platform event when denied | success, denied |
+| `tenant.created` | tenant creation (R0-004) | success |
+| `membership.changed` | invitation, acceptance, revocation and removal (R0-004); `detail` has `change` (`invited`, `joined`, `already_member`, `invitation_revoked`, `removed`), `role` (of the membership; of the invitation for `invited` and `invitation_revoked`), `invitation_id` and `membership_id` where they apply, and for the last two `membership_removed` and `logins_invalidated` (true or false) | success |
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |

@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-22 — R0-004/R0-006 identity audit and E-073
+
+- Identity events are written to the append-only audit ledger in the operation's transaction, so a failed audit write rolls the operation back. Actors use the ledger's `user:<id>` and `service:<name>` form; a provider error is recorded as `failure`.
+- Accepted invitations can be revoked: the membership that invitation created is removed. An old or duplicate invitation, whose membership is gone or was never created by it, is only marked revoked; a newer membership and its sessions stay.
+- Removing a membership, directly or by revoking its invitation, invalidates all of the person's sessions, in every tenant, from their next request (E-073). `Person.session_epoch` decides: a session with an older epoch, or none, is signed out even if allauth does not list it. Deploying this signs everyone out once.
+- Sign-in, sign-in denial and profile switch store the session change and its audit row in one transaction.
+- Only an OWNER revokes an OWNER invitation, pending or accepted; the last owner stays. An invitation that grants operator is revoked only by an operator while pending, and never through a tenant endpoint once accepted.
+- Invite, revoke and remove check the caller's membership again under a row lock. Work on one address's invitations in one tenant is serialized, so a pending invitation cannot lose its `InvitedEmail` pointer.
+- `membership.changed` audit details carry invitation and membership IDs, and `membership_removed` and `logins_invalidated` as true or false; no session counts in responses or audit. New change value `already_member`.
+- Migration `presence_identity` 0004 (reversible): `Person.session_epoch`, `Invitation.granted_membership`. Invitations accepted before it have no recorded membership: to end that access, remove the membership.
+
 ## 2026-12-22 — Security patch: Django 6.1.4
 
 - Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.

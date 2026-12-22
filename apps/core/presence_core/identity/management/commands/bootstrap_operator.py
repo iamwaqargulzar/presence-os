@@ -30,7 +30,7 @@ class Command(BaseCommand):
             name=tenant_name,
             kind=ProfileKind.COMPANY,
             owner_email=email,
-            actor="system:bootstrap_operator",
+            actor="service:bootstrap_operator",
             grants_operator=True,
         )
         self.stdout.write(f"tenant {tenant.tenant_id} created; invitation {invitation.id} waits for Google sign-in")

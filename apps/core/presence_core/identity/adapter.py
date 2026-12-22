@@ -27,8 +27,9 @@ def verified_email(sociallogin: SocialLogin) -> str:
 
 
 def deny(request: HttpRequest, reason: str, actor: str = "anonymous", status: int = 403) -> NoReturn:
-    request.session.flush()
-    emit_audit(AuditEvent(action="auth.login_failed", result="denied", actor=actor, detail={"reason": reason}))
+    with transaction.atomic():  # closed before the raise, which would otherwise roll both back
+        request.session.flush()
+        emit_audit(AuditEvent(action="auth.login_failed", result="denied", actor=actor, detail={"reason": reason}))
     raise ImmediateHttpResponse(JsonResponse({"error": "sign_in_denied"}, status=status))
 
 
@@ -48,11 +49,11 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
         if sociallogin.is_existing:
             person: Person = sociallogin.user
             if not person.is_active:
-                deny(request, "inactive", actor=str(person.pk))
+                deny(request, "inactive", actor=f"user:{person.pk}")
             if email:
                 accept_invitations(person, email)
             if not person.is_operator and not memberships_of(person):
-                deny(request, "no_access", actor=str(person.pk))
+                deny(request, "no_access", actor=f"user:{person.pk}")
         elif not email or not has_pending_invitation(email):
             deny(request, "not_invited")
         sociallogin.email_addresses = []  # allauth keeps no email table; see settings
@@ -86,4 +87,7 @@ class InvitationOnlyAdapter(DefaultSocialAccountAdapter):
         consume_sign_in_attempt(request)
         # Provider-supplied text never reaches the audit stream; only allauth's own error codes do.
         code = error if error in (AuthError.UNKNOWN, AuthError.CANCELLED, AuthError.DENIED) else "other"
-        emit_audit(AuditEvent(action="auth.login_failed", result="error", actor="anonymous", detail={"error": code}))
+        with transaction.atomic():
+            emit_audit(
+                AuditEvent(action="auth.login_failed", result="failure", actor="anonymous", detail={"error": code})
+            )
