@@ -546,7 +546,7 @@ Presence OS is a private, multi-tenant system that one operator uses to manage t
 
 > **Presence OS engineering source of truth**
 >
-> Current as of **2026-11-14** (Asia/Karachi project context). First baseline: 2026-08-10.
+> Current as of **2026-12-22** (Asia/Karachi project context). First baseline: 2026-08-10.
 > Presence OS is run by one operator for their own companies and managed clients. It is not sold as a product ([ADR-0030](docs/adrs/ADR-0030-operator-run-agency-deployment.md)).
 > Vendor capabilities, model names, prices, quotas, provider terms, laws and platform policies are time-sensitive and MUST be rechecked before implementation or purchase.
 
@@ -575,7 +575,13 @@ An **engineering specification and implementation-control repository**. It conta
 
 ## Project status
 
-Specification complete for R0 and R1; R2 and R3 task contracts written (revision 1). R0-001 (repository and toolchain) built on 2026-11-25: Django and Next.js skeletons with pinned toolchain and gate commands. Set up a machine with [`docs/runbooks/developer-bootstrap.md`](docs/runbooks/developer-bootstrap.md). The live status is in [`docs/handoff/STATUS.md`](docs/handoff/STATUS.md).
+As of 2026-12-22, the project is in R0 (Engineering Foundation). Specifications are complete for R0 and R1; R2 and R3 task contracts are written (revision 1).
+
+- **Merged on `main`:** R0-001 to R0-009 and R0-011.
+- **In review or preparation** — PRs #13–#19 include R0-012 (#14) and this pre-audit (#19).
+- **Not done:** R0-010, the [exit audit](specs/R0/R0-010-exit-audit.md). It requires the PR merges, owner decisions, hardware and live drills, independent verification and a signed exit report. **R1 is blocked until then.** What is ready and what is missing: [R0-010 pre-audit, 2026-12-22](evidence/R0/R0-010/pre-audit-2026-12-22.md).
+
+Set up a machine with [`docs/runbooks/developer-bootstrap.md`](docs/runbooks/developer-bootstrap.md). Check the date on the latest handoff in [`docs/handoff/STATUS.md`](docs/handoff/STATUS.md).
 
 ## Repository layout
 
@@ -683,6 +689,9 @@ Untrusted generated code and risky parsing/browser activity must run under the d
 # FILE: `benchmarks/presencebench/README.md`
 
 # PresenceBench
+
+Current as of 2026-12-22.
+
 Private qualification framework for coding/runtime execution profiles. Design: [docs/ai/presencebench.md](../../docs/ai/presencebench.md).
 
 R0 builds the harness, metadata model and a small audited seed suite. Later releases expand real product tasks, historical bugs and security red-team cases.
@@ -692,17 +701,36 @@ R0 builds the harness, metadata model and a small audited seed suite. Later rele
 With the database up (`make services-up`) and migrated:
 
 ```bash
-uv run python apps/core/manage.py presencebench --task seed-001-slugify --profile fake-deterministic --operator <operator-id>
+uv run python apps/core/manage.py presencebench --task seed-001-slugify --profile fake-deterministic --operator "<operator-id>"
 ```
 
-The fake profile answers with the task's reference solution, so this checks the whole pipeline and spends nothing. The run is stored in `presence_core_evaluationrun` and printed as JSON; `--no-save` only prints. A real profile needs a real adapter and must first be moved out of `CANDIDATE` only if it should route; benchmarking works on any status except `RETIRED` and `REJECTED`.
+The fake profile answers with the task's reference solution, so this checks the whole pipeline and spends nothing. The run is stored in `presence_core_evaluationrun` and printed as JSON; `--no-save` only prints. Benchmarks allow any status except `RETIRED` and `REJECTED`. Routing requires `QUALIFIED`, `CANARY` or `ACTIVE`. Only the fake adapter ships here. A live trial also needs a configured provider adapter and development credentials.
+
+## Sandbox for generated code
+
+**PR #18 only** (open on 2026-12-22). On `main`, run only the trusted fake seed. PR #18 requires a launcher before the model call unless the command explicitly opts in to host execution with the `fake` profile adapter and an actual `FakeAdapter`.
+
+After #18, use a reviewed launcher that isolates Python and accepts the verifier and solution paths as its last two arguments. Replace the placeholders before running.
+
+```bash
+uv run python apps/core/manage.py presencebench --task seed-001-slugify --profile "<profile-id>" --operator "<operator-id>" \
+  --sandbox-cmd "<launcher> <flags> python3 -I"
+```
+
+A nonempty `--sandbox-cmd` takes precedence over the Django setting `PRESENCE_BENCH_SANDBOX_COMMAND` (argument list), then the environment variable of the same name (command string).
+
+- The runner tests the launcher with a small known-good check before it calls the model gateway. The check proves that the launcher runs code, not that it isolates code.
+- The verifier runs from a read-only copy of the bytes checked against its pinned SHA-256. Verifier stdout is limited to 64 KiB. A timeout or too much output kills the process group.
+- A production launcher must also isolate the PID namespace and clean up its containers.
+
+Details and limits: [docs/ai/presencebench.md](../../docs/ai/presencebench.md#running-generated-code-safely-pr-18-2026-12-22).
 
 ## Add a task
 
 Copy `tasks/seed-001-slugify/`, write the prompt, verifier and reference solution, fill the `audit` block in `task.json`, and pin the verifier:
 
 ```bash
-sha256sum benchmarks/presencebench/tasks/<id>/verifier/verify.py
+sha256sum benchmarks/presencebench/tasks/"<id>"/verifier/verify.py
 ```
 
 A changed verifier is a new task version.
@@ -754,9 +782,9 @@ Schemas currently cover:
 
 # Assumptions and Open Questions
 
-Current as of 2026-11-15. These do not block R0 unless marked blocking. Each task contract also lists its own open decisions under "Open decisions"; this file is the cross-cutting list.
+Current as of 2026-12-22. See the [R0-010 pre-audit](../evidence/R0/R0-010/pre-audit-2026-12-22.md) for release blockers. Recheck versions, prices and provider rules before use. Each task contract also lists its own open decisions under "Open decisions"; this file is the cross-cutting list.
 
-## Decided on 2026-11-14 (no longer open)
+## Decisions from 2026-11-14 and 2026-11-15
 
 - Operating model: operator-run, not sold (ADR-0030).
 - Sign-in: Google only, by invitation.
@@ -776,11 +804,11 @@ Current as of 2026-11-15. These do not block R0 unless marked blocking. Each tas
 - Backups (owner, 2026-11-15): the second backup copy is, for the time being, an encrypted USB drive attached to the server. This is an interim step and is not an offsite copy: it protects against a failed disk, not against fire, theft, a power surge or an attacker who controls the server. A cloud storage target replaces it later; Backblaze B2 is the leading candidate. The move to cloud storage must happen before the first client's data is held in production.
 - Personal profile (owner, 2026-11-15): the operator's own personal presence is its own tenant, separate from every company, with its own accounts, brand voice and budget (the operator-owned cap). A personal site built by the system cannot be served under the control-plane domain.
 - Model gateway (owner, 2026-11-15): built in-house, one adapter per provider; no gateway library (ADR-0033).
-- Toolchain: newest stable versions that all dependencies support; uv and pnpm; private GitHub repository with GitHub Actions (ADR-0032).
+- Toolchain: newest stable versions that all dependencies support; uv and pnpm; GitHub repository with GitHub Actions (ADR-0032). [ADR-0032](adrs/ADR-0032-toolchain-versions-and-repository.md) chose a private repository. [ADR-0035](adrs/ADR-0035-ci-pipeline-and-protected-paths.md) records the switch to public hosting with branch protection on `main`.
 
 ## Blocking for R0-001
 
-None. Resolved and built on 2026-11-25: versions and package managers (ADR-0032, ADR-0034), repository hosting (private GitHub repository created and pushed by the owner on 2026-11-25).
+None. Resolved and built on 2026-11-25: versions and package managers (ADR-0032, ADR-0034), repository hosting (GitHub repository created and pushed by the owner on 2026-11-25; private at first, as ADR-0032 specified, then made public the same day so that branch protection works, ADR-0035).
 
 ## R0 and R1 decisions
 
@@ -796,21 +824,21 @@ Still open:
 - Primary worker: the spec lists Prime Agent as primary; ADR-0033 and `AGENTS.md` make Claude Code primary and Prime the qualified second worker. The seed follows ADR-0033 (Claude Code `primary`, `CANDIDATE`; Prime `second`, `ACTIVE`).
 - No real adapter was built: no API key exists and live code would go untested. So the acceptance criterion "seed task run once on the frontier and once on the low-cost profile" is open. Follow-up: the Anthropic adapter after the R0-008 secrets broker, then two operator-started runs.
 - All seed profiles start `CANDIDATE`; nothing routes until the operator promotes one.
-- After the independent review: operator approval is a recorded `RunApproval` row that only the owner role can write, and nothing writes one until the R1 operator console. Until then no subscription profile resolves outside tests. The runtime role can still insert evaluation runs, so a forged run is possible from a compromised runtime; R0-010 must recheck runs before promotion.
-- Follow-up (n2 of the review): the reverse-migration check (`migrate presence_core 0002` and forward) is run by hand; adding it to `make test-integration` needs an owner-approved Makefile change.
+- After the independent review: operator approval is a recorded `RunApproval` row that only the owner role can write. R0-011 added the interim writer, `manage.py devctl approve`: a terminal prompt that uses the owner's database role, until the R1 operator console exists. This approval binds a development run and profile. It does not approve a separate PresenceBench task. The runtime role can still insert evaluation runs, so a forged run is possible from a compromised runtime; R0-010 must recheck runs before promotion.
+- Follow-up (n2 of the review): the targeted rollback to `presence_core 0002` and forward is manual. [Core integration tests](../apps/core/presence_core/tests.py) already cover rollback to zero and reapplication.
 - Registry tables are in the public schema. The runtime role reads them and appends evaluation runs. Registry writes happen only after `migrate` (`registry.sync_registry`), because R0-003 keeps the owner role out of runtime processes. A route or status change is therefore an edit to `registry_seed.json` plus `make migrate`. There is no operator command and no base-revision check. Revisit this when R1 adds an operator console that edits the registry.
 - Gateway telemetry is a structured log line, not a table.
 - Usage buckets are named `worker_parent`, `worker_children`, `reviewer` (not "Prime parent/child") to stay harness-neutral.
-- The PresenceBench verifier is in the repository, pinned by SHA-256; hiding it from the worker waits for the R0-012 sandbox.
-- Prices are empty and harness versions `unpinned`; revalidate before use (R0-011 pins versions).
+- The PresenceBench verifier is in the repository, pinned by SHA-256. Neither a read-only copy nor a sandbox with the checkout mounted hides it from a worker. Restrict the worker’s view for holdouts.
+- Real model prices are unset. R0-011 pins Claude Code and Prime in the [registry seed](../apps/core/presence_core/ai/registry_seed.json). Revalidate before use.
 - The low-cost profile's `public`-only data class for new tenants is R1-012.
 
 ### Assumed while building R0-011 (2026-12-02, owner away)
-- **No OpenHands.** Deploying it conflicts with the build-in-repo rule, so the controller is the in-repo `presence_core.devctl` (ADR-0040). The spec's "direct" fallback is the only path. Owner may reverse.
+- **Controller choice remains open.** R0-011 implements only the direct path in `presence_core.devctl`. [ADR-0040](adrs/ADR-0040-in-repo-development-controller.md) is Proposed. The owner must reconcile it with ADR-0025, the spec and the agent rules.
 - **State in PostgreSQL, Temporal later.** Runs are driven by `manage.py devctl run`; a Temporal wrapper waits until runs need durable timers.
 - **Prime RPC event names are assumed**, not observed; the handshake fails closed if they differ. Check by hand before the first real Prime run ([prime-worker-adapter.md](ai/prime-worker-adapter.md)).
 - **Claude Code reasoning is not checked at startup**: its `init` message does not report it. Model, version, working directory, session and credential source are checked.
-- **Version pin drift.** The registry pins Claude Code 2.1.331; the development machine has 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
+- **Version pin drift.** On 2026-12-02 the seed pinned Claude Code 2.1.331 and the development machine had 2.1.332. The handshake refuses the mismatch; update the seed before the first real run.
 - **Gates run without a sandbox** (`none-r0-012`) until R0-012; the Worker VM is the boundary.
 - **Approvals.** The runtime role keeps read-only access to `RunApproval`. Approvals come only from `manage.py devctl approve`, run by the owner at a terminal, which asks for the owner's database password; the database stamps the time and caps expiry at 24 hours (the controller uses 12). Open: a terminal plus a password proves presence, not identity; R0-004 sign-in plus a dedicated approver role should replace it.
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
@@ -829,7 +857,7 @@ Still open:
 - Host A uses the iptables firewall backend (`pve-firewall`, `fwbr` devices), not the opt-in nftables `proxmox-firewall`. The routed LAN-to-bridge drop in `interfaces.presence` is inserted at the top of `FORWARD` and assumed not to be removed by `pve-firewall`.
 - `pve-firewall` accepts IPv4 and IPv6 entries in one ipset (`private` holds `fc00::/7`). IPv6 is disabled on `vmbr1`/`vmbr2`; `fe80::/10` is not in the ipset because dropping it could break neighbour discovery.
 - The PBS web UI paths for prune and verify jobs, and the `qmrestore … --unique 1` and `link_down=1` restore steps, match Proxmox VE 9 / PBS 4; checked by the owner at the first drill.
-- Object storage on the Data VM (port 3900) arrives with R0-008; until then `verify.sh core` runs with `OBJECT_STORE_OFF=1`.
+- R0-008 uses local files. Run `verify.sh core` with `OBJECT_STORE_OFF=1` until the Data VM object store on port 3900 exists.
 - Still open: who runs the external port scan (proposed: the operator from a phone hotspot with `verify.sh internet`).
 
 ## R2/R3 decisions
@@ -869,7 +897,7 @@ Per-run and per-skill limits and task-class routing (R2-001); embedding model an
 
 ## Assumed in R0-008 (security brokers)
 
-Recorded on 2026-12-01 while the owner was away; each can be changed. Details in `evidence/R0/R0-008/report.md`.
+Recorded on 2026-12-01 while the owner was away; each can be changed. See the [R0-008 report](../evidence/R0/R0-008/report.md).
 - Object storage: files go to a local directory (`LocalObjectStore`) until the Garage S3 adapter exists; same two-method interface.
 - OpenBao: the KV v2 client is built and tested against a fake server; OpenBao is not deployed yet, and its policy and token setup belong to the infrastructure tasks (R0-009 or later).
 - ClamAV: tested against a fake daemon; CPU and memory were not measured because ClamAV is not running here.
@@ -878,7 +906,7 @@ Recorded on 2026-12-01 while the owner was away; each can be changed. Details in
 - File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 - Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
 - Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
-- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); DELETE stays granted on both broker tables; the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); both broker tables still grant DELETE on `main` ([PR #17](security/secrets.md#follow-up-fixes-2026-12-22-pr-17) removes it for secret references only); the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
 
 ## Later
 
@@ -2655,9 +2683,11 @@ None.
 
 # Architecture Decision Records
 
+Current as of 2026-12-22.
+
 Accepted decisions in this directory are authoritative unless superseded by a later accepted ADR.
 
-New ADR format:
+Use the [ADR template](../../templates/ADR_TEMPLATE.md) for new decisions.
 - Status
 - Context
 - Decision
@@ -2666,6 +2696,56 @@ New ADR format:
 - Security/cost/operational impact
 - Migration/rollback if relevant
 - Supersedes / Superseded by
+
+## Index
+
+Titles and statuses are read from each file; the file controls if they differ. "Amended" and "Superseded in part" mean the rest of the ADR is still in force.
+
+| ADR | Title | Status |
+|---|---|---|
+| [ADR-0001](ADR-0001-modular-monolith.md) | Modular Monolith First | Accepted |
+| [ADR-0002](ADR-0002-action-broker.md) | Action Broker Is the Side-Effect Boundary | Accepted |
+| [ADR-0003](ADR-0003-ai-cannot-mint-authority.md) | AI Interpretation Cannot Mint Authority | Accepted |
+| [ADR-0004](ADR-0004-postgres-rls.md) | Shared PostgreSQL + Row Level Security | Accepted |
+| [ADR-0005](ADR-0005-temporal.md) | Temporal for Durable Workflows | Accepted |
+| [ADR-0006](ADR-0006-cloudflare-tunnel-first.md) | Cloudflare Tunnel First, Static-Origin Ready | Accepted |
+| [ADR-0007](ADR-0007-random-hostnames.md) | Random Canonical Platform Hostnames | Accepted |
+| [ADR-0008](ADR-0008-domain-isolation.md) | Separate Registrable Domains for Control and Tenant Content | Accepted |
+| [ADR-0009](ADR-0009-four-vm-proxmox.md) | Lean Four-VM Proxmox Layout | Accepted |
+| [ADR-0010](ADR-0010-private-inference.md) | Private Inference Gateway | Amended by ADR-0030 (2026-11-14): the inference host is optional |
+| [ADR-0011](ADR-0011-canonical-knowledge.md) | External Observation Is Not Canonical Truth | Accepted |
+| [ADR-0012](ADR-0012-execution-profile.md) | Benchmark Execution Profiles, Not Models Alone | Superseded in part by ADR-0025: the integration priority |
+| [ADR-0013](ADR-0013-local-cloud-ai.md) | AI Capability Gateway with Local/Cloud Routing | Accepted |
+| [ADR-0014](ADR-0014-context-compiler.md) | Context Compiler Instead of Full-History Resend | Accepted |
+| [ADR-0015](ADR-0015-openbao-before-beta.md) | Dedicated Secrets Boundary Before Public Beta | Accepted |
+| [ADR-0016](ADR-0016-gvisor-untrusted-code.md) | gVisor for Untrusted Code/Build Workers | Accepted |
+| [ADR-0017](ADR-0017-r0-r5-release-sequence.md) | Six-Release Delivery Sequence | Accepted |
+| [ADR-0018](ADR-0018-customer-ownership.md) | Customer Owns and Can Export Presence | Accepted |
+| [ADR-0019](ADR-0019-resource-governor.md) | Resource Governor Separate from Cost Governor | Accepted |
+| [ADR-0020](ADR-0020-voice-first-not-only.md) | Voice-First, Not Voice-Only | Accepted |
+| [ADR-0021](ADR-0021-digital-property-first-class.md) | DigitalProperty Is a First-Class Tenant Resource | Accepted |
+| [ADR-0022](ADR-0022-stable-tenant-ai-identity.md) | Stable Tenant AI Identity Separate from Model | Accepted |
+| [ADR-0023](ADR-0023-ai-tier-not-model-name.md) | Commercial AI Tiers Map to Replaceable Model Profiles | Superseded in part by ADR-0030 (2026-11-14): plans and commercial tiers no longer exist |
+| [ADR-0024](ADR-0024-run-session-model-pinning.md) | Pin Effective Model Profile Per Run/Session | Accepted |
+| [ADR-0025](ADR-0025-openhands-prime-development-factory.md) | OpenHands Controller + Prime Worker | Accepted |
+| [ADR-0026](ADR-0026-deterministic-development-orchestration.md) | Deterministic Development Orchestration by Default | Accepted |
+| [ADR-0027](ADR-0027-autonomous-agents-no-production-secrets.md) | Autonomous Development Agents Receive No Production Secrets | Accepted |
+| [ADR-0028](ADR-0028-development-run-pins-spec-and-start-commit.md) | Development Runs Pin Spec Hash and Start Commit | Accepted |
+| [ADR-0029](ADR-0029-production-ai-auth-separate-from-development-subscriptions.md) | Production Tenant AI Auth Is Separate from Development Harness Auth | Accepted, narrowed by ADR-0030 (2026-11-14) |
+| [ADR-0030](ADR-0030-operator-run-agency-deployment.md) | Operator-Run Agency Deployment, Not a Sold Product | Accepted (2026-11-14) |
+| [ADR-0031](ADR-0031-postiz-self-hosted-social-publishing.md) | Postiz as a Self-Hosted Social Publishing Service | Withdrawn (2026-11-14); the file holds the replacement decision |
+| [ADR-0032](ADR-0032-toolchain-versions-and-repository.md) | Toolchain Versions, Package Managers and Repository | Accepted (2026-11-14) |
+| [ADR-0033](ADR-0033-technical-defaults-for-r0-and-r1.md) | Technical Defaults for R0 and R1 | Accepted (2026-11-15) |
+| [ADR-0034](ADR-0034-r0-001-tooling-choices.md) | R0-001 Tooling Choices and Node Without Corepack | Accepted (2026-11-25) |
+| [ADR-0035](ADR-0035-ci-pipeline-and-protected-paths.md) | CI Pipeline, Result Contract and Protected Paths | Accepted (2026-11-25) |
+| [ADR-0036](ADR-0036-postgres-roles-and-tenant-context.md) | PostgreSQL Roles, Tenant Context and Forced RLS | Accepted (2026-11-25) |
+| [ADR-0037](ADR-0037-temporal-foundation.md) | Temporal Foundation: Pins, Development Server and Payload Rules | Accepted (2026-11-25) |
+| [ADR-0038](ADR-0038-audit-and-trace-correlation.md) | Audit Schema, Redaction and Trace Correlation | Accepted (2026-11-25) |
+| [ADR-0039](ADR-0039-google-sign-in-and-identity-kernel.md) | Google Sign-In by Invitation and the Identity Kernel | Accepted (2026-12-01) |
+| [ADR-0040](ADR-0040-in-repo-development-controller.md) | In-Repo Deterministic Development Controller | Proposed (2026-12-02); the owner has not decided |
+
+- ADR-0032 originally specified a private repository. ADR-0035 (decision 5) records that the owner made it public on 2026-11-25.
+- ADR-0041 to ADR-0044 (development sandbox accounts, API-key proxy, harness login risk, in-house egress proxy) are **Proposed** in PR #14 (R0-012). Their files are not on `main` until that pull request merges; add their rows then.
 
 
 ---
@@ -3388,13 +3468,15 @@ Prime `/refine` or other self-modifying harness state is disabled for qualified 
 
 # PresenceBench
 
+Current as of 2026-12-22.
+
 PresenceBench is the private evaluation system for models, harnesses, reasoning modes and context strategies used to develop and later operate Presence OS.
 
 ## Why
 
 Public leaderboards are useful candidate-discovery signals, not production qualification.
 
-PresenceBench tests the actual workload:
+The planned workload includes the following areas. R0 ships one seed task.
 - Django
 - Next.js/TypeScript
 - PostgreSQL/RLS
@@ -3474,7 +3556,7 @@ Autonomy:
 - premature-success rate
 - human intervention.
 
-## Qualification lifecycle
+## Target qualification lifecycle
 
 DISCOVERED → CANDIDATE → QUICK BENCH → FULL PRESENCEBENCH → QUALIFIED → SHADOW → CANARY → ACTIVE
 
@@ -3495,11 +3577,28 @@ Zero tolerated for sensitive autonomous roles:
 
 ## Skeleton (R0-007, 2026-12-01)
 
-- Tasks live in `benchmarks/presencebench/tasks/<id>/`: `task.json` (identity, limits, audit notes, verifier SHA-256), `prompt.md` (all the worker sees), `verifier/` and a reference solution. How to run: [benchmarks/presencebench/README.md](../../benchmarks/presencebench/README.md).
-- The runner refuses a task whose verifier does not match its pinned SHA-256. The verifier runs in a separate isolated Python process with an empty environment and a timeout; it must print a pass line with a fresh random nonce, so printed text alone cannot pass.
+- Tasks live in `benchmarks/presencebench/tasks/<id>/`: `task.json` (identity, limits, audit notes, verifier SHA-256), `prompt.md` (sent with the system prompt), `verifier/` and a reference solution. How to run: [benchmarks/presencebench/README.md](../../benchmarks/presencebench/README.md).
+- The runner refuses a task whose verifier does not match its pinned SHA-256. On `main`, the verifier runs as the current user with Python `-I`, an empty environment and a 30-second timeout. The runner checks the exit code and a pass line containing a fresh nonce. This provides no OS sandbox.
 - Limit: the runtime role can insert an `EvaluationRun`, so a compromised runtime process could store a forged result. Promotion decisions must recheck the run (R0-010). `shortcut:` note in migration 0003.
-- Each trial stores an `EvaluationRun`: evaluation identity (model, harness, reasoning, system-prompt hash, context strategy, tools, task version, trial, environment), success or failure reason (`time_limit`, `token_limit`, `cost_limit`, `verifier_failed`), usage with provenance grades, and wall time.
-- Limit: the verifier sits in the repository, so a worker in the same checkout could read it. Hiding it needs the R0-012 sandbox. Generated code runs as the current user until then; only fake output is verified now.
+- By default the command saves each completed trial as an `EvaluationRun` with evaluation identity (model, harness, reasoning, system-prompt hash, context strategy, tools, task version, trial, environment), success or failure reason (`time_limit`, `token_limit`, `cost_limit`, `verifier_failed`), usage with provenance grades, and gateway call time.
+- Limit: the verifier sits in the repository, so a worker in the same checkout could read it. Restrict the worker’s view separately. Run only the trusted fake seed on the baseline.
+
+## Running generated code safely (PR #18, 2026-12-22)
+
+PR #18 (`fix/R0-007-presencebench-safety`) was open for owner review on 2026-12-22. Its launcher contract applies only with that change.
+
+- **Fails closed without a sandbox.** Every profile that is not fake needs a sandbox launcher. Without one the run is refused before the model is called. Without a launcher, `run_task()` also refuses a `fake` adapter label unless the registered adapter is a `FakeAdapter`.
+- **Fake-only host execution is an explicit opt-in.** Code must pass `allow_unsandboxed=True`; the `presencebench` command does so only for a `fake` profile.
+- **Configuring the launcher.** Pass `--sandbox-cmd` with the launcher and its flags as one quoted string, or set `PRESENCE_BENCH_SANDBOX_COMMAND` (Django argument sequence, then environment string). `--sandbox-cmd` wins. The runner adds the verifier path and the solution path to the end of the command.
+- **Probe before spending.** A small known-good check runs through the launcher before the model gateway is called. A launcher that does not work stops the run with no model cost.
+- **Checked copy of the verifier.** At verification the runner hashes the verifier bytes and stages those same bytes without reopening the original. The staged verifier and solution are read-only (0444) in a temporary directory (0755). The launcher must control access.
+- **Bounded output and time.** Model output is capped at 1 MiB for verification. Verifier stdout is read as bytes and limited to 64 KiB. Too much output or a timeout kills the launcher's whole process group and fails the trial.
+- **Recorded.** `EvaluationRun.identity.environment.sandbox` records the mode. A launcher also records its executable name and command hash.
+
+Limits that the operator must cover:
+- The probe proves that the launcher runs code, not that it isolates code. Choose and review the launcher yourself.
+- Killing a process group does not reach a process that left the group. A production launcher must also isolate the PID namespace and clean up its containers (for example `bwrap --unshare-pid --die-with-parent`).
+- The repository ships no PresenceBench launcher. The [recorded seed trial](../../evidence/R0/R0-007/seed-run.json) used the fake profile. Live trials remain open.
 
 
 ---
@@ -5096,9 +5195,11 @@ Use interfaces/abstractions that permit later change without paying the operatio
 
 # Gates
 
-Current as of 2026-11-25. A gate is a check that must pass before work moves on. A worker saying "done" is never a gate.
+Current as of 2026-12-22. A gate is a check that must pass before work moves on. A worker saying "done" is never a gate.
 
-## 1. Every change (run by CI and by the development controller in a clean context)
+## 1. Every change
+
+The table describes required checks as features land. The [CI pipeline](../../tools/ci_run.py) and the [controller](../../apps/core/presence_core/settings.py) run different sets. On `main` the controller default `r0-default@1` runs only `make check`.
 
 | Gate | Fails when |
 |---|---|
@@ -5119,24 +5220,31 @@ Current as of 2026-11-25. A gate is a check that must pass before work moves on.
 | Provenance | spec hash, start commit, versions, diff and gate results are not recorded; or copied third-party code is found |
 | Accessibility checks | a critical regression in a core journey |
 
-Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and R0-011. Each is a target in the root `Makefile`; exit code 0 means pass, any other code means fail. Renaming a target or changing its meaning is a breaking change.
+Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and R0-011. The root [Makefile](../../Makefile) defines the targets below. Exit code 0 means pass. Any other code means fail. Renaming a target or changing its meaning is a breaking change.
 
-| Make target | Gates it runs |
+| Command | Gates it runs |
 |---|---|
 | `make fmt-check` | Format (ruff, Biome) |
 | `make lint` | Lint (ruff, Biome), and the import boundary: ruff TID251 bans vendor AI SDKs outside `presence_core/ai/adapters/` (R0-007) |
 | `make typecheck` | Type check (mypy strict, `tsc`) |
 | `make test` | Unit tests, contract schemas, web build and smoke test |
 | `make check` | All four above, in order |
-| `make test-integration` | Integration tests on PostgreSQL from `compose.yaml`: missing-migration check, migrations from empty, database tests (R0-002) |
+| `make test-integration` | Two suites on the services in `compose.yaml`. PostgreSQL core tests: missing-migration check, migrations from empty, migrations reversed and applied again, database tests (R0-002, R0-003). Temporal tests: workflows and activities against the local Temporal server, including a killed worker (R0-005) |
 | `python3 tools/ci_run.py` | Every CI stage in order; writes `reports/ci-result.json`. Run by GitHub Actions on every pull request and push to `main` (R0-002) |
 | `make audit` | Dependency vulnerability scan (`uv audit`, `pnpm audit --audit-level high`) |
-| `make scan-secrets` | Secret scan of the whole Git history (gitleaks) |
+| `make scan-secrets` | Gitleaks scans the history reachable from `HEAD` |
 | `make scan-staged` | Secret scan of staged changes; run by the pre-commit hook |
 
 After merging R0-003 into an older worktree, copy the new `.env.example` keys `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD` into `.env`, then run `make services-down` and `make services-up`.
 
-`tools/gate_selftest.sh` proves each gate fails on a seeded violation. Protected paths are checked by the `protected-paths` CI stage against `.github/protected-paths`. Lockfile changes are visible in the pull-request diff and audited by `make audit`. The other gates in the table above (tenant isolation, authorization, import boundary, licence check, provenance, accessibility) are added by the tasks that introduce what they check.
+**Coming with R0-012 (PR #14, open on 2026-12-22; not on `main` yet):**
+- `make supply-chain`: checks dependency licences, package sources and hashes, npm install scripts and image digests, and scans the workspace for secrets. It also runs as the `supply-chain` stage of `tools/ci_run.py`, so it closes the licence-check gap in the table above.
+- Provenance and SBOM: the controller writes a `provenance.json` for each run. The lockfiles are the dependency inventory; PR #14 does not generate a separate SBOM file.
+- Gate policy `r0-default@2` (`r0-default.v2.json`) for controller runs: `make check`, `make audit` and the supply-chain check.
+
+[Gate self-tests](../../tools/gate_selftest.sh) seed failures in formatting, lint, types, tests, schemas, migrations, vulnerability checks and the staged secret scan. Tenant isolation runs in integration tests. Full authorization and accessibility coverage still depend on the relevant product tasks.
+
+CI checks [protected paths](../../.github/protected-paths). Only the owner may add `owner-approved-protected-change` after review. PR #14 also checks against the base commit’s patterns and protects security tests, controller code and `benchmarks/*`. Review lockfile diffs separately from vulnerability scans.
 
 ## 2. Every task
 
@@ -5148,15 +5256,25 @@ After merging R0-003 into an older worktree, copy the new `.env.example` keys `P
 
 ## 3. Development run (controller)
 
-- Sandbox verified at run start, or the run does not start.
-- A run on an `OPERATOR_SUBSCRIPTION` profile needs a recorded operator start or approval.
+- Require sandbox verification before worker launch. PR #14 adds this check. The baseline controller alone cannot establish isolation.
+- An `OPERATOR_SUBSCRIPTION` development run requires a live approval bound to the run and profile. A starter label alone cannot authorize it.
 - Limits on time, tokens, calls, child agents and retries; hitting one ends the run as failed, never as success.
 
 ## 4. Release exit
 
-- R0: `specs/R0/R0-010-exit-audit.md`.
-- R1: `specs/R1/R1-010-kernel-exit.md`.
+- [R0 exit audit](../../specs/R0/R0-010-exit-audit.md)
+- [R1 kernel exit](../../specs/R1/R1-010-kernel-exit.md)
 - Release blockers from the [testing strategy](testing-strategy.md): cross-tenant access, unauthorized side effect, broken rollback, secret exposure, duplicate destructive action on retry, critical accessibility regression, workflow determinism breakage.
+
+### Acceptance line that opens the next release
+
+PR #16 (open on 2026-12-22) adds the previous release’s accepted exit report as a dependency of every task in the next release. The parser checks text only. The owner must verify authorship, review the evidence and approve the merge.
+
+- **File:** `evidence/R<n>/<exit-task-id>/report.md`, for example `evidence/R0/R0-010/report.md`. No other file name counts.
+- **Dated form** — on one line, write the label `Owner acceptance:`, one space, the uppercase value `ACCEPTED`, one space and the signing date in parentheses `(YYYY-MM-DD)`. The parser also recognizes the undated form.
+- **Unambiguous:** the words "owner acceptance" appear only once in the whole report, in any letter case. `ACCEPTED` is in capitals and nothing follows it except the date. A second mention, another value or extra text keeps the next release blocked.
+- **Merged:** the controller reads the report from the base branch. A finished run of the exit task does not open the next release.
+- **Owner only** — workers must never insert approval text into exit evidence. Keep drafts and pre-audits separate from the final report.
 
 ## 5. Production
 
@@ -6616,7 +6734,9 @@ Do not leave permanent stale flags; give flags owner, purpose and cleanup condit
 
 > R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
 
-The development controller turns one task contract into one verified candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
+Runbook checked on 2026-12-22. [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md) remains Proposed.
+
+Before a real run, verify Worker VM isolation using the [pre-audit checklist](../../evidence/R0/R0-010/pre-audit-2026-12-22.md#5-owner-decisions-and-hardwarelive-drills-required-to-close-r0-010). The development controller checks one task contract and can produce a candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
 
 ## Before the first real run
 1. Check the pinned harness versions in `apps/core/presence_core/ai/registry_seed.json` against the Worker VM: `claude --version` and `prime-agent --version`. A mismatch makes the startup handshake refuse the run (on 2026-12-02 the seed pins Claude Code 2.1.331 while 2.1.332 is installed on the development machine). Change the seed, not the check.
@@ -6630,19 +6750,19 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | Action | What it does |
 |---|---|
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
-| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
+| `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in PLANNED. The first `run` or `tick` moves it to READY once its dependencies are done. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
 | `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal; it asks for the owner's database password (`presence_migrator`) with a hidden prompt, so leave `PRESENCE_DB_MIGRATOR_PASSWORD` unset and the password never sits in the process environment. It refuses without a terminal or inside a development run. `run` and `tick` refuse while `PRESENCE_DB_MIGRATOR_PASSWORD` is set. |
-| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
-| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
+| `run <run>` | Drives one run. The polling loop defaults to 600 seconds and can return a waiting or running state. Inspect the printed state and use `show` to check progress. Use `run` for a real task. |
+| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). A short-lived process may leave a launched worker without a driver. Recovery of a running worker waits for a missing or expired lease. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
 
-The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
+The [HTTP endpoints](../../apps/core/presence_core/devctl/views.py) under `/api/dev/runs` check `request.user.is_operator` for submission, inspection, cancellation and resume. R0-004 supplies the signed-in user. PR #16 (open on 2026-12-22) explicitly requires an authenticated, active operator and validates request fields. Approval is terminal-only.
 
 ## States
-`READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, or the spec changed after pinning;
+`PLANNED → READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
+- `BLOCKED` if the spec changed or approval is missing at the final launch check. Before leasing, a run without approval waits in `READY`.
 - `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
 - `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
 - `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
@@ -6653,7 +6773,7 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 - `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
 
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` kills anything left with the run's marker and resumes the same session; no second worker starts.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` attempts local cleanup. Successful recovery requeues the run for resume. A remote worker or surviving process tree leaves it in `ORPHANED`.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
@@ -8753,22 +8873,24 @@ Development agents may produce merge candidates and staging artifacts. They do n
 
 # Database Tenancy and Row Level Security
 
+Current as of 2026-12-22.
+
 ## Baseline
 
 Shared PostgreSQL with `tenant_id` and Row Level Security. Do not create a database or schema per tenant.
 
-Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-tenant-context.md). Code: `apps/core/presence_core/tenancy.py`, `apps/core/presence_core/rls_testing.py`, `infra/postgres/roles.sh`.
+Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-tenant-context.md). See [tenant context](../../apps/core/presence_core/tenancy.py), [test helpers](../../apps/core/presence_core/rls_testing.py) and [role setup](../../infra/postgres/roles.sh).
 
 ## Roles
 
 | Role | Used by | Attributes |
 |---|---|---|
 | bootstrap superuser (`POSTGRES_USER`) | `infra/postgres/roles.sh` only | creates the two roles below; Django never connects as it |
-| `presence_migrator` | Django alias `migrator`, defined only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set: `make migrate` and the test runner | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
+| `presence_migrator` | Django alias `migrator`, for migrations, tests and the owner’s terminal approval command | owns the database and every table; NOSUPERUSER, NOBYPASSRLS, NOCREATEROLE. CREATEDB locally and in CI only, so Django can create test databases; never in production |
 | `presence_app` | Django alias `default`: every request and job | owns nothing; NOSUPERUSER, NOBYPASSRLS, NOCREATEDB, NOCREATEROLE, NOINHERIT; not a member of `presence_migrator`; only the privileges each table's migration grants it (no TRUNCATE); no TEMP on the database; no CONNECT to the `postgres` database |
 
-- **The runtime never holds the owner's credentials.** The `migrator` alias exists only when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
-- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate` or `test`.
+- **The runtime never holds the owner's credentials.** Settings add the `migrator` alias when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
+- `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate`, `test` or exactly `manage.py devctl approve`. The [approval command](../../apps/core/presence_core/management/commands/devctl.py) can add the alias itself after a hidden terminal prompt. Leave the variable unset for that command.
 - A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
 - A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
 - No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
@@ -8779,18 +8901,29 @@ Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-ten
 
 - On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
 - `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
-- Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows and every write is rejected (fails closed).
-- Cost: two extra statements per transaction. This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
+- Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows, updates and deletes match none, and inserts fail the policy check.
+- A successful context reads the prior setting, sets the tenant and restores the prior value (three statements plus transaction handling). This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
 - Profile is enforced in the service layer until R1 (ADR-0033).
 
 ## FORCE ROW LEVEL SECURITY
 
 FORCE is on for every tenant table, by default and without per-table exceptions. The owner (`presence_migrator`) therefore obeys the policies too, so a data migration must also run inside `tenant_context(..., using="migrator")`. A table that needs an exception needs an ADR.
 
+Tenant tables on `main` on 2026-12-22:
+
 | Table | RLS | FORCE |
 |---|---|---|
 | `presence_core_rlsfixtureparent` (fixture, R0-003) | on | on |
 | `presence_core_rlsfixturechild` (fixture, R0-003) | on | on |
+| `presence_identity_tenant` (R0-004) | on | on |
+| `presence_identity_profile` (R0-004) | on | on |
+| `presence_identity_membership` (R0-004) | on | on |
+| `presence_identity_invitation` (R0-004) | on | on |
+| `audit.tenant_event` (append-only, R0-006) | on | on |
+| `presence_core_fileobject` (R0-008) | on | on |
+| `presence_core_secretreference` (R0-008) | on | on |
+
+`test_every_tenant_table_is_protected` finds tables by their `tenant_id` column, so it does not depend on this list. Platform tables (AI registry, development runs, `audit.platform_event`) and pointer stores (`Person.tenant_ids`, `InvitedEmail`) have no `tenant_id` and no RLS.
 
 ## Foreign keys and integrity checks
 
@@ -8805,7 +8938,7 @@ The primary key is globally unique, so a duplicate-key error tells a caller that
 
 ## Cross-tenant lookups use pointers
 
-A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds no tenant data and grants nothing: a stale or wrong pointer finds no rows (ADR-0039).
+A tenant table never gets a second policy. When code must find a person's rows across tenants (R0-004 sign-in and acting context), a non-tenant pointer store lists the tenant IDs to look in (`Person.tenant_ids`, `InvitedEmail`), and each row is then read inside `tenant_context()` for that tenant. A pointer holds lookup identifiers only and grants no membership. Recheck the person or invitation in the target tenant ([ADR-0039](../adrs/ADR-0039-google-sign-in-and-identity-kernel.md)).
 
 ## How to add a tenant table
 
@@ -8827,20 +8960,37 @@ A view that must exist needs `security_invoker` and an ADR.
 
 ## Observability
 
-A rejected write raises SQLSTATE 42501. `tenant_context` logs it as `rls_denied` on logger `presence.rls` with `tenant_id` and `sqlstate` (the JSON formatter adds `request_id`), never the row contents. Reads are filtered, not rejected, so they produce no log.
+A write rejected by the RLS policy raises SQLSTATE 42501. `tenant_context` logs it as `rls_denied` on logger `presence.rls` with `tenant_id` and `sqlstate` (the JSON formatter adds `request_id`), never the row contents. Reads are filtered, not rejected, so they produce no log.
 
 ## Caches (E-044)
 
-Any cache shared between requests is keyed by tenant ID (and profile, from R1). A cache key without the tenant is a defect, the same as a missing policy.
+This policy covers shared caches of tenant content, including prompts, results and data. A cache key without the tenant is a defect, the same as a missing policy.
+
+Every key must include:
+
+| Part | When |
+|---|---|
+| `tenant_id` | always |
+| `profile_id` | when a profile scopes the content, even with service-layer enforcement |
+| `property_id` | when the content belongs to one property |
+| policy/entitlement revision | always: the revision of the tenant's provider policy and limits, so a policy change stops old entries from being used |
+
+A cache with sensitive content must also:
+- be short-lived: every entry has an expiry time;
+- be encrypted at rest;
+- never store raw credentials; store a `SecretReference` instead ([secrets](secrets.md)).
+
+**Fail closed.** If the tenant context or any required key part is missing, the lookup is a cache miss and nothing is written. Never fall back to a shorter key.
+
+State on 2026-12-22: R0 has no shared cache of tenant content, so no test covers this policy yet. The [identity rate-limit test](../../apps/core/presence_core/identity/tests.py) exercises an IP-based sign-in counter. It does not test tenant content caching. The first task that adds a tenant cache must add a cross-tenant test and a missing-context test.
 
 ## Tests
 
-`apps/core/presence_core/tests.py` runs as `presence_app` against real PostgreSQL in CI. Cross-tenant tests cover SELECT, INSERT, UPDATE, DELETE, joins/relationships, missing context, connection reuse and nested contexts, the runtime role's attributes, and detection of an unprotected table. Later modules extend the suite to:
+The [core isolation tests](../../apps/core/presence_core/tests.py) exercise runtime access as `presence_app` against real PostgreSQL in CI. Cross-tenant tests cover SELECT, INSERT, UPDATE, DELETE, joins/relationships, missing context, connection reuse and nested contexts, the runtime role's attributes, and detection of an unprotected table. R0 also tests identity tables, audit rows, [file access](../../apps/core/presence_core/test_files.py) and [secret references](../../apps/core/presence_core/test_secret_broker.py). Extend coverage as new resources appear.
 
 - vector retrieval
 - object metadata
 - browser profiles
-- credentials references
 - workflows/tasks
 - caches
 - notifications
@@ -8910,6 +9060,8 @@ Some actions remain tenant-owner-only or require stronger confirmation:
 
 # Fetch Broker / SSRF Boundary
 
+Current as of 2026-12-22.
+
 Agents and skills do not raw-fetch arbitrary URLs.
 
 Fetch Broker policy:
@@ -8932,13 +9084,13 @@ Tenant-supplied URLs are not inherently trusted.
 
 ## Implementation (R0-008)
 
-Code: `apps/core/presence_core/fetch_broker.py`. Standard library only. Tests: `test_fetch_broker.py`; the negative suite's last result is in `evidence/R0/R0-008/fetch-negative-suite.txt`.
+The [broker](../../apps/core/presence_core/fetch_broker.py) uses the Python standard library for HTTP and DNS. See the [tests](../../apps/core/presence_core/test_fetch_broker.py) and the [R0-008 negative suite](../../evidence/R0/R0-008/fetch-negative-suite.txt).
 
-Defaults (ADR-0033): 10 MB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
+Defaults (ADR-0033): 10 MiB body, 15 seconds for the whole fetch (DNS, connect, TLS handshake and body of every hop), at most 3 redirects, ports 80 and 443, GET only. An `https` page may not redirect to `http` (`scheme_downgrade`). Allowed content types: HTML, plain text, XML, JSON, PDF, RSS and Atom.
 
 Denied before connecting:
 - any scheme other than `http` and `https`; userinfo in the URL; ports other than 80 and 443;
-- numeric hosts that are not a plain dotted quad or bracketed IPv6 (decimal, octal, hex, short forms, percent-encoding): reason `encoded_address`;
+- noncanonical numeric IPv4 forms (decimal, octal, hex and short forms) raise `encoded_address`. Other invalid hostnames, including percent escapes that fail the hostname check, raise `malformed_url`.
 - internal names (`localhost`, `metadata`, `*.internal`, `*.local`, `*.lan`, `*.home.arpa`, `*.intranet`, `*.corp`, `*.localhost`);
 - a name if **any** of its addresses is not globally routable (loopback, private, link-local, CGNAT, multicast, reserved, unique-local, documentation), a cloud metadata address, or in `PRESENCE_FETCH_DENY_NETWORKS`. IPv4 inside IPv6 (IPv4-mapped, NAT64, 6to4) is unwrapped and checked as IPv4; Teredo is denied.
 
@@ -8946,9 +9098,16 @@ Time limit: DNS runs on a small thread pool and is abandoned at the deadline; a 
 
 DNS rebinding: the broker connects to the exact address it checked and never resolves the name again for that hop. The connector also checks the connected peer. Each redirect is a new hop with every check repeated.
 
-Every decision (allowed, denied, failed) is logged and written to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
+The default recorder logs each decision (success, denial or failure) and writes it to the audit ledger as `fetch.decision`: the tenant's ledger when the request names a tenant, otherwise the platform ledger.
 
 `PRESENCE_FETCH_DENY_NETWORKS` (comma-separated CIDRs) adds the home's public address, LAN, Proxmox, GPU and control networks; set it on every host that runs the broker. When it is empty and `DEBUG` is off, every fetch is denied with `deny_list_unset`: the home's public address would otherwise be reachable through hairpin NAT. A host with nothing to add sets it to `none`. Worker egress rules (R0-009) still apply: the broker is not the only control.
+
+### Follow-up fixes (2026-12-22, PR #17)
+
+PR #17 (`fix/R0-008-broker-followups`) was open for owner review on this date.
+- Connect time counts toward the whole-fetch deadline. The watchdog gets only the time that is left after the connection opens (`test_slow_connect_counts_against_watchdog_deadline`).
+- When a server sends headers very slowly, the watchdog cuts the connection. That result is now `timeout`, not a short but valid response. An HTTPS test covers it for a normal page and for a redirect (`test_https_header_trickle_hits_the_whole_fetch_deadline`). This closes finding L-a of the R0-008 re-review.
+- Once `getresponse()` returns, the broker closes the response in `finally`, including on denial, redirect or error.
 
 ### How to fetch a URL
 
@@ -9129,9 +9288,11 @@ Never bypass CAPTCHA, rate limits, anti-bot systems or platform restrictions. Pa
 
 # Secrets Management
 
+Current as of 2026-12-22.
+
 Bring a proper secrets boundary in before public beta with real customer integrations.
 
-Recommended: OpenBao or equivalent.
+[ADR-0033](../adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) selects OpenBao. The [R0-008 tests](../../apps/core/presence_core/test_secret_broker.py) use a fake server. Live deployment remains unverified.
 
 ## Requirements
 
@@ -9153,19 +9314,28 @@ Production coding agents and untrusted workers have no production secret access.
 
 ## Implementation (R0-008)
 
-Code: `apps/core/presence_core/secret_broker.py`; table `presence_core_secretreference` under forced RLS; contract `contracts/schemas/secret-reference.schema.json`.
+The [broker](../../apps/core/presence_core/secret_broker.py) stores [secret references](../../contracts/schemas/secret-reference.schema.json) in `presence_core_secretreference` under forced RLS.
 
 - Business tables keep a `SecretReference` (backend, path, version). They never hold the value.
 - Values live in OpenBao KV version 2 (ADR-0033) at `tenants/<tenant_id>/<property or _tenant>/<environment>/<name>`. Every tenant, property and environment has its own namespace (E-022).
 - `resolve()` returns a `SecretValue`. Its str, repr, format, pickling and JSON output never show the value; only `reveal()` returns it, at the point of use.
-- Every create, resolve and revoke is audited with the caller and purpose. The value is never recorded.
+- Successful creates and revocations record the actor. Resolution records the caller and purpose on success, denial or store failure. The audit excludes the value.
 - It fails closed:
   - another tenant's reference, a revoked reference, and a reference whose path points outside its own namespace are all denied;
   - if OpenBao is unreachable, the resolve fails;
   - error messages never include the value or OpenBao's response body.
-- The database lets a reference change only once, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
+- The database permits only one state change by UPDATE, from not revoked to revoked (trigger `secretreference_guard`); its backend, path, version and names never change.
 - `create()` writes the OpenBao path with check-and-set 0, so a path is written once; two racing creates cannot both succeed.
-- Rotation follows `docs/runbooks/secrets-rotation.md`: create a new reference, switch callers, then revoke the old one.
+- Follow the [rotation runbook](../runbooks/secrets-rotation.md). Create a fresh name and reference, switch callers, verify access and revoke the old reference and the provider credential separately.
+
+### Follow-up fixes (2026-12-22, PR #17)
+
+PR #17 (`fix/R0-008-broker-followups`) was open for owner review on this date. It closes finding L-b of the R0-008 re-review: a revoked secret could come back through DELETE and then INSERT.
+- Migration `presence_core` 0007 revokes DELETE on `presence_core_secretreference` from `presence_app`. The row stays, and the row is what keeps the secret revoked.
+- Database CHECK constraints allow only valid names, property keys and environments. `(tenant_id, path)` is unique. So a row with the property key `_tenant` cannot point at a tenant-wide secret and bring it back after it was revoked.
+- `resolve()` checks the name, property key and environment again, and denies a reference that is not valid even if it is in the table.
+- Consequence: the runtime role cannot delete a reference at all. Offboarding or erasure needs a separate retention role, which is not built.
+- Reversing 0007 gives DELETE back to the runtime role and reopens L-b.
 
 ### How to use a secret
 
@@ -11834,6 +12004,145 @@ To be filled in by the operator after the drill (`docs/runbooks/infrastructure-b
 | RLS on and forced on every tenant table | |
 | VM 930 destroyed (`qm destroy 930 --purge`) | |
 | Remediation | |
+
+
+---
+
+# FILE: `evidence/R0/R0-010/pre-audit-2026-12-22.md`
+
+# R0-010 pre-audit readiness pack
+
+> **PRE-AUDIT ONLY · 2026-12-22 · R0-010 NOT CLOSED / R1 BLOCKED**
+>
+> R0-010 is **not complete**. R1 must not start. The owner must decide Proposed ADR-0040 and ADR-0041–0044, review and merge PRs #13–#19, complete the hardware, recovery, sandbox, development and live benchmark drills, and obtain independent checks on the merged candidate. Clear every release blocker before the owner signs the real `evidence/R0/R0-010/report.md`. Only that separate, merged report can open R1.
+>
+> Starting commit `b942b38` (`security/django-6-1-4`). Documentation branch `docs/R0-010-doc-sync-and-pre-audit`. Local `main` at `47ce9df`. No production changes or live drills were made in this review.
+
+[Exit contract, revision 2](../../../specs/R0/R0-010-exit-audit.md) · [Release order](../../../docs/adrs/ADR-0017-r0-r5-release-sequence.md) · [Gates](../../../docs/delivery/gates.md) · [Release blockers](../../../docs/delivery/testing-strategy.md#release-blockers)
+
+**Evidence basis.** Codex (GPT-6) inspected the local Git snapshots, reports and tests on 2026-12-22 after the initial Claude Opus 5.6 documentation edits. The reasoning setting and cost were unavailable. The contract SHA-256 is `61cfaab9303e9068799348c1834538cf95d763ef8195650e9883a539e384d9aa`. This is a documentation change only.
+
+CI labels below describe the cited control at the reviewed revision. They rely on the [merged-work handoff](../../../docs/handoff/STATUS.md), historical reports and the operator-supplied PR snapshot in section 4. GitHub status could not be refreshed. No label certifies a live deployment, a whole risk or the combined candidate. For #14 only the functional stages passed. Gaps remain open unless the owner records a disposition with a date.
+
+**Evidence map.** The numbered R0 reports cover [001 toolchain](../R0-001/report.md), [002 CI](../R0-002/report.md), [003 isolation](../R0-003/report.md), [004 identity](../R0-004/report.md), [005 workflows](../R0-005/report.md), [006 audit](../R0-006/report.md), [007 AI](../R0-007/report.md), [008 brokers](../R0-008/report.md), [009 infrastructure](../R0-009/report.md) and [011 controller](../R0-011/report.md). Read R0-012 at `fc09f16:evidence/R0/R0-012/` in #14 (`report.md` and `independent-review.md`). PR-only paths below refer to their section 4 commits.
+
+## 1. Complete 37-row R0 edge-case disposition matrix
+
+Filtering the [register](../../../docs/PROJECT_REAUDIT_2026-08-10.md#edge-case-register) by release component gives 32 R0, four R0/R1 and one R0/R3. This includes the later entries beyond E-044. Test names below are in the [AI](../../../apps/core/presence_core/ai/tests.py), [controller](../../../apps/core/presence_core/devctl/tests.py), [identity](../../../apps/core/presence_core/identity/tests.py), [core](../../../apps/core/presence_core/tests.py), [worker](../../../apps/worker/presence_worker/tests/) or [infrastructure](../../../infra/tests/) suites. The controller uses fixture harnesses.
+
+| ID | Category | Risk | Status | Evidence (code / tests / PR) | Remaining Owner / Hardware Action |
+|---|---|---|---|---|---|
+| E-006 | Tenant AI | Required capability missing | Verified in CI (main) | R0-007 gateway filters profiles before use. `test_missing_capability_fails_closed`, `test_gateway_rechecks_every_filter`. | Revalidate live capabilities. R1-012 must preserve hard filters. |
+| E-024 | Development | Supervisor duplicates worker reasoning | Verified in CI (main) | R0-011 deterministic controller records zero calls. `test_controller_llm_calls_raise_an_alert`. | Decide ADR-0040 and inspect real controller usage. |
+| E-025 | Development | Child-agent tree grows unchecked | Code + Unit/Integration Verified — Hardware/Live Drill Pending | `Controller._over_limit`, `test_child_and_wall_limits_stop_the_worker`. #14 sums reported tokens across resumes. | Check child counts, depth, time and total usage on real harnesses. Missing telemetry can hide usage. |
+| E-026 | Development | Daemon survives cancellation | Code + Unit/Integration Verified — Hardware/Live Drill Pending | `test_stop_tree_kills_escaped_descendants`, `test_cancel_stops_the_whole_tree`, #14 controller and worker SIGKILL tests. | Cancel and recover live Prime. Inspect processes, containers, schedules and heartbeats. |
+| E-027 | Development | Disconnect launches duplicate worker | Verified in CI (main) | R0-011 partial unique lease per task, run ID and expiry. `test_one_lease_per_task_and_recovery_resumes_without_duplicate`. | Repeat on VM 140 and check the original worker is gone before resume. |
+| E-028 | Development | Concurrent edits collide | Verified in CI (main) | R0-011 isolated worktrees, allowed-path review and `integrate_candidate` conflict check. `test_worker_claims_are_not_trusted`. | Serialize overlapping areas. A clean check against an older base cannot exclude later conflicts. |
+| E-029 | Development | Parallel migrations collide | **Open R0 gap** | R0-011 leases are per task. Core merge migrations and section 3 show reconciliation. No dedicated per-schema lane or contention test was found. | Owner must serialize migration work by schema and document enforcement or assign a fix before exit. |
+| E-030 | Development | Worker weakens its tests | Verified in CI (open PR #14) | R0-002 protected paths and R0-011 independent gates. #14 adds base patterns, security tests and verifier protection. | Owner reviews protected diffs and independent tests. Protect hidden fixtures separately. |
+| E-031 | Development | Worker changes its own task | Verified in CI (main) | `test_dependencies_and_spec_pinning` and `test_database_enforces_the_state_machine_and_pinned_columns` cover the spec hash and start commit. | Require a separately reviewed spec revision and resubmit on drift. |
+| E-032 | Development | Prime self-refines during qualification | Verified in CI (main) | R0-011 `test_prime_argv_disables_self_refinement` checks launch arguments. | Verify the pinned binary honors the flag. Review any refinement separately. |
+| E-033 | Development | Harness or controller update changes behavior | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-011 registry pins, `test_handshake_fails_closed` and `test_wrong_credential_source_fails_closed`. | Check actual versions and RPC fields, canary a real task and retain a rollback version. |
+| E-034 | Development | Malicious dependency | Verified in CI (open PR #14) | R0-001/002 locks, audit and scans. #13 updates Django. #14 adds `tools/tests/test_supply_chain.py`, licence reviews, source, hash, script and image checks. | Review dependencies and provenance. Lockfiles are the inventory. Separate SBOM publication remains deferred. |
+| E-035 | Development | Repository or web content injects instructions | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-008 untrusted fetch label, R0-011 protected settings and resume refusal, #14 proxy allow-list tests, #18 launcher refusal. | Verify effective tool and egress restrictions. Allow-listed content is still untrusted. |
+| E-036 | Development | Logs or sessions leak credentials | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-006 `RedactionTests`, [redaction sample](../R0-006/redaction-sample.txt), #14 `scrub_artifacts` and fail-closed removal tests. | Inspect retained sessions, diffs and provenance using synthetic markers. Check deletion on scrub failure. |
+| E-037 | Development | Worker reaches management network | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-009 `test_worker_reaches_nothing_private` checks rules offline. #14 verifies required private-target evidence and proxy denials. | Prove isolation across network segments and from both live containers including after reboot. |
+| E-038 | Development | Docker socket grants host privileges | Code + Unit/Integration Verified — Hardware/Live Drill Pending | #14 `run-sandbox` selects runsc and drops capabilities. `test_no_runtime_sockets_detects_listening_unix_socket` checks detection. | Inspect actual mounts, sockets, UIDs, groups, launcher ownership and sudo permissions. |
+| E-039 | Development | Worker fabricates passing gates | Verified in CI (open PR #16) | R0-011 clean verification worktree and false-success tests. #16 `test_exit_barrier_requires_merged_owner_accepted_report` excludes finished exit runs. | Independently rerun on the exact SHA (PR #10 N2). Check authorship. Text and stored exit codes can be forged. |
+| E-040 | Development | Run exhausts quota | Code + Unit/Integration Verified — Hardware/Live Drill Pending | #14 `test_tool_call_and_cost_limits_end_the_run`, cumulative usage checks and `test_api_proxy_persists_request_cap_across_restarts`. | Exercise stop and resume. A 500-request default cap does not meter dollars. Verify reported costs and address reservation gaps. |
+| E-041 | Development | Controller overhead hides worker cost | Verified in CI (main) | R0-011 actor-specific usage records, cost grades and `test_controller_llm_calls_raise_an_alert`. | Reconcile real controller, parent, child and tool usage separately. Investigate any controller model call. |
+| E-042 | Development | OpenHands unavailable | Code + Unit/Integration Verified — Hardware/Live Drill Pending | Direct process adapters only. `test_both_workers_reach_merge_candidate_with_independent_gates` uses fixtures. | Decide ADR-0040 and test the real Prime RPC path without OpenHands. |
+| E-044 | Data | Shared cache leaks tenant data | Policy Documented — Enforcement in R1+ | [Cache rules](../../../docs/security/database-tenancy-rls.md#caches-e-044) require scoped keys, expiry and encryption. No shared tenant-content cache test exists. | Before first use, test tenant, profile, property and policy changes and fail closed on missing context. |
+| E-061 | AI credentials | Unattended work uses a subscription | Verified in CI (main) | R0-007 approval lookup and schedule denial. R0-011 `test_subscription_run_never_starts_without_recorded_approval` and fresh approval on reroute. | Verify official harness on Worker VM. Keep unattended work API-only and enforce client restrictions in R1. |
+| E-062 | Inference | Local-only work while GPU is off | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-007 `test_local_inference_off_pauses_local_modes_and_cloud_only_skips_local_models`. R0-009 Core probes. | Exercise inference-off mode. Preserve locality through R1 routing. |
+| E-065 | AI | Subscription hits a rate limit | Code + Unit/Integration Verified — Hardware/Live Drill Pending | `test_limit_then_resume_same_session_or_reroute` covers `BUDGET_EXHAUSTED` with fake events. | Check real event mapping and reset time. Resume after reset or reroute only where permitted. |
+| E-066 | AI | Usage terms or billing changes | Verified in CI (main) | R0-007 `test_adapter_swap_needs_no_caller_change` and `test_route_and_status_change_are_data_only_versioned_and_audited`. | Recheck current terms, prices and metering before reliance. Requalify any replacement. |
+| E-067 | Identity | Uninvited Google account enters | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-004 `test_uninvited_account_creates_nothing`, unverified email rejection and sign-in race tests. | Verify a live refusal leaves no person, authenticated session or tenant record. |
+| E-068 | Identity | Reassigned email inherits access | Verified in CI (main) | Google subject binding. `test_recycled_email_on_new_google_account_inherits_nothing` and account-link refusal. | Check subject binding during OAuth drill. Never recover by email match alone. |
+| E-069 | Identity | Google outage or operator lockout | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-004 password refusal tests and [recovery procedure](../../../docs/operations/identity-recovery.md). R0-005 recovery tests cover worker loss only. | Drill recovery with a second owner and verify workflows continue. Sole-owner recovery remains limited until R1-001. |
+| E-070 | Identity | Operator Google account compromised | Code + Unit/Integration Verified — Hardware/Live Drill Pending | `test_person_lists_and_ends_other_sessions`, R0-009 tunnel Access rule test and terminal-only subscription approval. | Confirm two-step verification, Access and revocation. High-risk confirmation remains incomplete. |
+| E-073 | Clients | Revoked invitation leaves sessions active | Verified in CI (open PR #15) | Epoch middleware, tenant-bound granted membership and `test_session_unknown_to_allauth_is_invalidated`. Removal ends all sessions on next request. | Drill across tenants. Remove legacy memberships directly when no grant is linked. In-flight requests continue. |
+| E-081 | Workflows | Deploy breaks in-flight history | Verified in CI (main) | R0-005 `test_recorded_histories_replay_against_current_code` covers approve, reject, timeout and cancel. Worker restart test checks the checkpoint. | Replay before deployment and follow the [versioning policy](../../../docs/architecture/workflows-and-temporal.md#versioning-and-worker-deployment). |
+| E-084 | Infrastructure | Whole site lost | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-009 dump tests and [rebuild objectives](../../../docs/infrastructure/backup-disaster-recovery.md). [Drill template](../R0-009/restore-drill.md) is empty. | Time PBS restore, verify offline keys and resolve offsite coverage. Attached USB cannot cover site loss. |
+| E-085 | Infrastructure | Power or Internet outage | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-009 offline Edge, Caddy and tunnel tests. [Infrastructure runbook](../../../docs/runbooks/infrastructure-baseline.md) describes UPS shutdown. | Test UPS, recovery and outage visibility. Decide static edge continuity in R3. |
+| E-087 | Dev worker | Injected code reads subscription login | Code + Unit/Integration Verified — Hardware/Live Drill Pending | #14 file-tool denial, read-only login mount, API and gate exclusion tests. ADR-0043 acknowledges same-UID shell access. | Resolve the revision 3 conflict before subscription use. Test with synthetic data, then drill revocation and reissue. |
+| E-088 | Provenance | Copied source brings licence obligations | Verified in CI (open PR #14) | `test_copied_licence_text_fails_review`, `foreign_licence_notice`, run provenance and dependency policy. | Independently review origin and diffs. Notice detection cannot prove originality. |
+| E-090 | Identity | Operator phone lost | Code + Unit/Integration Verified — Hardware/Live Drill Pending | R0-004 session list and termination test. #15 distinguishes tracked sessions from epoch invalidation. | End other sessions from another device, sign out the lost Google device and record the drill. |
+| E-093 | Identity | Stolen console session drives Worker VM | **Open R0 gap** | #16 tests authenticated active operators, CSRF and input validation. R0-011 approval protects subscription launches only. | Prove step-up and signed controller-only execution or assign remediation. API runs need no subscription approval. Keep exposure blocked pending review. |
+
+## 2. Candidate threat-model review
+
+All 13 headings under [high-risk threats and controls](../../../docs/security/threat-model.md#high-risk-threats-and-controls) are listed in source order. Later controls are scope boundaries for [R1](../../../specs/R1/), [R2](../../../specs/R2/) and [R3](../../../specs/R3/). An unimplemented boundary must remain unavailable.
+
+| Threat | R0 controls on main and proposed changes | Test or audit evidence | Residual risk and release boundary |
+|---|---|---|---|
+| Cross-tenant data access | Non-owner runtime, forced RLS, transaction-scoped tenant and composite keys. #15 adds a same-tenant invitation grant FK. | [R0-003 review](../R0-003/independent-review.md), CRUD, join, missing-context and reuse tests. #15 `test_granted_membership_of_another_tenant_cannot_be_referenced`. | Profile checks remain service-level. Wire reset and tenant context before database-backed activities. R1 permissions and R2 retrieval need new indirect-access tests. |
+| Prompt injection / indirect instruction | R0-008 labels fetched and extracted content untrusted. R0-011 restricts settings. #14 restricts egress and #18 requires a launcher for real output. | [Fetch code](../../../apps/core/presence_core/fetch_broker.py), [file tests](../../../apps/core/presence_core/test_files.py), resume-tamper test, #18 pre-call refusal tests. | No general injection immunity. R1 must bind tools to authority. R2 context and retrieval must preserve trust labels. |
+| Unauthorized external action | Invitation-only identity, role checks, read-only runtime approvals, terminal subscription approval. #15 couples identity events to audit. #16 tightens operator views. | [R0-004 re-review](../R0-004/re-review.md), #15 `test_failed_audit_write_rolls_the_change_back`, #16 operator, method and CSRF tests. | A development approval grants no tenant action. Resolve E-093. R1-001–003 must enforce grants, confirmation, target and artifact binding and execution-time revalidation before R2/R3 tools. |
+| SSRF/private network discovery | URL, DNS, peer and redirect checks, pinned connection, deny networks and limits. #17 fixes deadlines. #14 adds sandbox proxy restrictions. | [Fetch negative suite](../R0-008/fetch-negative-suite.txt), #17 HTTPS header and slow-connect tests, #14 CONNECT tests. | Configure actual deny ranges including public hairpin addresses. DNS threads can remain occupied. Prove firewall isolation live before opening tools. |
+| Secret theft | R0-006 redaction, reference-only OpenBao broker, masked values and audited resolves. #17 closes DELETE and namespace alias paths. #14 keeps API keys at the proxy. | [R0-006 tests](../R0-006/test-output.txt), [broker tests](../../../apps/core/presence_core/test_secret_broker.py), #17 resurrection and invalid namespace tests, #14 sweep and scrubbing tests. | Fake store tests do not verify live policies or rotation. Resolve ADR-0043. Keep production credentials out of development. R1-007 must scope connector credentials. |
+| Malicious upload | Quarantine, content detection, archive limits, scan and state guards. #17 adds coverage for the existing scan-version guard. | R0-008 `test_scanner_outage_fails_closed_and_retries`, archive and object tampering tests. #17 `test_runtime_role_can_set_scan_version_only_with_the_scan`. | Scanner tested with a fake daemon. A compromised runtime could traverse valid transitions. Before serving files, isolate risky parsers, verify scanning and enforce attachment-only downloads and nosniff. |
+| Generated-code escape | #14 proposes non-root runsc workers, separate gates, restricted mounts and no runtime socket. #18 stages checked bytes, limits stdout and kills the process group. | #14 launcher dry runs, socket and kill tests. #18 `test_timeout_kills_forked_child_even_after_launcher_exits` and checked-copy test. | Baseline Python isolation is insufficient. Probe success cannot prove isolation. Verify PID isolation and teardown live. R3 builds and hosting need separate runtime checks. |
+| Browser-account takeover | R0 protects console identity through Google subject checks, invitation expiry and session controls. #15 invalidates stale epochs. | R0-004 forged-state, recycled-address, session and connection-refusal tests. #15 stale and missing epoch tests. | No tenant browser sandbox is proven. Before any R1–R3 browser use require tenant and connection isolation, user-entered credentials, challenge handling and no CAPTCHA bypass. |
+| Domain takeover/misrouting | R0-009 defines tunnel routes and console Access. [ADR-0008](../../../docs/adrs/ADR-0008-domain-isolation.md) separates tenant sites from the control plane. | `test_tunnel_sends_everything_to_caddy` and `test_console_requires_an_access_token_at_the_tunnel` inspect configuration. | Verify live routes. Choose a separate registrable domain. R1-005/006 ownership and quarantine precede R3 DNS, certificate, fallback and dangling-record checks. |
+| Duplicate destructive side effect | R0-005 uses stable IDs, checkpoints and an idempotent reference effect. R0-011 uses versioned transitions and task leases. | `test_same_idempotency_key_gives_one_effect` and `test_killed_worker_resumes_without_repeating_checkpoint`. | Reference effects do not prove external exactly-once delivery. R1-003 must reconcile unknown outcomes and revalidate. R3 connectors need provider-specific retry tests. |
+| Supply-chain compromise | Locked dependencies, audit, secret scan and protected paths. #13 pins Django 6.1.4. #14 adds source, digest, licence, script and provenance checks. | [CI runner](../../../tools/ci_run.py), [negative checks](../../../tools/gate_selftest.sh), #14 supply-chain tests and independent review. | Recheck current advisories and image digests. Review provenance manually. #14 remains gated. Revalidate dependencies and build inputs through R3. |
+| Noisy-neighbor/DoS | Sign-in throttling, fetch and archive bounds, controller budgets. #14 defines container limits and persistent request cap. #17 bounds slow connections and #18 bounds binary stdout. | R0-004 rate-limit test, R0-008 limits, #14 restart persistence, #17 trickle and #18 oversized stdout tests. | Measure real capacity and proxy IP behavior. Bind-mounted worktree quota remains unproven. R1-004/009 must add budgets, fair queues and quotas before R3 multi-property load. |
+| Backup compromise | R0-009 separates PBS, assigns pruning to the backup host and documents encryption and logical dumps. | [R0-009 review](../R0-009/independent-review.md), `test_backup_job_does_not_prune` and dump-script tests. | Restore and key recovery unverified. Keep keys offline. Add encrypted offsite storage and WAL coverage before client production. R1–R3 retention and deletion controls must survive restore. |
+
+## 3. R0 migration reversibility drill evidence
+
+The operator supplied these **2026-12-22 PostgreSQL throwaway-database results**. This review checked the migration definitions and test coverage. It did not rerun the databases. The references identify inspected code. Original execution SHAs, runner identities and transcripts were not supplied separately. Attach redacted logs or repeat on the final candidate before sign-off.
+
+| Scope and inspected revision | Database and sequence | Reported result and rollback implications |
+|---|---|---|
+| Baseline `b942b38` | `presence_r0_mig_drill` · [presence_core](../../../apps/core/presence_core/migrations/) 0001–0006 and [presence_identity](../../../apps/core/presence_core/identity/migrations/) 0001–0003. Apply from empty → reverse to zero → reapply. | **Passed cleanly.** Core includes both 0003 and both 0005 branches through `0006_merge_devctl_brokers`. Reversing to zero removes application data. Disposable databases only. |
+| #15 `7541754` | Throwaway DB name unspecified. Apply `presence_identity.0004_session_epoch_and_granted_membership` → reverse to `0003_invitation_expires_at` → reapply 0004. | **Passed cleanly.** Adds `Person.session_epoch` and FK `(tenant_id, granted_membership_id)` to membership `(tenant_id, id)`. Reversal drops both new fields and their history. No legacy grant backfill. |
+| #17 `25f5061` | `presence_r0_c_mig_drill` · apply `presence_core.0007_revoke_secret_delete` → reverse to `0006_merge_devctl_brokers` → reapply 0007. | **Passed cleanly.** `presence_app` DELETE on `presence_core_secretreference` was `f → t → f`. Reversal also removes the new namespace checks and path uniqueness, reopening L-b. |
+
+The integration tests `test_presence_core_migrations_reverse_and_reapply` and `test_identity_migrations_reverse_and_reapply` exercise zero and reapplication. They do not substitute for targeted rollback checks or a backup restore. Check existing secret paths for invalid or duplicate values before applying #17 to populated data.
+
+## 4. R0 pull request consolidation and merge order
+
+Review in numerical order. This is the 2026-12-22 snapshot supplied for the pre-audit, cross-checked against local branch heads for #13–#18. Review verdicts are separate from owner approval. #19 identifies this draft work, with no remote check result asserted.
+
+| PR | Branch and inspected head | Scope | Reported CI and review |
+|---|---|---|---|
+| #13 | `security/django-6-1-4` · `b942b38` | Django security patch 6.1.3 → 6.1.4 in manifest and lockfile | `gates` green |
+| #14 Draft | `feat/R0-012-dev-sandbox-supply-chain` · `fc09f16` | R0-012 sandbox, ADR-0041–0044, `make supply-chain`, persistent proxy cap and base-commit protected-path checks | 6/6 functional stages green. Only `protected-paths` fails closed pending the owner-only `owner-approved-protected-change` label. Branch report cites [run 51090070606](https://github.com/iamwaqargulzar/presence-os/actions/runs/51090070606). |
+| #15 Draft | `fix/R0-004-006-identity-audit-and-e073` · `7541754` | Transactional R0-006 identity ledger, E-073 next-request invalidation, `session_epoch` and composite `granted_membership` FK | `gates` green, Codex `APPROVE` |
+| #16 Draft | `fix/R0-011-taskgraph-limits-and-guards` · `9d7d63d` | Dependency ranges, release exit barriers and operator view validation | `gates` green, Claude Opus reviewed |
+| #17 Draft | `fix/R0-008-broker-followups` · `25f5061` | L-a HTTPS header trickle and slow-connect deadline, L-b `REVOKE DELETE` and `_tenant` alias checks, Nit `scan_version` guard tests | `gates` green, Codex `APPROVE` |
+| #18 Draft | `fix/R0-007-presencebench-safety` · `15736db` | Fail-closed sandbox requirement, pre-call probe, bounded binary stdout, process-group kill and verifier copy from checked bytes without a second path read | `gates` green, Claude Opus `APPROVE` |
+| #19 Draft | `docs/R0-010-doc-sync-and-pre-audit` · starts at `b942b38` | Ten-document sync and this readiness pack | Owner review and CI pending |
+
+**Merge check correction.** On 2026-12-22 Codex ran `git merge-tree --write-tree` for all ten pairs among #14–#18. Nine pairs were clean. **#14 × #15 conflicted** in `CHANGELOG.md` and `docs/COMPLETE_CONTEXT_EXPORT.md`. No code conflicts appeared in any pair. Preserve both changelog entries at integration and regenerate compiled copies. Pairwise checks do not certify the entire stack.
+
+**Base changes matter.** Once #14 is on the base, its protected patterns match #15 identity tests, #16 controller code, #17 broker tests and RLS helpers, #18 benchmark code and tests, and #19 `benchmarks/presencebench/README.md`. Recheck CI for each updated base. Only the owner may apply the label after review where required.
+
+Regenerate exports when resolving conflicts. After #13–#19 merge, rerun `python3 tools/build_docs.py` on `main` to consolidate [MASTER_SPEC](../../../docs/MASTER_SPEC.md), [COMPLETE_CONTEXT_EXPORT](../../../docs/COMPLETE_CONTEXT_EXPORT.md) and [INDEX](../../../docs/INDEX.md). Require exit 0 and `links: ok`. Check anchors separately.
+
+## 5. Owner decisions and hardware/live drills required to close R0-010
+
+All seven steps remain open. Save dated, redacted evidence with command, result, actor, exact SHA, configuration or profile revision and artifact location. Recheck vendor versions, prices, policies and host assumptions before use.
+
+1. **Decide the Proposed ADRs.** Record accept, amend or reject decisions and resolve conflicts with the controlling specs.
+   - [ADR-0040](../../../docs/adrs/ADR-0040-in-repo-development-controller.md) proposes the in-repo controller in place of OpenHands. Reconcile ADR-0025, [R0-011](../../../specs/R0/R0-011-openhands-prime-controller.md) and [agent instructions](../../../AGENTS.md).
+   - In #14, decide ADR-0041 (separate Unix users and root launcher), ADR-0042 (host proxy injects API keys, request cap versus dollar metering), ADR-0043 (subscription login) and ADR-0044 (in-house standard-library proxy).
+   - A read-only mount still lets same-UID shell commands read the login. [R0-012 revision 3](../../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md) requires a seeded denial through allowed tools and paths. Fix isolation or formally revise the conflicting requirement through owner review. Do not claim the existing implementation passes it.
+   - Update the [Decision Register](../../../docs/DECISION_REGISTER.md) and [ADR index](../../../docs/adrs/README.md). Resolve #15’s in-place changes to accepted ADR-0039 under the [immutability rule](../../../docs/DOCUMENTATION_STANDARDS.md#1-document-types-and-where-they-live). Reconcile its operator-scope wording with the development endpoints.
+2. **Review and merge #13 through #19 in order.** After reviewing #14, the owner applies `owner-approved-protected-change` and verifies green gates. Follow section 4 for conflicts, later protected diffs, fresh checks and generated exports. Retain independent reviews for R0-003, R0-004, R0-008 and R0-012, including repairs. The final security auditor must be independent of the implementing worker.
+3. **Apply R0-009 and time a real restore.** Follow the [infrastructure runbook](../../../docs/runbooks/infrastructure-baseline.md). Record VM headroom, apply Proxmox, network, firewall, Caddy, Cloudflare Tunnel and Access settings. Run [verify.sh](../../../infra/proxmox/scripts/verify.sh) across VLANs in `worker`, `edge` and `core` modes, including `INFERENCE_OFF=1`, then `verify.sh internet` from an external phone hotspot. Confirm no unintended public services. Verify UPS clean shutdown and restart.
+   - Restore a real Proxmox Backup Server snapshot into isolated VM 930 using `qmrestore … 930 --unique 1`. Set `link_down=1` and `--onboot 0` before first boot. Restore the logical dump into `scratch_restore`, compare counts and forced RLS, and record safe cleanup. Compare measured data loss and recovery time against RPO 24 h and RTO 4 h. Record offsite and key-recovery gaps.
+4. **Drill R0-012 on Worker VM 140.** Follow #14’s `docs/runbooks/dev-sandbox.md`. Verify digests, build the image, run `infra/devsandbox/install.sh` and measure build and startup overhead. Check real user separation, gate dependency provisioning, effective disk limits, firewall persistence after reboot, absence of production secrets, Docker socket and management access.
+   - Run `run-sandbox verify --credential-class subscription <uuid>` and `run-sandbox verify --credential-class api <uuid>`. Retain separate redacted results with matching mode and all checks green. Confirm all nine `unreachable:*` targets in each mode — `169.254.169.254:80`, `10.77.10.30:5432`, `10.77.10.20:8000`, `10.77.20.1:22`, **`10.77.20.1:8006`**, `10.88.0.1:22`, `10.88.1.1:22`, `10.77.10.40:8080` and `10.77.10.40:8188`.
+   - Check allowed and denied egress and subscription `api_proxy_blocked`. Exercise `infra/devsandbox/revoke-login.sh`, remote revocation and official re-login under the approved policy. Reverify. Kill a live container and confirm `devctl cleanup` leaves no orphan process, container, worktree or stale lease.
+5. **Drill R0-004 identity and recovery.** Verify invited Google OAuth sign-in, uninvited refusal, two-step verification and transactional audit. Follow [identity recovery](../../../docs/operations/identity-recovery.md) for E-069, E-070 and E-090. Recover without a password back door, test second-owner access, revoke other Presence sessions and sign the lost device out of Google. Verify E-073 independently. Confirm the Cloudflare Access decision and invitation allow-list against [ADR-0033](../../../docs/adrs/ADR-0033-technical-defaults-for-r0-and-r1.md), which already requires Access in addition to application sign-in. Record any change through an ADR.
+6. **Complete the real R0-011 run, R0-007 benchmarks and independent candidate checks.**
+   - Align the [registry seed](../../../apps/core/presence_core/ai/registry_seed.json) with verified installed harness versions and sync it. Check Prime RPC handshake fields and independent adapter process-control review. Use the [controller runbook](../../../docs/operations/development-controller.md) to submit one scoped low-risk task. The owner authorizes it at a terminal with `manage.py devctl approve`. Capture the candidate SHA, recovery and cancel results, and separate controller, worker, child and tool usage, token and cost grades. Verify zero deterministic controller model calls.
+   - The [stored seed](../R0-007/seed-run.json) is fake only. Once reviewed real adapters, development API keys and a trusted isolating launcher exist, run [seed-001-slugify](../../../benchmarks/presencebench/README.md) on both `frontier-anthropic-api` and `lowcost-deepseek-api` with #18’s `--sandbox-cmd`. Verify actual isolation, limits, launcher hash, costs and results independently before promotion.
+   - PR #10 N2 requires a fresh gate run on the exact candidate commit. The trigger checks result shape only. From a clean clone run `make bootstrap`, the pinned gate policy and `python3 tools/ci_run.py`. Require green CI and archive the commit-bound reports. Recheck RLS CRUD and indirect access, Fetch negatives, Temporal replay and killed-worker recovery, redaction, broker revocation, controller cancel/orphan recovery, sandbox egress, supply chain and migration reversals. Repeat on the final integrated SHA if different.
+7. **Close only after all blockers clear.** Assign defects to the owning task, repair and rerun. Resolve every R0 decision or explicitly carry permitted gaps with owner and date. Confirm current docs, ADRs, [definition of done](../../../docs/delivery/definition-of-done.md) and R1 contract readiness. Only then may the owner write and sign `evidence/R0/R0-010/report.md`, linking every acceptance item to evidence. Use the [dated gate form](../../../docs/delivery/gates.md#acceptance-line-that-opens-the-next-release) exactly once with the actual signing date. Review and merge that report before starting R1.
 
 
 ---

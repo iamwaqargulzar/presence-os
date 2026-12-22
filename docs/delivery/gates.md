@@ -1,8 +1,10 @@
 # Gates
 
-Current as of 2026-11-25. A gate is a check that must pass before work moves on. A worker saying "done" is never a gate.
+Current as of 2026-12-22. A gate is a check that must pass before work moves on. A worker saying "done" is never a gate.
 
-## 1. Every change (run by CI and by the development controller in a clean context)
+## 1. Every change
+
+The table describes required checks as features land. The [CI pipeline](../../tools/ci_run.py) and the [controller](../../apps/core/presence_core/settings.py) run different sets. On `main` the controller default `r0-default@1` runs only `make check`.
 
 | Gate | Fails when |
 |---|---|
@@ -23,24 +25,31 @@ Current as of 2026-11-25. A gate is a check that must pass before work moves on.
 | Provenance | spec hash, start commit, versions, diff and gate results are not recorded; or copied third-party code is found |
 | Accessibility checks | a critical regression in a core journey |
 
-Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and R0-011. Each is a target in the root `Makefile`; exit code 0 means pass, any other code means fail. Renaming a target or changing its meaning is a breaking change.
+Gate command names and exit codes are fixed in R0-001 and consumed by R0-002 and R0-011. The root [Makefile](../../Makefile) defines the targets below. Exit code 0 means pass. Any other code means fail. Renaming a target or changing its meaning is a breaking change.
 
-| Make target | Gates it runs |
+| Command | Gates it runs |
 |---|---|
 | `make fmt-check` | Format (ruff, Biome) |
 | `make lint` | Lint (ruff, Biome), and the import boundary: ruff TID251 bans vendor AI SDKs outside `presence_core/ai/adapters/` (R0-007) |
 | `make typecheck` | Type check (mypy strict, `tsc`) |
 | `make test` | Unit tests, contract schemas, web build and smoke test |
 | `make check` | All four above, in order |
-| `make test-integration` | Integration tests on PostgreSQL from `compose.yaml`: missing-migration check, migrations from empty, database tests (R0-002) |
+| `make test-integration` | Two suites on the services in `compose.yaml`. PostgreSQL core tests: missing-migration check, migrations from empty, migrations reversed and applied again, database tests (R0-002, R0-003). Temporal tests: workflows and activities against the local Temporal server, including a killed worker (R0-005) |
 | `python3 tools/ci_run.py` | Every CI stage in order; writes `reports/ci-result.json`. Run by GitHub Actions on every pull request and push to `main` (R0-002) |
 | `make audit` | Dependency vulnerability scan (`uv audit`, `pnpm audit --audit-level high`) |
-| `make scan-secrets` | Secret scan of the whole Git history (gitleaks) |
+| `make scan-secrets` | Gitleaks scans the history reachable from `HEAD` |
 | `make scan-staged` | Secret scan of staged changes; run by the pre-commit hook |
 
 After merging R0-003 into an older worktree, copy the new `.env.example` keys `PRESENCE_DB_MIGRATOR_PASSWORD` and `PRESENCE_DB_APP_PASSWORD` into `.env`, then run `make services-down` and `make services-up`.
 
-`tools/gate_selftest.sh` proves each gate fails on a seeded violation. Protected paths are checked by the `protected-paths` CI stage against `.github/protected-paths`. Lockfile changes are visible in the pull-request diff and audited by `make audit`. The other gates in the table above (tenant isolation, authorization, import boundary, licence check, provenance, accessibility) are added by the tasks that introduce what they check.
+**Coming with R0-012 (PR #14, open on 2026-12-22; not on `main` yet):**
+- `make supply-chain`: checks dependency licences, package sources and hashes, npm install scripts and image digests, and scans the workspace for secrets. It also runs as the `supply-chain` stage of `tools/ci_run.py`, so it closes the licence-check gap in the table above.
+- Provenance and SBOM: the controller writes a `provenance.json` for each run. The lockfiles are the dependency inventory; PR #14 does not generate a separate SBOM file.
+- Gate policy `r0-default@2` (`r0-default.v2.json`) for controller runs: `make check`, `make audit` and the supply-chain check.
+
+[Gate self-tests](../../tools/gate_selftest.sh) seed failures in formatting, lint, types, tests, schemas, migrations, vulnerability checks and the staged secret scan. Tenant isolation runs in integration tests. Full authorization and accessibility coverage still depend on the relevant product tasks.
+
+CI checks [protected paths](../../.github/protected-paths). Only the owner may add `owner-approved-protected-change` after review. PR #14 also checks against the base commit’s patterns and protects security tests, controller code and `benchmarks/*`. Review lockfile diffs separately from vulnerability scans.
 
 ## 2. Every task
 
@@ -52,15 +61,25 @@ After merging R0-003 into an older worktree, copy the new `.env.example` keys `P
 
 ## 3. Development run (controller)
 
-- Sandbox verified at run start, or the run does not start.
-- A run on an `OPERATOR_SUBSCRIPTION` profile needs a recorded operator start or approval.
+- Require sandbox verification before worker launch. PR #14 adds this check. The baseline controller alone cannot establish isolation.
+- An `OPERATOR_SUBSCRIPTION` development run requires a live approval bound to the run and profile. A starter label alone cannot authorize it.
 - Limits on time, tokens, calls, child agents and retries; hitting one ends the run as failed, never as success.
 
 ## 4. Release exit
 
-- R0: `specs/R0/R0-010-exit-audit.md`.
-- R1: `specs/R1/R1-010-kernel-exit.md`.
+- [R0 exit audit](../../specs/R0/R0-010-exit-audit.md)
+- [R1 kernel exit](../../specs/R1/R1-010-kernel-exit.md)
 - Release blockers from the [testing strategy](testing-strategy.md): cross-tenant access, unauthorized side effect, broken rollback, secret exposure, duplicate destructive action on retry, critical accessibility regression, workflow determinism breakage.
+
+### Acceptance line that opens the next release
+
+PR #16 (open on 2026-12-22) adds the previous release’s accepted exit report as a dependency of every task in the next release. The parser checks text only. The owner must verify authorship, review the evidence and approve the merge.
+
+- **File:** `evidence/R<n>/<exit-task-id>/report.md`, for example `evidence/R0/R0-010/report.md`. No other file name counts.
+- **Dated form** — on one line, write the label `Owner acceptance:`, one space, the uppercase value `ACCEPTED`, one space and the signing date in parentheses `(YYYY-MM-DD)`. The parser also recognizes the undated form.
+- **Unambiguous:** the words "owner acceptance" appear only once in the whole report, in any letter case. `ACCEPTED` is in capitals and nothing follows it except the date. A second mention, another value or extra text keeps the next release blocked.
+- **Merged:** the controller reads the report from the base branch. A finished run of the exit task does not open the next release.
+- **Owner only** — workers must never insert approval text into exit evidence. Keep drafts and pre-audits separate from the final report.
 
 ## 5. Production
 
