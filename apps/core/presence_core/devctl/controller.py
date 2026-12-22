@@ -155,7 +155,10 @@ def submit(
     """Pin a task contract at the current base commit and queue it as PLANNED."""
     if not allowed_paths:
         raise Refused("no_allowed_paths")  # the deterministic review checks every changed file against these
-    graph = read_task_graph(config.repo, base_ref)
+    try:
+        graph = read_task_graph(config.repo, base_ref)
+    except ValueError as exc:
+        raise Refused("invalid_task_graph") from exc
     if task_id not in graph.tasks:
         raise Refused("unknown_task")
     if gate_policy_id not in config.gate_policies:
@@ -345,7 +348,10 @@ class Controller:
 
     # Task graph -----------------------------------------------------------------------------------------
     def register_task_graph(self, base_ref: str = "main") -> TaskGraph:
-        self.graph = read_task_graph(self.config.repo, base_ref)
+        try:
+            self.graph = read_task_graph(self.config.repo, base_ref)
+        except ValueError as exc:
+            raise Refused("invalid_task_graph") from exc
         return self.graph
 
     def ready_tasks(self) -> list[str]:
@@ -353,10 +359,7 @@ class Controller:
         return [t for t in graph.order() if self._deps_done(graph, t)]
 
     def _deps_done(self, graph: TaskGraph, task_id: str) -> bool:
-        done = (
-            set(DevelopmentRun.objects.filter(state__in=DONE_STATES).values_list("task_id", flat=True)) | graph.reported
-        )
-        return set(graph.tasks[task_id].depends_on) <= done
+        return set(graph.tasks[task_id].depends_on) <= self._done(graph)
 
     # Lifecycle ------------------------------------------------------------------------------------------
     def step(self, run_id: uuid.UUID) -> str:
@@ -419,7 +422,14 @@ class Controller:
             self._release(run)
 
     def _plan(self, run: DevelopmentRun) -> None:
-        graph = read_task_graph(self.config.repo, run.base_ref)
+        try:
+            graph = read_task_graph(self.config.repo, run.base_ref)
+        except ValueError:
+            DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:invalid_task_graph")
+            return
+        if run.task_id not in graph.tasks:
+            DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:unknown_task")
+            return
         missing = sorted(set(graph.tasks[run.task_id].depends_on) - self._done(graph))
         if missing:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:" + ",".join(missing))
@@ -427,9 +437,7 @@ class Controller:
         self._move(run, State.READY)
 
     def _done(self, graph: TaskGraph) -> set[str]:
-        return (
-            set(DevelopmentRun.objects.filter(state__in=DONE_STATES).values_list("task_id", flat=True)) | graph.reported
-        )
+        return graph.satisfied(DevelopmentRun.objects.filter(state__in=DONE_STATES).values_list("task_id", flat=True))
 
     def _approval(self, run: DevelopmentRun) -> tuple[bool, uuid.UUID | None]:
         """(may launch, approval used). API runs need none; subscription runs need a live RunApproval."""
