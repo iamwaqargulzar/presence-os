@@ -19,7 +19,7 @@ The operator then signs in with Google using that address. The invitation makes 
 
 ## Operator's Google account taken over (E-070)
 - Two-step verification on the operator's Google account is an operating requirement.
-- Recover the Google account with Google, then revoke all Presence sessions at `/accounts/sessions/`.
+- Recover the Google account with Google, then sign in and end every other Presence session at `/accounts/sessions/`. That page is allauth's self-service list: it ends the sessions it shows and does not raise the session epoch (see "Client loses access").
 
 ## Operator's phone lost or stolen (E-090)
 1. From another device, sign in and revoke every other session at `/accounts/sessions/`.
@@ -27,4 +27,8 @@ The operator then signs in with Google using that address. The invitation makes 
 3. Record the drill in the operations log. Tried once before R1.
 
 ## Client loses access
-Revoke the client's membership (`POST /api/memberships/<id>/remove`); it takes effect on their next request. Invite the client's new address.
+Remove the client's membership (`POST /api/memberships/<id>/remove`). This raises their session epoch: every session they have, in every tenant and on every device, is signed out on its next request, whether or not `/accounts/sessions/` lists it. If they belong to other tenants they can sign in again to those. Invite the client's new address.
+
+Revoking the invitation (`POST /api/invitations/<id>/revoke`) does the same only if that invitation created the membership they have now. Revoking an older or duplicate invitation, or one accepted before migration 0004, leaves the membership and sessions in place; the audit row then says `membership_removed: false`. Remove the membership when in doubt.
+
+An accepted operator invitation cannot be revoked through a tenant (403). R0 has no command that removes the operator flag.

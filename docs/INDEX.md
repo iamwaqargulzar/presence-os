@@ -1,6 +1,6 @@
 # Documentation Index
 
-Generated 2026-12-08 by `tools/build_docs.py`. Files under `archive` are not current.
+Generated 2026-12-23 by `tools/build_docs.py`. Files under `archive` are not current.
 
 ## ASSUMPTIONS_AND_OPEN_QUESTIONS.md
 - [`docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`](../docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md) — Assumptions and Open Questions
@@ -73,6 +73,7 @@ Generated 2026-12-08 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/adrs/ADR-0038-audit-and-trace-correlation.md`](../docs/adrs/ADR-0038-audit-and-trace-correlation.md) — ADR-0038 — Audit Schema, Redaction and Trace Correlation
 - [`docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md`](../docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) — ADR-0039 — Google Sign-In by Invitation and the Identity Kernel
 - [`docs/adrs/ADR-0040-in-repo-development-controller.md`](../docs/adrs/ADR-0040-in-repo-development-controller.md) — ADR-0040 — In-Repo Deterministic Development Controller
+- [`docs/adrs/ADR-0045-identity-audit-ledger-and-session-epoch.md`](../docs/adrs/ADR-0045-identity-audit-ledger-and-session-epoch.md) — ADR-0045 — Identity Transactional Audit Ledger, Session Epoch, and Invitation Revocation
 - [`docs/adrs/README.md`](../docs/adrs/README.md) — Architecture Decision Records
 
 ## ai

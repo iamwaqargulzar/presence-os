@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-08 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-23 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -323,6 +323,22 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 # FILE: `CHANGELOG.md`
 
 # Changelog
+
+## 2026-12-22 — R0-004/R0-006 identity audit and E-073
+
+- Identity events are written to the append-only audit ledger in the operation's transaction, so a failed audit write rolls the operation back. Actors use the ledger's `user:<id>` and `service:<name>` form; a provider error is recorded as `failure`.
+- Accepted invitations can be revoked: the membership that invitation created is removed. An old or duplicate invitation, whose membership is gone or was never created by it, is only marked revoked; a newer membership and its sessions stay.
+- Removing a membership, directly or by revoking its invitation, invalidates all of the person's sessions, in every tenant, from their next request (E-073). `Person.session_epoch` decides: a session with an older epoch, or none, is signed out even if allauth does not list it. Deploying this signs everyone out once.
+- Sign-in, sign-in denial and profile switch store the session change and its audit row in one transaction.
+- Only an OWNER revokes an OWNER invitation, pending or accepted; the last owner stays. An invitation that grants operator is revoked only by an operator while pending, and never through a tenant endpoint once accepted.
+- Invite, revoke and remove check the caller's membership again under a row lock. Work on one address's invitations in one tenant is serialized, so a pending invitation cannot lose its `InvitedEmail` pointer.
+- `membership.changed` audit details carry invitation and membership IDs, and `membership_removed` and `logins_invalidated` as true or false; no session counts in responses or audit. New change value `already_member`.
+- Migration `presence_identity` 0004 (reversible): `Person.session_epoch`, `Invitation.granted_membership`. Invitations accepted before it have no recorded membership: to end that access, remove the membership.
+- Documented the identity audit and session-epoch amendments in Proposed [ADR-0045](docs/adrs/ADR-0045-identity-audit-ledger-and-session-epoch.md), leaving accepted [ADR-0039](docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) unmodified per documentation standards.
+
+## 2026-12-22 — Security patch: Django 6.1.4
+
+- Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.
 
 ## 2026-12-02 — R0-011 development controller
 
@@ -2640,6 +2656,51 @@ Migration `presence_core/0005_devctl` adds the four tables, their grants, and th
 
 ## Supersedes
 None. Refines `docs/ai/openhands-prime-development-factory.md` (controller choice) and ADR-0033 (controller default).
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0045-identity-audit-ledger-and-session-epoch.md`
+
+# ADR-0045 — Identity Transactional Audit Ledger, Session Epoch, and Invitation Revocation
+Status: Proposed (2026-12-23). Amends accepted [ADR-0039](ADR-0039-google-sign-in-and-identity-kernel.md) (2026-12-01) following R0-006 audit ledger merge and E-073 session-invalidation hardening.
+
+## Context
+[ADR-0039](ADR-0039-google-sign-in-and-identity-kernel.md) is accepted and immutable under [DOCUMENTATION_STANDARDS.md](../DOCUMENTATION_STANDARDS.md). When R0-004 landed before R0-006, identity audit events used a structured-log shim and `ActingContextMiddleware` signed a person out only when they had zero remaining memberships. After R0-006 ([ADR-0038](ADR-0038-audit-and-trace-correlation.md)) merged, two gaps remained:
+1. Identity mutations and session transitions needed transactional writes to the append-only audit ledger so a failed audit write rolls back the operation.
+2. Removing one membership (or revoking an accepted invitation) had to immediately invalidate all sessions of that person across every tenant, even if the person still belonged to another tenant or held `is_operator`, and even if a session was absent from allauth's `UserSession` table (E-073).
+
+## Decision
+1. **Transactional audit ledger (amends ADR-0039 §10).** Identity events flow through `presence_core.identity.audit.emit_audit(AuditEvent)` into R0-006's append-only audit ledger ([ADR-0038](ADR-0038-audit-and-trace-correlation.md)) inside the operation's database transaction; a failed audit write rolls back the operation. For sign-in, sign-in denial, logout, and profile switch, the stored session mutation and audit row commit together or not at all.
+2. **Session epoch authority for E-073 (amends ADR-0039 §7).** `Person.session_epoch` is the single authority for session validity. Sign-in copies `Person.session_epoch` into the session while holding the person's row lock. `ActingContextMiddleware` signs out any session whose epoch is missing or differs from `Person.session_epoch`, regardless of remaining memberships or `Person.is_operator`. Removing a membership—directly or by revoking the accepted invitation that created it—increments `Person.session_epoch` in the same transaction so every session of the person, in every tenant, terminates on its next request (including sessions without an allauth `UserSession` row). Deleting tracked session rows is clean-up only; an in-flight request is not interrupted. allauth's `/accounts/sessions/` remains self-service for listed sessions and does not alter `session_epoch`.
+3. **Scoped invitation revocation and lock discipline (amends ADR-0039 §7).** `Invitation.granted_membership` (composite FK on `(tenant_id, granted_membership_id)`) records the exact membership created when an invitation is accepted; it stays empty when the person was already a member and clears when that membership is removed. Revoking an invitation removes only that recorded membership; if none exists, the invitation is marked revoked without touching other memberships or sessions. Only an `OWNER` may revoke an `OWNER` invitation. An invitation with `grants_operator` represents platform authority: while pending, only an operator who also manages the profile may revoke it; once accepted, no tenant endpoint may revoke it. Invite, revoke, and remove lock the profile's memberships and re-verify the caller's own membership and role under that lock (returning `403` if removed or demoted concurrently). A transaction-scoped advisory lock per tenant and email address serializes inviting, accepting, revoking, and `InvitedEmail` pointer clean-up; the fixed lock order is address, memberships, invitation, person.
+
+## Alternatives considered
+- **Editing ADR-0039 in place:** Rejected because [DOCUMENTATION_STANDARDS.md](../DOCUMENTATION_STANDARDS.md) treats accepted ADRs as immutable; amendments belong in a new ADR.
+- **Relying solely on deleting allauth `UserSession` rows:** Rejected because untracked sessions (or sessions written concurrently with revocation) could survive revocation, violating E-073.
+- **Deleting any matching `(person, profile)` membership when revoking an old invitation:** Rejected because revoking a stale or duplicate invitation could remove a newer, independently granted membership.
+
+## Consequences
+- Deploying `presence_identity` migration `0004_session_epoch_and_granted_membership` signs everyone out once because pre-migration sessions carry no epoch.
+- Invitations accepted before migration `0004` have no `granted_membership`; revoking them marks the invitation revoked without removing existing access (operators remove the membership directly).
+- R0 still has no endpoint or command that removes `Person.is_operator`.
+
+## Security impact
+- Closes E-073 across multi-tenant and operator accounts without weakening tenant RLS policies.
+- Prevents unaudited logins, logouts, profile switches, and membership changes by binding session storage and audit inserts into one atomic database transaction.
+- Eliminates TOCTOU role-check races during concurrent membership removal or demotion.
+
+## Cost/operational impact
+No new services or dependencies. Adds one integer column (`session_epoch`) on `Person`, one nullable composite-FK reference (`granted_membership`) on `Invitation`, and one transactional advisory lock per `(tenant_id, email)` during invitation mutations.
+
+## Migration / rollback
+`presence_identity` migrations `0001` through `0004` reverse cleanly (covered by `IdentityMigrationTests`). Reversing `0004` alone drops `session_epoch` and `granted_membership` while preserving people and tenants; deploy the previous application revision alongside a rollback of `0004`.
+
+## Supersedes
+Amends §7 and §10 of [ADR-0039](ADR-0039-google-sign-in-and-identity-kernel.md) once accepted.
 
 ## Superseded by
 None.
@@ -6683,7 +6744,7 @@ The operator then signs in with Google using that address. The invitation makes 
 
 ## Operator's Google account taken over (E-070)
 - Two-step verification on the operator's Google account is an operating requirement.
-- Recover the Google account with Google, then revoke all Presence sessions at `/accounts/sessions/`.
+- Recover the Google account with Google, then sign in and end every other Presence session at `/accounts/sessions/`. That page is allauth's self-service list: it ends the sessions it shows and does not raise the session epoch (see "Client loses access").
 
 ## Operator's phone lost or stolen (E-090)
 1. From another device, sign in and revoke every other session at `/accounts/sessions/`.
@@ -6691,7 +6752,11 @@ The operator then signs in with Google using that address. The invitation makes 
 3. Record the drill in the operations log. Tried once before R1.
 
 ## Client loses access
-Revoke the client's membership (`POST /api/memberships/<id>/remove`); it takes effect on their next request. Invite the client's new address.
+Remove the client's membership (`POST /api/memberships/<id>/remove`). This raises their session epoch: every session they have, in every tenant and on every device, is signed out on its next request, whether or not `/accounts/sessions/` lists it. If they belong to other tenants they can sign in again to those. Invite the client's new address.
+
+Revoking the invitation (`POST /api/invitations/<id>/revoke`) does the same only if that invitation created the membership they have now. Revoking an older or duplicate invitation, or one accepted before migration 0004, leaves the membership and sessions in place; the audit row then says `membership_removed: false`. Remove the membership when in doubt.
+
+An accepted operator invitation cannot be revoked through a tenant (403). R0 has no command that removes the operator flag.
 
 
 ---
@@ -7478,14 +7543,14 @@ Code: `apps/core/presence_core/identity/`. An individual profile is its own tena
 
 | Entity | Fields | Isolation |
 |---|---|---|
-| Person | `id`, `email` (contact only, not unique, never used to match a login), `display_name`, `is_operator`, `is_active`, `created_at`, `tenant_ids` | not tenant data; found by Google subject through allauth's social account |
+| Person | `id`, `email` (contact only, not unique, never used to match a login), `display_name`, `is_operator`, `is_active`, `created_at`, `tenant_ids`, `session_epoch` (raising it invalidates every session of the person) | not tenant data; found by Google subject through allauth's social account |
 | Tenant | `tenant_id`, `name`, `state`, `version`, `created_at` | RLS on its own `tenant_id` |
 | Profile | `id`, `tenant`, `kind` (INDIVIDUAL or COMPANY), `name`, `version`, `created_at` | RLS |
 | Membership | `id`, `tenant`, `person`, `profile`, `role`, `version`, `created_at`; one per person and profile | RLS; `(tenant_id, profile_id)` composite key |
-| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `revoked_at`, `expires_at` (7 days; 1 day for operator), `version`, `created_at` | RLS; composite key as above |
+| Invitation | `id`, `tenant`, `profile`, `email` (lower case), `role`, `grants_operator`, `accepted_by`, `accepted_at`, `granted_membership` (the membership it created, while that exists), `revoked_at`, `expires_at` (7 days; 1 day for operator), `version`, `created_at` | RLS; composite key as above |
 | InvitedEmail | `email`, `tenant_ref` | not tenant data; pointer only |
 
-- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001. A profile's last OWNER cannot be removed. Revoke and remove act on the acting profile only: once a tenant has several profiles, an admin acts as the invitation's profile to revoke it.
+- Roles in R0: OWNER, ADMIN, MEMBER, CLIENT_VIEWER, CLIENT_REQUESTER, CLIENT_APPROVER, CONTRACTOR. Only OWNER and ADMIN may invite, revoke or remove; full permissions are R1-001. A profile's last OWNER cannot be removed, and only an OWNER removes an OWNER or revokes an OWNER invitation. Revoking an accepted invitation removes exactly the membership it created; if that is gone, or the person was already a member, nothing but the invitation changes. An invitation that grants operator is revoked only by an operator while pending, and never through a tenant once accepted. Removing a membership either way raises `session_epoch`, so every session of the person, in every tenant, is signed out on its next request (E-073). allauth's `/accounts/sessions/` is separate: a person ends their own listed sessions there, and the epoch does not change. Revoke and remove act on the acting profile only: once a tenant has several profiles, an admin acts as the invitation's profile to revoke it.
 - `Person.tenant_ids` and `InvitedEmail` are pointers, not authority: each row they lead to is re-read under that tenant's RLS context, and tenant tables keep only the R0-003 policy. A stale pointer finds nothing.
 - The acting context (person, tenant, profile, membership, role) is resolved on the server for every request and returned by `GET /api/context`. Switch with `POST /api/context/switch`; the switch is audited.
 - Endpoints: `GET /api/me`, `GET /api/profiles`, `GET /api/context`, `POST /api/context/switch`, `POST /api/tenants` (operator only), `POST /api/invitations`, `POST /api/invitations/<id>/revoke`, `POST /api/memberships/<id>/remove`. Sign-in and the session list are under `/accounts/`.
@@ -8485,7 +8550,7 @@ Every row has `id` and `occurred_at` (UTC, set by the database; no role may supp
 |---|---|
 | `action` | Dotted event name from the catalogue below. |
 | `result` | `success`, `denied` or `failure`. |
-| `actor` | `user:<id>`, `service:<name>` or `operator:<id>`. An ID, never an email. |
+| `actor` | `user:<id>`, `service:<name>` or `operator:<id>`; `anonymous` for a sign-in attempt by nobody known. An ID, never an email. |
 | `tenant_id` | The tenant the event is about. Empty means a platform event. Never taken from context. |
 | `profile_id` | Profile in that tenant (tenant events only). |
 | `authority_source` | Where the authority came from: `session`, `grant:<id>`, `break_glass`. |
@@ -8507,8 +8572,10 @@ Every string and the whole `detail` object pass through the redaction layer befo
 |---|---|---|
 | `auth.login` | Google sign-in (R0-004) | success |
 | `auth.login_failed` | Google sign-in (R0-004); platform event when no tenant is known | failure, denied |
-| `auth.logout` | sign-out (R0-004) | success |
-| `auth.profile_switch` | profile switch (R0-004) | success, denied |
+| `auth.logout` | sign-out (R0-004); platform event | success |
+| `auth.profile_switch` | profile switch (R0-004); platform event when denied | success, denied |
+| `tenant.created` | tenant creation (R0-004) | success |
+| `membership.changed` | invitation, acceptance, revocation and removal (R0-004); `detail` has `change` (`invited`, `joined`, `already_member`, `invitation_revoked`, `removed`), `role` (of the membership; of the invitation for `invited` and `invitation_revoked`), `invitation_id` and `membership_id` where they apply, and for the last two `membership_removed` and `logins_invalidated` (true or false) | success |
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |

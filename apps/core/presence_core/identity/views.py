@@ -6,16 +6,25 @@ from functools import wraps
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from django.db.models import F
+from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_POST, require_safe
 
 from presence_core.identity.audit import AuditEvent, emit_audit
 from presence_core.identity.models import MANAGING_ROLES, Invitation, Membership, ProfileKind, Role
-from presence_core.identity.services import Acting, acting_from, create_tenant, memberships_of
+from presence_core.identity.services import (
+    Acting,
+    _lock_invited_email,
+    acting_from,
+    create_tenant,
+    end_person_sessions,
+    memberships_of,
+    prune_invited_email,
+)
 from presence_core.identity.services import invite as invite_person
 from presence_core.identity.signals import ACTING_SESSION_KEY
 from presence_core.tenancy import tenant_context
@@ -119,20 +128,27 @@ def context(request: HttpRequest) -> JsonResponse:
 def switch_profile(request: HttpRequest) -> JsonResponse:
     wanted = str(_body(request).get("membership_id", ""))
     membership = next((m for m in memberships_of(request.user) if str(m.id) == wanted), None)  # type: ignore[arg-type]
-    actor = str(request.user.pk)
+    actor = f"user:{request.user.pk}"
     if membership is None:
-        emit_audit(AuditEvent(action="auth.profile_switch", result="denied", actor=actor))
+        with transaction.atomic():
+            emit_audit(AuditEvent(action="auth.profile_switch", result="denied", actor=actor))
         return _error("forbidden", 403)
-    request.session[ACTING_SESSION_KEY] = str(membership.id)
-    emit_audit(
-        AuditEvent(
-            action="auth.profile_switch",
-            result="success",
-            actor=actor,
-            tenant_id=membership.tenant_id,
-            profile_id=membership.profile_id,
+    with tenant_context(membership.tenant_id):
+        # Saved here, not by SessionMiddleware later: the switch and its audit row commit together or not at all.
+        request.session[ACTING_SESSION_KEY] = str(membership.id)
+        request.session.save()
+        if request.COOKIES.get(settings.SESSION_COOKIE_NAME) == request.session.session_key:
+            # Clear modified so a delayed response cannot re-save stale session state over a newer switch.
+            request.session.modified = False
+        emit_audit(
+            AuditEvent(
+                action="auth.profile_switch",
+                result="success",
+                actor=actor,
+                tenant_id=membership.tenant_id,
+                profile_id=membership.profile_id,
+            )
         )
-    )
     return JsonResponse(_context_json(acting_from(membership)))
 
 
@@ -149,7 +165,9 @@ def tenants(request: HttpRequest) -> JsonResponse:
         return _error("invalid_owner_email", 400)
     if not name or len(name) > 200 or kind not in ProfileKind.values:
         return _error("invalid_tenant", 400)
-    tenant, profile, invitation = create_tenant(name=name, kind=kind, owner_email=email, actor=str(request.user.pk))
+    tenant, profile, invitation = create_tenant(
+        name=name, kind=kind, owner_email=email, actor=f"user:{request.user.pk}"
+    )
     return JsonResponse(
         {"tenant_id": str(tenant.tenant_id), "profile_id": str(profile.id), "invitation_id": str(invitation.id)},
         status=201,
@@ -165,11 +183,17 @@ def invite(request: HttpRequest, acting: Acting) -> JsonResponse:
         validate_email(email)
     except ValidationError:
         return _error("invalid_email", 400)
-    if role not in Role.values or (role == Role.OWNER and acting.role != Role.OWNER):
+    if role not in Role.values:
         return _error("invalid_role", 400)
     with tenant_context(acting.tenant_id):
+        _lock_invited_email(email, acting.tenant_id)  # before the memberships: the lock order in services.py
+        caller = _managing_caller(acting, _locked_members(acting))
+        if caller is None:
+            return _error("forbidden", 403)
+        if role == Role.OWNER and caller.role != Role.OWNER:
+            return _error("invalid_role", 400)
         invitation = invite_person(acting.tenant_id, acting.profile_id, email, role)
-        _audit_membership(acting, "invited", role=role)
+        _audit_membership(acting, "invited", invitation_id=str(invitation.id), role=role)
     return JsonResponse(
         {"invitation_id": str(invitation.id), "version": invitation.version, "expires_at": invitation.expires_at},
         status=201,
@@ -181,21 +205,91 @@ def _version(request: HttpRequest) -> int | None:
     return version if isinstance(version, int) and not isinstance(version, bool) else None
 
 
+def _locked_members(acting: Acting) -> list[Membership]:
+    """The acting profile's memberships, locked in one order so concurrent removals neither both pass nor deadlock."""
+    return list(Membership.objects.select_for_update().filter(profile_id=acting.profile_id).order_by("id"))
+
+
+def _managing_caller(acting: Acting, members: list[Membership]) -> Membership | None:
+    """The caller's membership among the locked `members`; None if it was removed or demoted since `acting` was read."""
+    return next(
+        (
+            m
+            for m in members
+            if m.id == acting.membership_id and m.person_id == acting.person_id and m.role in MANAGING_ROLES
+        ),
+        None,
+    )
+
+
+def _removal_refusal(caller: Membership, found: Membership, members: list[Membership]) -> JsonResponse | None:
+    """Only an owner removes an owner, and a profile always keeps one."""
+    if found.role != Role.OWNER:
+        return None
+    if caller.role != Role.OWNER:
+        return _error("forbidden", 403)
+    if sum(m.role == Role.OWNER for m in members) <= 1:
+        return _error("last_owner", 409)
+    return None
+
+
 @require_POST
 @managing
 def revoke_invitation(request: HttpRequest, acting: Acting, invitation_id: UUID) -> JsonResponse:
+    """Revoke a pending invitation, or an accepted one together with the membership it gave (E-073).
+
+    An accepted invitation whose membership is already gone, or that never gave one, is only marked revoked: a
+    membership the person has from another invitation is left alone.
+    """
     version = _version(request)
     if version is None:
         return _error("version_required", 400)
+    self_removed = False
     with tenant_context(acting.tenant_id):
-        pending = Invitation.objects.filter(
-            id=invitation_id, profile_id=acting.profile_id, accepted_by=None, revoked_at=None
+        # An invitation's address never changes, so it can be read unlocked to take the locks in the usual order.
+        email = Invitation.objects.filter(id=invitation_id).values_list("email", flat=True).first()
+        if email is not None:
+            _lock_invited_email(email, acting.tenant_id)
+        members = _locked_members(acting)
+        caller = _managing_caller(acting, members)
+        if caller is None:
+            return _error("forbidden", 403)
+        found = (
+            Invitation.objects.select_for_update()
+            .filter(id=invitation_id, profile_id=acting.profile_id, revoked_at=None)
+            .first()
         )
-        if not pending.exists():
+        if found is None:
             return _error("not_found", 404)
-        if not pending.filter(version=version).update(revoked_at=timezone.now(), version=F("version") + 1):
+        accepted = found.accepted_by_id is not None
+        # Operator privilege is the platform's: no tenant role takes it away, and only an operator withdraws an offer.
+        if found.grants_operator and (accepted or not request.user.is_operator):  # type: ignore[union-attr]
+            return _error("forbidden", 403)
+        if found.role == Role.OWNER and caller.role != Role.OWNER:
+            return _error("forbidden", 403)
+        if found.version != version:
             return _error("version_conflict", 409)
-        _audit_membership(acting, "invitation_revoked")
+        detail: dict[str, str | bool] = {"membership_removed": False, "logins_invalidated": False}
+        if found.granted_membership_id is not None:
+            # Always among `members`: same profile, and no acceptance can commit while we hold the address lock.
+            granted = next(m for m in members if m.id == found.granted_membership_id)
+            refusal = _removal_refusal(caller, granted, members)
+            if refusal is not None:
+                return refusal
+            self_removed = granted.person_id == acting.person_id
+            granted.delete()
+            detail = {
+                "membership_id": str(found.granted_membership_id),
+                "membership_removed": True,
+                "logins_invalidated": end_person_sessions(granted.person_id),
+            }
+        found.revoked_at = timezone.now()
+        found.version += 1  # the row is locked
+        found.save(update_fields=["revoked_at", "version"])
+        prune_invited_email(found.email, acting.tenant_id)
+        _audit_membership(acting, "invitation_revoked", invitation_id=str(found.id), role=found.role, **detail)
+    if self_removed:
+        _forget_own_session(request)
     return JsonResponse({"revoked": True})
 
 
@@ -206,30 +300,47 @@ def remove_membership(request: HttpRequest, acting: Acting, membership_id: UUID)
     if version is None:
         return _error("version_required", 400)
     with tenant_context(acting.tenant_id):
-        target = Membership.objects.filter(id=membership_id, profile_id=acting.profile_id)
-        found = target.first()
+        members = _locked_members(acting)
+        caller = _managing_caller(acting, members)
+        if caller is None:
+            return _error("forbidden", 403)
+        found = next((m for m in members if m.id == membership_id), None)
         if found is None:
             return _error("not_found", 404)
-        if found.role == Role.OWNER:
-            if acting.role != Role.OWNER:
-                return _error("forbidden", 403)
-            # Locked so two concurrent removals cannot both pass; a profile always keeps an owner.
-            owners = Membership.objects.select_for_update().filter(profile_id=acting.profile_id, role=Role.OWNER)
-            if len(owners) <= 1:
-                return _error("last_owner", 409)
-        if not target.filter(version=version).delete()[0]:
+        refusal = _removal_refusal(caller, found, members)
+        if refusal is not None:
+            return refusal
+        if found.version != version:
             return _error("version_conflict", 409)
-        _audit_membership(acting, "removed", role=found.role)
-    # The removed person's next request re-reads memberships (ActingContextMiddleware) and loses this profile.
+        found.delete()
+        _audit_membership(
+            acting,
+            "removed",
+            membership_id=str(membership_id),
+            role=found.role,
+            membership_removed=True,
+            logins_invalidated=end_person_sessions(found.person_id),
+        )
+    if found.person_id == acting.person_id:
+        _forget_own_session(request)
     return JsonResponse({"removed": True})
 
 
-def _audit_membership(acting: Acting, change: str, **detail: str) -> None:
+def _forget_own_session(request: HttpRequest) -> None:
+    """After the caller ended their own sessions: drop this one too, or SessionMiddleware may fail to save it.
+
+    Call after the commit: a rolled-back removal must leave the caller signed in.
+    """
+    request.session.flush()
+
+
+def _audit_membership(acting: Acting, change: str, **detail: str | bool) -> None:
+    # Never name a key "...session...": the ledger redacts its value.
     emit_audit(
         AuditEvent(
             action="membership.changed",
             result="success",
-            actor=str(acting.person_id),
+            actor=f"user:{acting.person_id}",
             tenant_id=acting.tenant_id,
             profile_id=acting.profile_id,
             detail={"change": change, **detail},

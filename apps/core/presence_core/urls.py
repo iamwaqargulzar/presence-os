@@ -1,4 +1,6 @@
+from allauth.account import views as account_views
 from allauth.socialaccount import views as social_views
+from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 from django.urls import include, path
 from django.views.decorators.http import require_safe
@@ -14,6 +16,8 @@ def healthz(request: HttpRequest) -> JsonResponse:
 
 # Only the allauth views in use (ADR-0039): no connections page, no social signup form, no other provider.
 accounts = [
+    # Atomic logout so auth.logout audit and session deletion commit or roll back together.
+    path("logout/", transaction.atomic(account_views.logout), name="account_logout"),
     path("", include("allauth.account.urls")),  # login page, logout and inactive only (SOCIALACCOUNT_ONLY)
     path("3rdparty/login/cancelled/", social_views.login_cancelled, name="socialaccount_login_cancelled"),
     path("3rdparty/login/error/", social_views.login_error, name="socialaccount_login_error"),

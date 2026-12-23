@@ -7,6 +7,8 @@ from pointers (`Person.tenant_ids`, `InvitedEmail`) and every row they lead to i
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
+from allauth.usersessions.models import UserSession
+from django.db import connection
 from django.db.models import F, QuerySet
 from django.utils import timezone
 
@@ -70,9 +72,19 @@ def create_tenant(
     return tenant, profile, invitation
 
 
+def _lock_invited_email(email: str, tenant_id: UUID) -> None:
+    """Serialize work on one address's invitations and pointer in one tenant until the transaction ends.
+
+    Lock order everywhere: this, then memberships, then the invitation, then the person.
+    """
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", [f"{tenant_id}:{email.lower()}"])
+
+
 def invite(tenant_id: UUID, profile_id: UUID, email: str, role: str, grants_operator: bool = False) -> Invitation:
     """Create a pending invitation; call inside tenant_context(tenant_id)."""
     email = email.lower()
+    _lock_invited_email(email, tenant_id)
     invitation = Invitation(
         tenant_id=tenant_id, profile_id=profile_id, email=email, role=role, grants_operator=grants_operator
     )
@@ -91,9 +103,27 @@ def _invited_tenants(email: str) -> list[UUID]:
     return list(InvitedEmail.objects.filter(email=email).order_by("id").values_list("tenant_ref", flat=True))
 
 
+def prune_invited_email(email: str, tenant_id: UUID) -> None:
+    """Drop the pointer once nothing is pending for `email`; call inside tenant_context(tenant_id)."""
+    _lock_invited_email(email, tenant_id)
+    if not _pending(email).exists():  # accepted, revoked or expired: the pointer has nothing left to find
+        InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()
+
+
+def end_person_sessions(person_id: UUID) -> bool:
+    """Invalidate every session of the person, in every tenant, in the caller's transaction."""
+    # The epoch is what invalidates: it also covers sessions allauth has no UserSession row for. The UPDATE holds
+    # the person's row until commit, so a concurrent sign-in (on_login) runs wholly before or wholly after it.
+    ended = Person.objects.filter(pk=person_id).update(session_epoch=F("session_epoch") + 1) == 1
+    for session in UserSession.objects.filter(user_id=person_id):
+        session.end()  # clean-up of the stored rows
+    return ended
+
+
 def has_pending_invitation(email: str) -> bool:
     for tenant_id in _invited_tenants(email):
         with tenant_context(tenant_id):
+            _lock_invited_email(email, tenant_id)
             if _pending(email).exists():
                 return True
             InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()  # expired: nothing left to find
@@ -105,6 +135,7 @@ def accept_invitations(person: Person, email: str) -> int:
     accepted = 0
     for tenant_id in _invited_tenants(email):
         with tenant_context(tenant_id):
+            _lock_invited_email(email, tenant_id)
             for invitation in list(_pending(email)):
                 # Claimed conditionally: a concurrent revocation or acceptance wins.
                 claimed = (
@@ -114,26 +145,36 @@ def accept_invitations(person: Person, email: str) -> int:
                 )
                 if not claimed:
                     continue
-                Membership.objects.get_or_create(
+                membership, created = Membership.objects.get_or_create(
                     person=person,
                     profile_id=invitation.profile_id,
                     defaults={"tenant_id": tenant_id, "role": invitation.role},
                 )
-                if tenant_id not in person.tenant_ids:
-                    person.tenant_ids.append(tenant_id)
-                person.is_operator = person.is_operator or invitation.grants_operator
-                person.save(update_fields=["tenant_ids", "is_operator"])
+                if created:  # only the invitation that gave the membership may later take it away
+                    Invitation.objects.filter(id=invitation.id).update(granted_membership=membership)
+                # Lock and reload Person so concurrent acceptances never overwrite tenant_ids or is_operator.
+                locked_person = Person.objects.select_for_update().get(pk=person.pk)
+                if tenant_id not in locked_person.tenant_ids:
+                    locked_person.tenant_ids.append(tenant_id)
+                locked_person.is_operator = locked_person.is_operator or invitation.grants_operator
+                locked_person.save(update_fields=["tenant_ids", "is_operator"])
+                person.tenant_ids = list(locked_person.tenant_ids)
+                person.is_operator = locked_person.is_operator
                 emit_audit(
                     AuditEvent(
                         action="membership.changed",
                         result="success",
-                        actor=str(person.pk),
+                        actor=f"user:{person.pk}",
                         tenant_id=tenant_id,
                         profile_id=invitation.profile_id,
-                        detail={"change": "joined", "role": invitation.role},
+                        detail={
+                            "change": "joined" if created else "already_member",
+                            "invitation_id": str(invitation.id),
+                            "membership_id": str(membership.id),
+                            "role": membership.role,  # the role held; a duplicate invitation does not change it
+                        },
                     )
                 )
                 accepted += 1
-            if not _pending(email).exists():  # accepted, revoked or expired: the pointer has nothing left to find
-                InvitedEmail.objects.filter(email=email, tenant_ref=tenant_id).delete()
+            prune_invited_email(email, tenant_id)
     return accepted
