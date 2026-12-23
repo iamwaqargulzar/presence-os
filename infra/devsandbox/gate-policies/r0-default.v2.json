@@ -1,0 +1,7 @@
+{
+  "id": "r0-default",
+  "revision": 2,
+  "description": "R0-012 gate policy: checks, dependency audit, and the supply-chain + Docker-free secret scan. Full git-history Gitleaks runs in CI.",
+  "commands": [["make", "check"], ["make", "audit"], ["python3", "tools/supply_chain_check.py"]],
+  "timeout_seconds": 3600
+}

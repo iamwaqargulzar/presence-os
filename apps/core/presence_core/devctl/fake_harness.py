@@ -142,6 +142,16 @@ def main() -> None:
         else:
             emit({"type": "limit", "reason": "usage_window", "resets_at": 1900000000})
         hold()
+    if scenario == "sequential_children":  # three children, one at a time
+        for i in range(3):
+            if claude:
+                model_call(10 + i, child=f"task{i}")
+                done = {"type": "tool_result", "tool_use_id": f"task{i}"}
+                emit({"type": "user", "parent_tool_use_id": None, "message": {"content": [done]}})
+            else:
+                emit({"type": "child_start", "id": f"c{i}", "depth": 1})
+                model_call(10 + i, child=f"c{i}")
+                emit({"type": "child_end", "child": f"c{i}"})
     if scenario == "children":
         for i in range(3):
             if claude:

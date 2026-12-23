@@ -25,6 +25,7 @@ STAGES: list[tuple[str, list[str]]] = [
     ("unit", ["make", "-s", "test"]),
     ("integration", ["make", "-s", "test-integration"]),
     ("security", ["make", "-s", "audit", "scan-secrets"]),
+    ("supply-chain", ["make", "-s", "supply-chain"]),
     ("protected-paths", [sys.executable, "tools/ci_run.py", "protected-paths"]),
     ("gate-selftest", ["tools/gate_selftest.sh"]),
 ]
@@ -42,8 +43,19 @@ def protected_changes(changed: list[str], patterns: list[str]) -> list[str]:
     return [f for f in changed if any(fnmatch.fnmatch(f, p) for p in patterns)]
 
 
-def read_patterns() -> list[str]:
-    lines = PROTECTED_FILE.read_text(encoding="utf-8").splitlines()
+def read_patterns(base: str | None = None) -> list[str]:
+    """Read protected-path patterns from `base` commit (preventing PR self-exemption), or from HEAD locally."""
+    if base:
+        shown = subprocess.run(
+            ["git", "show", f"{base}:.github/protected-paths"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        lines = shown.stdout.splitlines()
+    else:
+        lines = PROTECTED_FILE.read_text(encoding="utf-8").splitlines()
     return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
 
 
@@ -56,10 +68,15 @@ def check_protected_paths() -> int:
     if not re.fullmatch(r"[0-9a-f]{40}", base):
         print(f"FAIL: PRESENCE_CI_BASE_SHA is not a commit hash: {base!r}")
         return 1
+    # -z --no-renames prevents non-ASCII path quoting and rename-out-of-protected-path bypasses (R0-012 review M2).
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
     )
-    hits = protected_changes(diff.stdout.split(), read_patterns())
+    changed = [p.decode("utf-8", errors="surrogateescape") for p in diff.stdout.split(b"\0") if p]
+    hits = protected_changes(changed, read_patterns(base=base))
     for f in hits:
         print(f"protected path changed: {f}")
     if hits and os.environ.get("PRESENCE_CI_PROTECTED_APPROVED") != "true":

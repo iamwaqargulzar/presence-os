@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-08 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-23 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -323,6 +323,48 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 # FILE: `CHANGELOG.md`
 
 # Changelog
+
+## 2026-12-23 — R0-011/R0-012 third review round on PR #14
+
+- Recovery checks and renews its lease right before a teardown and stops only the launch attempt it claimed, so a controller that was paused cannot stop a replacement.
+- A run is refused with `task_teardown_pending` while another run of the same task may still have a worker. Launches stored by `93bfa67` without a mark of how they ended count as outstanding, with unknown spending if no usage was stored.
+- Each verification runs in a worktree of its own (`verify-<uuid>`), and the lease is checked before the worktree is made, before the gates and before the candidate commit. `run-sandbox gate` accepts that directory: **reinstall the launcher together with the controller.**
+- Usage records without a credential class take the run's, if the harness is still the same. A repeated Prime `child_end` no longer raises the number of children alive at once.
+- Limits: `wall_seconds` is 1 second to 365 days, counts are at most 10^8, and a sandbox profile must write out every limit.
+- `observability`: `pwd` is a secret name; an unquoted value is redacted up to the next `name=`, quote, closing bracket or line end; escaped quotes inside escaped JSON stay in the value; an object whose `str()` fails cannot make `logging` print raw arguments.
+
+## 2026-12-23 — R0-011/R0-012 second review round on PR #14
+
+- Ownership: a spawn, a finished worker and a gate result are recorded only while the controller holds the live lease and the row names its launch attempt. Containers are named and labelled by attempt (`run-sandbox … --attempt`), so a controller that lost its lease stops only its own. A dead controller's verification is taken over on the same host.
+- An unconfirmed worker on another host keeps `teardown_pending`, still counts towards the two-worker cap, and blocks a relaunch until its own host confirms the teardown.
+- Harness and credential class are checked as a pair everywhere, `run-sandbox` included: Prime Agent runs on `API` profiles only (`harness_credential_mismatch`). Claude Code's `apiKeySource` is matched against an exact list. `--credential-class` may be given once.
+- Accounting: a crash before the first usage checkpoint makes the run's spending unknown instead of zero (`limit:usage_unknown`); a metric that one model call left out is grade X; `limit:children` counts children alive at once; limits are validated strictly (`invalid_limits`).
+- Control directories (`.claude`, `.prime`, `.codex`) are protected as entries, so a link in their place is caught. Git failures end the run with `git_inspection_failed`. Gate policy failures are `unknown_gate_policy` or `gate_policy_revision_mismatch` (was `gate_policy_revision_changed`).
+- Sessions stored before this branch are kept once, audited, with unexpected files quarantined.
+- `observability`: redaction covers more secret names, `(key, value)` pairs and messages that fail to format, without backtracking.
+
+## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
+
+- Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.
+- Credential classes are parsed, never defaulted: `run-sandbox worker` and `verify` now require `--credential-class`. `PRESENCE_DEVCTL` has a `sandbox_launcher` entry and `harness_commands` names only the harness. Model, reasoning, session and tool values are validated before they reach an argument list.
+- Cumulative run budgets (cost, tokens, model calls, tool calls, wall time, retries) are inclusive (`>=`), count startup time and survive a controller crash; a resume gets the remaining budget. Structural child caps (`children`, `child_depth`) remain exclusive (`>`) so ADR-0033's default of 2 direct children at depth 1 works.
+- Protected files are checked on disk, ignored ones included, and `claude-state` keeps only session data and is cleared when a run is rerouted to another harness or credential class.
+
+## 2026-12-23 — R0-011 process control on PR #14
+
+- Fixed worker teardown and cancellation retries, final event delivery, usage grades and redaction. Added subprocess and timing regressions.
+
+## 2026-12-22 — R0-012 autonomous development sandbox and supply-chain controls
+
+- Versioned sandbox profile (`infra/devsandbox/profiles/dev-worker.v1.json`), gate policies (`r0-default.v1.json`, `r0-default.v2.json`), and contract schemas (`sandbox-profile`, `gate-policy`, `run-provenance`); `development-run.schema.json` references provenance and pinned profile/policy revisions.
+- `presence_core.devctl`: mandatory pre-launch sandbox verification (`verify_sandbox`, `devctl/sandbox.py` credential sweep and session artifact scrubbing), tool-call and USD cost limits re-checked at `VERIFYING`, pinned gate-policy revisions, `foreign_licence_notice` deterministic review check, per-run `provenance.json` + `devctl.provenance_written` audit event, `cleanup_orphans` / `manage.py devctl cleanup`, sandboxed container handshake paths (`/workspace`, `/session`), and strict separation between `--credential-class subscription` and `--credential-class api`.
+- Supply-chain gate `tools/supply_chain_check.py` (`make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` GPL seed, protected `infra/devsandbox/license-reviews.json`): checks `uv.lock` and `pnpm-lock.yaml` registries/hashes, ADR-0033 license policy, npm install scripts, and `@sha256:` container image pinning.
+- Host sandbox stack under `infra/devsandbox/` with offline tests in `infra/tests/test_devsandbox.py`: root launcher `run-sandbox` (`worker`, `gate`, `verify`, `stop`, `list`, `--dry-run`, static IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair), in-container `verify-inside.py`, in-house dual-listener `proxy.py` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list and `10.88.1.1:3129` API-key reverse proxy on separate bridge `br-presence-api` for Anthropic, DeepSeek, and Google/Gemini), `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`) and `revoke-login.sh`.
+- Proposed ADRs `ADR-0041` to `ADR-0044`, runbook `docs/runbooks/dev-sandbox.md`, and PR #10 finding N2 documented in `docs/operations/development-controller.md`.
+
+## 2026-12-22 — Security patch: Django 6.1.4
+
+- Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.
 
 ## 2026-12-02 — R0-011 development controller
 
@@ -783,7 +825,7 @@ None. Resolved and built on 2026-11-25: versions and package managers (ADR-0032,
 Decided in ADR-0033 (technical defaults), including the in-house model gateway, primary development worker, sign-in library, Cloudflare Access, Temporal, OpenBao, observability, object storage, sandbox limits, session boundary, data classes, hostname format and the contract gaps.
 
 Still open:
-- the licence-check gate has no owning R0 task (proposed: a small follow-up task after R0-002);
+- ~~the licence-check gate has no owning R0 task~~ — resolved in R0-012 (`tools/supply_chain_check.py`, `make supply-chain`, CI `supply-chain` stage, `infra/devsandbox/license-reviews.json`);
 - the registrable domain for hosted client sites and previews (must not be `iamwaqargulzar.com`; needed before anything tenant-generated is put online);
 - the cloud storage target for the offsite backup copy (needed before the first client's production data);
 - left to the named task and recorded in its report: permission catalogue content, action-class and risk table, structure of `scope` and `constraints`, initial limit keys, governor per-class limits and weights, custom-domain and model-revision state names.
@@ -812,6 +854,12 @@ Still open:
 - **Review in the controller is deterministic** (non-empty change, allowed paths). Model review and owner review happen on the pull request.
 - **Worker stderr is discarded**; only stdout events are kept (redacted).
 - **Open:** one real low-risk task run end to end, and an independent review of the process-control code (`devctl/adapters.py`), both required by the definition of done.
+
+### Assumed while building R0-012 (2026-12-22, awaiting owner review & Worker VM drills)
+- **Proposed ADRs 0041–0044** record the sandbox security architecture for owner acceptance: separate Unix accounts + root-only `run-sandbox` (`ADR-0041`), dedicated `br-presence-api` key-injecting reverse proxy (`ADR-0042`), read-only subscription login mount with explicit shell-read residual risk (`ADR-0043` — conflicts with strict R0-012 rev 3 wording until owner accepts or amends), and in-house Python stdlib proxy (`ADR-0044`).
+- **Dollar metering at the proxy** is deferred to R1 (`ADR-0042`): the proxy enforces a persistent per-run request cap (`StateDirectory=presence-proxy`) while `devctl/controller.py` enforces cumulative USD/token/tool limits.
+- **20 GB worktree disk quota** (`dev-worker.v1.json`) is bounded on `tmpfs` mounts; host-level XFS/ext4 project quotas on bind-mounted Git worktrees remain a follow-up.
+- **Worker VM hardware drills** (`docker build`, `install.sh`, `run-sandbox verify` for subscription & API modes, `revoke-login.sh`, and live container kill drills) are operator-only and remain open until applied on VM 140 (`docs/runbooks/dev-sandbox.md`).
 
 ## R0-009 assumptions (unverified until applied on the real hardware)
 
@@ -1133,10 +1181,11 @@ Solve the highest-value work for the operator's companies and clients first whil
 - Versions: the newest stable release that every required dependency supports; pinned in the repository (ADR-0032).
 - Package managers: uv (Python), pnpm (Node). No monorepo task runner.
 - Repository: private GitHub with GitHub Actions (default; the owner may change it before the first push).
-- Pinned on 2026-11-25 (R0-001): Python 3.15.2, Node 26.13.1 LTS, Django 6.1.3, Next.js 16.4.6, TypeScript 7.0.2, uv 0.13.10, pnpm 12.23.0. Exact pins live in `.python-version`, `pyproject.toml`, `uv.lock`, `apps/web/package.json` and `apps/web/pnpm-lock.yaml`.
+- Pinned on 2026-11-25 (R0-001; Django security-patched to 6.1.4 on 2026-12-22): Python 3.15.2, Node 26.13.1 LTS, Django 6.1.4, Next.js 16.4.6, TypeScript 7.0.2, uv 0.13.10, pnpm 12.23.0. Exact pins live in `.python-version`, `pyproject.toml`, `uv.lock`, `apps/web/package.json` and `apps/web/pnpm-lock.yaml`.
 - Node and pnpm are pinned through `packageManager` and `devEngines`, without Corepack; pnpm's one-day release cooldown stays on (ADR-0034).
-- Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`. Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
-- CI (R0-002, ADR-0035): one GitHub Actions job runs `tools/ci_run.py`; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Gate tools: ruff, mypy, Biome, `tsc`, Django test runner, `unittest`, `node:test`, gitleaks, `uv audit`, `pnpm audit`, and `tools/supply_chain_check.py` (R0-012: registries, lockfile hashes, ADR-0033 license policy, npm install scripts, `@sha256:` image digests, and Docker-free workspace secret scan). Gate commands are `make` targets (ADR-0034, `docs/delivery/gates.md`).
+- CI (R0-002, ADR-0035, hardened in R0-012): one GitHub Actions job runs `tools/ci_run.py` plus a workflow-level base-commit protected-paths check; result in `reports/ci-result.json`, kept 30 days; per-run generated test credentials, no repository secrets; protected-path changes need the owner's label `owner-approved-protected-change`. The repository is public (owner, 2026-11-25); `main` requires a pull request and a green `gates` check, also for administrators.
+- Development sandbox (R0-012, Proposed ADRs `ADR-0041` to `ADR-0044`, pending owner acceptance): four dedicated Worker VM accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) with root-only launcher `run-sandbox` (`ADR-0041`), dual internal bridges separating subscription/gate runs (`br-presence`, `:3128`) from API runs (`br-presence-api`, `:3128` + `:3129` key-injecting proxy, `ADR-0042`), read-only harness subscription login with documented shell-read residual risk (`ADR-0043`), and an in-house Python stdlib proxy with persistent per-run request caps (`ADR-0044`).
 - Temporal (R0-005, ADR-0037): Python SDK `temporalio` 1.36.1; development server `temporalio/temporal` 1.10.1 (`start-dev`) on 127.0.0.1 only; production server and its PostgreSQL database come with R0-009. One payload at most 64 KiB; workflow ID `{kind}/{tenant_id}/{business_key}`; replay test before every worker deploy.
 - Owner delegation, 2026-12-01: for the R0 pull requests built in the overnight run of 2026-12-01 to 2026-12-02 (PRs #3 to #10), the owner told the coordinating session in chat to add `owner-approved-protected-change` and merge. It is added only after an independent review approved the PR and every other gate is green. The delegation ends with that run; afterwards only the owner adds the label again.
 
@@ -2647,6 +2696,217 @@ None.
 
 ---
 
+# FILE: `docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md`
+
+# ADR-0041 — Separate Sandbox Unix Accounts and Root Launcher
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+In R0-011, development workers and independent gate runs executed under the same Unix user as `presence_core.devctl` (`ADR-0040`), with the Worker VM itself as the only boundary. R0-012 (`ADR-0033` section 3) requires running each worker and gate command in an isolated, non-root gVisor (`runsc`) container with a read-only root filesystem, no Docker socket exposure (`E-038`), and strict separation between controller state, worker execution, gate verification, and outbound proxy credentials.
+
+Giving `presence-devctl` direct membership in the `docker` group is equivalent to host root (`E-038`): any bug or compromise in the controller process would allow mounting `/` or reading `/etc/presence/proxy/keys`.
+
+## Decision
+1. **Four dedicated Unix accounts plus one shared group (`infra/devsandbox/install.sh`):**
+   - `presence-devctl` (UID `21000`, GID `21000` `presence-dev`): owns `/var/lib/presence-devctl/runs` (`0750`), orchestrates Git worktrees, database state, and invokes only the root launcher. Has no `docker` group membership and cannot read proxy keys or worker credentials.
+   - `presence-worker` (UID `21001`, GID `21000` `presence-dev`): non-root UID inside worker and verify containers; owns only its harness login file (`/home/presence-worker/.claude/.credentials.json`, mounted read-only on subscription runs).
+   - `presence-gate` (UID `21002`, GID `21000` `presence-dev`): non-root UID inside gate containers; gets a fresh tmpfs `HOME` and only the clean verification worktree (`verify-<uuid>`), never the worker session directory or harness login.
+   - `presence-proxy` (UID `21003`, own primary group `presence-proxy`, `/usr/sbin/nologin`, not in `presence-dev`): owns `/etc/presence/proxy/keys` (`0700`) and runs the host egress proxy (`ADR-0044`).
+   - Numeric UIDs/GIDs (`21000`–`21002`) match between host (`install.sh`) and container (`infra/devsandbox/Dockerfile`) so bind-mounted worktrees preserve exact ownership without world-writable permissions.
+2. **Narrow root launcher (`/usr/local/libexec/presence/run-sandbox`, mode `0755`, owned by `root:root`):**
+   - Installed via `infra/devsandbox/install.sh` with a single `sudoers.d` rule granting `presence-devctl` `NOPASSWD: /usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset` and fixed `secure_path`.
+   - Runs with `#!/usr/bin/python3 -I` (isolated mode) and fixed `CLIENT_ENV` (`PATH`, `HOME`, `LANG`) so caller environment variables (`DOCKER_HOST`, `PYTHONPATH`) cannot redirect Docker or Python.
+   - Validates every caller argument fail-closed: canonical UUID run IDs, `realpath(cwd)` strictly equal to `<work_root>/<uuid>/(workspace|verify|verify-<uuid>)` with symlink rejection, allow-listed executables (`claude`/`prime-agent` for `worker`, `make`/`python3`/`uv`/`pnpm` for `gate`), session-scoped path rewriting for `--settings` and `--session-dir`, and root-owned profile loading from `/etc/presence/devsandbox/dev-worker.v1.json`.
+   - Always enforces `--pull=never`, `--runtime=runsc`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--network=presence-sandbox`, resource limits (`vcpus`, `memory_mb`, no swap, `pids`), and zero Docker socket mounts.
+   - Names and labels each container by run and, when the controller passes `--attempt <uuid>`, by launch attempt, so a controller that lost its lease can stop only its own container. Refuses `--credential-class subscription` for any program but `claude`.
+
+## Alternatives considered
+- **Put `presence-devctl` in the `docker` group:** Rejected (`E-038`); grants unrestricted host root equivalence to the controller process.
+- **Rootless Docker / Podman inside `presence-devctl`:** Rejected for R0; complicates gVisor (`runsc`) networking and still lets controller code manipulate container flags and mounts arbitrarily.
+- **Run gates directly as `presence-gate` without a container:** Rejected; shares host filesystem and network namespace instead of enforcing read-only root, gVisor syscall isolation, and the `presence-sandbox` egress boundary.
+
+## Consequences
+- Neither workers nor `presence-devctl` hold Docker socket access.
+- Gate verification cannot read the harness login or mutate worker session files, and workers cannot mutate gate `HOME` caches.
+- Host setup requires an operator-run `sudo infra/devsandbox/install.sh` step on the Worker VM (never executed by workers).
+
+## Security impact
+- Reduces host-escape blast radius from a compromised worker or controller to the narrow allow-listed `run-sandbox` CLI contract.
+- Residual risk: `presence-devctl` owns `/var/lib/presence-devctl/runs` and is treated as the trusted controller; a compromised `presence-devctl` could race a directory symlink swap between `run-sandbox`'s `checked_dir` check and `docker run` mount. Workers inside the container cannot perform that swap because only the directory contents are visible inside the mount.
+
+## Cost/operational impact
+Zero extra dependencies (stdlib Python + `sudo` + Docker + gVisor). Adds per-run container startup overhead (~1–2 seconds per worker/gate invocation).
+
+## Migration / rollback
+Operator runs `infra/devsandbox/install.sh` on the Worker VM. Rollback removes `/etc/sudoers.d/presence-devsandbox` and `/usr/local/libexec/presence/run-sandbox`, and switches `PRESENCE_DEVCTL_SANDBOX_PROFILE` back to a previous versioned profile (or halts autonomous runs until restored).
+
+## Supersedes
+None. Refines `ADR-0040` by replacing `none-r0-012` with `dev-worker@1`.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md`
+
+# ADR-0042 — Egress Proxy API-Key Injection for Development Sandboxes
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Unattended, scheduled, and API-profile development runs (`ADR-0030`) require model API credentials (`API` credential class). Placing raw provider API keys (`ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`) inside the worker container's environment or filesystem violates R0-012's zero-credential-in-sandbox invariant: prompt injection or malicious build/test code could read and print or exfiltrate the key (`E-034`, `E-036`).
+
+At the same time, a standard HTTPS `CONNECT` tunnel (`10.88.0.1:3128`) carries end-to-end encrypted TLS between the container and the upstream provider, so the proxy cannot inject an HTTP authentication header into a `CONNECT` tunnel without performing TLS man-in-the-middle interception (which would require minting and trusting a custom root CA inside the sandbox).
+
+## Decision
+1. **Dedicated plain-HTTP-to-upstream-HTTPS reverse proxy listener (`10.88.1.1:3129`) on a separate internal bridge (`br-presence-api`):**
+   - Subscription workers, `verify` runs, and gate containers attach to `presence-sandbox` (`br-presence`, `10.88.0.0/24`), where `infra/devsandbox/sandbox.nft` permits only `10.88.0.1:3128` (`CONNECT`) and drops all access to port `3129`.
+   - Only `API`-class worker containers attach to `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`), where `sandbox.nft` permits `10.88.1.1:3128` (`CONNECT`) and `10.88.1.1:3129` (key-injecting reverse proxy).
+   - Maps exactly three fixed path prefixes to allow-listed HTTPS upstreams, reading each provider key per request from `/etc/presence/proxy/keys/<provider>` (`0700`, owned by `presence-proxy:presence-proxy`):
+     - `/anthropic/<path>` → `https://api.anthropic.com/<path>` (injects `x-api-key`)
+     - `/deepseek/<path>` → `https://api.deepseek.com/<path>` (injects `Authorization: Bearer <key>`)
+     - `/google/<path>` → `https://generativelanguage.googleapis.com/<path>` (injects `x-goog-api-key`)
+   - Enforces per-client lease authorization and an independent proxy-side per-run request cap when `--leases-dir` is configured (`403 api_not_authorized`, `429 proxy_request_limit`), strips all client-supplied credential headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `proxy-authorization`) and Google query-string credential parameters (`key`, `access_token`, `oauth_token`), refuses unknown prefixes (`403`), refuses request smuggling (`400`), fails closed if a key file is missing (`503`), validates the upstream host against `allow_hosts` and every resolved IP against `deny_cidrs` + `is_global`, opens verified TLS (`ssl.create_default_context()` with `server_hostname` and `conn.auto_open = 0`), and never logs key material or raw tracebacks.
+2. **Strict separation from `OPERATOR_SUBSCRIPTION` runs:**
+   - `run-sandbox worker` and `run-sandbox verify` require `--credential-class {subscription,api}` (passed by `devctl`).
+   - On `api` runs, `run-sandbox` attaches to `presence-sandbox-api`, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, and `GOOGLE_GEMINI_BASE_URL` to `http://10.88.1.1:3129/<provider>`, and does **not** mount the operator's subscription login file.
+   - On `subscription` runs, `run-sandbox` attaches to `presence-sandbox` (where port `3129` is blocked by nftables) and omits all `*_BASE_URL` proxy variables so subscription traffic uses the harness login over `CONNECT` (`10.88.0.1:3128`) and is never billed to an API key.
+
+## Alternatives considered
+- **Inject API keys as environment variables into the container:** Rejected; fails `devctl/sandbox.py` credential sweep and exposes keys directly to every child process and test script.
+- **TLS-terminating MITM proxy with a custom root CA in the container:** Rejected; adds certificate-management complexity, breaks certificate pinning, and widens the proxy's cryptographic attack surface.
+- **Wait for OpenBao agent sidecar per sandbox container:** Rejected for R0; requires granting each sandbox container a vault identity and still places the resolved key inside the container.
+
+## Consequences
+- Worker containers for `API`-class runs hold zero API keys in environment variables, files, or session logs; `devctl/sandbox.py` enforces this at run start.
+- Provider keys can be rotated in `/etc/presence/proxy/keys/` without restarting the proxy or rebuilding the worker image.
+- Traffic between the sandbox container and `10.88.1.1:3129` is plaintext HTTP over the host-local `--internal` bridge `br-presence-api` (never leaving the Worker VM); traffic from `presence-proxy` to model providers is always verified HTTPS. `run-sandbox` adds `10.88.1.1` to `NO_PROXY` on `api` runs so HTTP clients connect directly to `:3129` rather than routing through `:3128`.
+
+## Security impact
+- Prevents direct API-key theft from inside the sandbox container and blocks subscription/gate containers from reaching port `3129` at the kernel firewall layer.
+- Residual risk: per-run USD spend accounting still relies on controller-side cumulative usage tracking (`devctl/controller.py`) plus the proxy-side per-run request cap; full dollar-accurate metering at the proxy requires parsing provider response bodies and is deferred until R1 cost governance.
+
+## Cost/operational impact
+Zero extra packages or external services; adds one local listener thread inside `presence-devsandbox-proxy.service`.
+
+## Migration / rollback
+Operator populates `/etc/presence/proxy/keys/{anthropic,deepseek,google}` (`0600`, `presence-proxy:presence-proxy`) as needed. Removing a key file immediately fails closed (`503`) for that provider.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`
+
+# ADR-0043 — Harness Subscription Login Isolation and Residual Risk
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Under `ADR-0030` and `R0-012` revision 3, the operator's Claude subscription login is permitted as a **development credential confined to the Worker VM**, strictly for operator-started or explicitly approved runs through the official Claude Code harness. Unlike `API`-class keys (which `ADR-0042` keeps completely outside the container via proxy injection), Claude Code's subscription session requires reading its own OAuth credentials file (`/home/presence-worker/.claude/.credentials.json`).
+
+Prompt injection or malicious code in the workspace could attempt to read, print, or exfiltrate that login file (`E-087`).
+
+## Decision
+1. **Single-path read-only confinement:**
+   - The subscription login lives outside every repository and worktree at `/home/presence-worker/.claude/.credentials.json` (`0600`, owned by `presence-worker:presence-dev`).
+   - `run-sandbox worker --credential-class subscription` bind-mounts that single regular file read-only (`:ro`) after rejecting symlinks.
+   - `run-sandbox worker --credential-class api` and `run-sandbox gate` **never** mount the login file.
+   - `devctl/sandbox.py` (`credential_sweep`) exempts **only** `os.path.realpath(profile["harness_login_path"])` and fails the run on any other credential file, secret env var, or container socket.
+2. **Layered technical controls against accidental or injected disclosure:**
+   - **Harness file-tool denial:** `ClaudeCodeWorkerAdapter.settings_file()` writes `permissions.deny` rules blocking `Read(//home/presence-worker/.claude/.credentials.json)` and `Edit(...)` in the controller-owned `--settings` file (`--setting-sources=`, hooks and project MCP servers disabled).
+   - **Egress allow-list + nftables (`ADR-0044`):** `br-presence` is `--internal` with `enable_icc=false`, `sandbox.nft` blocks all direct outbound/LAN traffic, and `proxy.py` allows `CONNECT :443` only to exact allow-listed registries and provider endpoints.
+   - **Redaction scrubbing (`E-036`, `E-087`):** Both adapter event logs and harness-written files in `session/` are scrubbed via `devctl/sandbox.py:scrub_artifacts()` using `observability.redact()` before retention or provenance recording.
+   - **Operator approval gate (`E-061`):** Subscription runs never launch without a live, run-and-profile-bound `RunApproval` written by the owner at a terminal.
+   - **Fast revocation and re-issue (`infra/devsandbox/revoke-login.sh`):** Documented and scripted procedure stops all live sandboxes, deletes the credentials file as `presence-worker` (avoiding root symlink traversal), and guides session revocation at `claude.ai` + clean re-login + `run-sandbox verify`.
+3. **Explicitly recorded residual risk (requires owner decision on `R0-012` rev 3):**
+   - Claude Code's `permissions.deny` rules apply to its built-in file tools (`Read`/`Edit`), **not** to arbitrary commands executed in a shell tool (`Bash`) or test subprocesses running as UID `21001` (`presence-worker`). Because the harness process itself must read `/home/presence-worker/.claude/.credentials.json`, a compromised shell command running as the same UID can still read the file's bytes in memory.
+   - In addition, `CONNECT :443` tunnels are end-to-end encrypted and opaque to `proxy.py`, so while arbitrary internet hosts are blocked, an allow-listed host (for example `registry.npmjs.org` or an allow-listed model API endpoint) cannot be content-inspected by the proxy.
+   - Because `R0-012` rev 3 requires proving a worker task cannot read the login through its allowed tools and paths, this ADR stays **Proposed**: the owner must either accept this documented residual risk (under the compensating controls: file-tool denial, no production secrets on the Worker VM, operator approval gate, artifact redaction, and `revoke-login.sh`) or prohibit shell tools / subscription logins on autonomous runs.
+
+## Alternatives considered
+- **Run the harness under a separate UID from its shell/tool subprocesses:** Rejected for R0; Claude Code spawns its tool subprocesses directly inside its own process tree without a built-in privilege drop boundary.
+- **Ban subscription logins on the Worker VM completely and use API keys only:** Rejected by `ADR-0030` (owner already pays for the subscription and authorizes its use for interactive/approved development runs).
+- **Proxy OAuth token refresh outside the container:** Rejected; violates `AGENTS.md` / `R0-011` rule against imitating or handling third-party subscription OAuth flows outside the official harness.
+
+## Consequences
+- The credential sweep and `Read`/`Edit` denial tests verify file-tool isolation automatically.
+- Any suspected prompt-injection exposure of the harness login triggers `infra/devsandbox/revoke-login.sh` and the security incident runbook (`docs/runbooks/security-incident.md`).
+- Unattended and scheduled runs remain strictly `API`-only (`ADR-0042`) and never mount the subscription login.
+
+## Security impact
+Makes the residual shell-read risk explicit and bounded to one revocable development subscription login (never production data, tenant secrets, or management access).
+
+## Cost/operational impact
+Requires the operator to perform one documented login revoke/re-issue drill during R0-012 / R0-010 verification and whenever a compromise is suspected.
+
+## Migration / rollback
+No database migration. Removing `/home/presence-worker/.claude/.credentials.json` immediately disables subscription runs without affecting `API`-class runs.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
+# FILE: `docs/adrs/ADR-0044-in-house-egress-proxy.md`
+
+# ADR-0044 — In-House Egress Allow-List and API-Key Proxy
+Status: Proposed (2026-12-22). Drafted during R0-012 for owner review.
+
+## Context
+Every development sandbox container (`dev-worker@1`) runs on an `--internal` Docker bridge (`br-presence`, `10.88.0.0/24`) with no direct LAN or internet routing (`infra/devsandbox/sandbox.nft`). Outbound traffic must pass through a host proxy on `10.88.0.1` that enforces:
+1. exact host allow-listing from `infra/devsandbox/profiles/dev-worker.v1.json` (`CONNECT :443` only);
+2. DNS-rebinding and SSRF defense matching `presence_core/fetch_broker.py` (every resolved IP checked against `deny_cidrs` + `is_global`, IPv4-in-IPv6 unwrapping, direct connection to the checked IP);
+3. structured JSON decision logging without secrets or request bodies; and
+4. plain-HTTP-to-upstream-HTTPS API-key injection for `API`-class runs (`ADR-0042`).
+
+## Decision
+Build and operate a small, standard-library-only Python 3.12+ daemon (`infra/devsandbox/proxy.py`), installed root-owned at `/usr/local/libexec/presence/proxy.py` and run by systemd as the unprivileged `presence-proxy` account (`infra/devsandbox/presence-devsandbox-proxy.service`), rather than deploying a third-party proxy server.
+
+Key invariants:
+- Zero third-party Python dependencies (`socketserver`, `http.server`, `http.client`, `ssl`, `ipaddress`, `json`).
+- Reads `allow_hosts` and `deny_cidrs` directly from the root-owned sandbox profile JSON (single source of truth; fails closed if empty or unreadable).
+- Bounds concurrent connections (`MAX_CONNECTIONS = 256` per listener), enforces idle/connect timeouts, rejects request smuggling, strips client credentials on the API reverse-proxy listener, sets `conn.auto_open = 0` so `http.client` never reconnects unchecked, and suppresses exception tracebacks that might echo header values.
+- Fully offline-testable via injectable `resolver`, `connector`, `tls`, and ephemeral localhost ports in `infra/tests/test_devsandbox.py`.
+
+## Alternatives considered
+- **Squid:** Large C/C++ codebase with frequent CVE churn, GPL-2.0 license, complex ACL syntax that does not natively consume `dev-worker.v1.json`, and does not cleanly provide our per-provider API-key injection + Google query-string stripping without extra helpers.
+- **Tinyproxy:** Lightweight for `CONNECT`, but lacks `deny_cidrs` post-DNS IP pinning/rebinding defense and lacks the `ADR-0042` API-key reverse-proxy listener.
+- **mitmproxy / Envoy / Caddy forwardproxy:** Adds a large external runtime/dependency or TLS MITM surface; conflicts with `AGENTS.md`'s preference for minimal, auditable in-house security boundaries when a small stdlib module suffices.
+
+## Consequences
+- Single auditable ~700-line Python file with deterministic live-loopback tests covering CONNECT allow/deny, DNS rebinding, NAT64/mapped-IPv6 denial, key injection, header/query stripping, and smuggling rejection.
+- Systemd hardening (`ProtectSystem=strict`, `ProtectHome=yes`, `NoNewPrivileges=yes`, `CapabilityBoundingSet=`, `ReadOnlyPaths`) contains the proxy daemon itself.
+- Proxy handles development-sandbox traffic volume (a handful of concurrent worker/gate runs on one Worker VM); it is not designed as a general high-throughput production ingress proxy.
+
+## Security impact
+- Avoids adding a large third-party proxy daemon and keeps SSRF/DNS-rebinding logic aligned with `presence_core/fetch_broker.py`.
+- Python's standard library HTTP parser (`http.server` / `http.client`) still requires timely security patching on the Worker VM and independent security validation (`evidence/R0/R0-012/independent-review.md`).
+
+## Cost/operational impact
+Zero external packages, zero license review overhead, minimal RAM/CPU footprint on the Worker VM.
+
+## Migration / rollback
+Installed and restarted via `infra/devsandbox/install.sh` (`presence-devsandbox-proxy.service`). Because `proxy.py` implements standard `HTTP_PROXY`/`HTTPS_PROXY` `CONNECT` and plain-HTTP base-URL forwarding, it can be replaced later without changing `devctl` or worker harnesses.
+
+## Supersedes
+None.
+
+## Superseded by
+None.
+
+
+---
+
 # FILE: `docs/adrs/README.md`
 
 # Architecture Decision Records
@@ -2796,6 +3056,19 @@ Agent-added dependencies receive explicit review:
 Prefer standard library/existing dependencies where practical.
 
 Do not let an agent add infrastructure (Kafka/Kubernetes/graph DB/etc.) merely because it is familiar.
+
+## R0-012 Gate Wiring and Provenance Controls
+
+- **Supply-chain gate (`tools/supply_chain_check.py`, `make supply-chain`):** Runs in CI (`supply-chain` stage in `tools/ci_run.py`) and in gate policy `r0-default@2` (`infra/devsandbox/gate-policies/r0-default.v2.json`), alongside `make check` and `make audit`:
+  - verifies `uv.lock` sources (`https://pypi.org/simple` only), artifact URLs (`pypi.org` / `files.pythonhosted.org`), and `sha256` hashes;
+  - verifies `apps/web/pnpm-lock.yaml` integrity hashes and rejects git/local/non-allowlisted tarball resolutions and disallowed `.npmrc` registries;
+  - enforces the [ADR-0033 §3](../adrs/ADR-0033-technical-defaults-for-r0-and-r1.md) license policy across installed Python and npm dependencies (permissive allow-list; strong copyleft `GPL`/`AGPL`/`SSPL`/`Elastic`/`BUSL` refused outright and never waivable; `LGPL` and non-code exceptions require a matching entry in the protected file `infra/devsandbox/license-reviews.json`);
+  - flags unreviewed npm lifecycle scripts (`preinstall`/`install`/`postinstall`);
+  - verifies external container images in `compose.yaml`, `Makefile`, `infra/`, and `.github/workflows/` are pinned by `@sha256:` digest.
+- **Negative self-test (`tools/gate_selftest.sh`):** Seeds a `GPL-3.0-only` package and proves `tools/supply_chain_check.py` fails closed.
+- **Foreign license/copyright review check (`E-088`):** `devctl` flags added `SPDX-License-Identifier`, `Copyright`, or `Licensed under` lines in a worker's diff as `foreign_licence_notice` during deterministic review.
+- **Protected paths (`.github/protected-paths`):** Covers CI workflows, gate scripts (`tools/ci_run.py`, `tools/supply_chain_check.py`, `tools/gate_selftest.sh`), `Makefile`, `pyproject.toml`, lockfiles, harness configs, and `infra/devsandbox/*`.
+- **Per-run provenance (`contracts/schemas/run-provenance.schema.json`):** Written to `<work_root>/<run_id>/provenance.json` on every finished run (spec hash, start commit, authority revision, controller/profile/sandbox/gate pins, diff SHA-256, gate results, deterministic review, artifact redaction counts, candidate commit, sandbox evidence path, and 90-day `retain_until`), with its SHA-256 recorded in `devctl.provenance_written`.
 
 
 ---
@@ -3594,8 +3867,9 @@ Documented here versus what the code assumes. Nothing below has been observed on
 |---|---|---|
 | Launch | `--mode rpc` | `prime-agent --mode rpc --model … --thinking … --session-dir … --no-self-refine --session-id …` (or `--resume …`) |
 | Handshake | version, model, reasoning, session dir, cwd, context files, tools, limits, stale children | first message `{"type":"ready"}` with version, model, thinking, cwd, session_dir, session_id, children; context files, tools and limits are not reported, so they are not checked |
-| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end`, `limit`, `error`, `agent_end`; names are assumed |
-| Usage | per actor | parent and each child separately, grade C (API) or D (subscription) |
+| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end` (the end names the child in `child` or `id`), `limit`, `error`, `agent_end`; names are assumed |
+| Usage | per actor | parent and each child separately; tokens grade B, cost grade C, and grade X for a metric once a usage report lacks a required value. A child's cost is added to the parent's |
+| Credential | API profiles only (`HARNESS_CREDENTIALS`); a credential source reported in the handshake must be `API` |
 | Self-refinement | disabled for pinned profiles | `--no-self-refine` always passed |
 
 Before the first real run: start `prime-agent --mode rpc` once by hand on the Worker VM, compare its first lines with the table, and correct the adapter and this table.
@@ -5652,53 +5926,46 @@ Check that `STATUS.md` matches the repository (`git log -5`, `git status`). If i
 
 # Project Status
 
-Last updated: 2026-12-08. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-23. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
-R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10, overnight run of 2026-12-01 to 2026-12-02). Each passed an independent review, a re-review after repairs, and a green `gates` check. R0-012 is half built on a pushed branch. R0-010 is not started.
+R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10). A prerequisite Django `6.1.4` security patch is open in PR #13 (`security/django-6-1-4`). R0-012 code, host scripts, tests, ADRs 0041–0044, independent cross-model reviews, and evidence reports are complete on `feat/R0-012-dev-sandbox-supply-chain` (draft PR open). R0-010 is not started.
 
 ## Current task
-R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3; its ADR-0030 amendments section overrides the rest. Work in progress is on branch `feat/R0-012-dev-sandbox-supply-chain` at commit `0ccd745`, pushed to GitHub on 2026-12-08. There is no PR yet. The worker session stopped at the usage limit on 2026-12-02. What is done and what is left: [log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md).
+R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3 (ADR-0030 amendments control). All 7 CI stages pass locally and two independent cross-model reviews (Codex `gpt-6.3-astra` high + Claude Code `claude-opus-5-6` high) plus post-repair re-reviews are recorded in [evidence/R0/R0-012/independent-review.md](../../evidence/R0/R0-012/independent-review.md) and [evidence/R0/R0-012/report.md](../../evidence/R0/R0-012/report.md).
 
-Until `tools/supply_chain_check.py` exists, gates run with the real settings fail on that branch, because gate policy `r0-default@2` calls it.
+PR #14 also includes [R0-011 `devctl/adapters.py` independent adversarial audit](../../evidence/R0/R0-011/adapters-independent-review.md) (Codex `gpt-6.3-astra`) and [process-control repairs](../../evidence/R0/R0-011/adapter-repairs_2026-12-23.json) (re-reviewed by Claude Opus 5.6); all 7 local CI stages (`python3 tools/ci_run.py`, 108 core + 9 temporal tests) pass on the repaired branch.
 
-Host and network parts are written as scripts plus a runbook that the operator applies. A worker never applies them.
+Host and network artifacts (`infra/devsandbox/`) are written and offline-tested only; the operator applies them on Worker VM (`VM 140`) from [dev-sandbox.md](../runbooks/dev-sandbox.md).
 
-The MERGE_CANDIDATE trigger checks only the shape of the gate results, not where they came from (finding N2 on PR #10). R0-010 must re-run the gates on the candidate commit.
+The MERGE_CANDIDATE trigger checks only the shape of gate results, not where they came from (PR #10 finding N2; documented in [development-controller.md](../operations/development-controller.md)). R0-010 must re-run the gates on the candidate commit.
 
 ## Next step
-Start a fresh session. Check out `feat/R0-012-dev-sandbox-supply-chain`, read the R0-012 log entry, and finish the "Left" list there. Then run R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md), last.
+1. Owner merges PR #13 (`security/django-6-1-4`), reviews the R0-012 draft PR and Proposed ADRs `ADR-0041` to `ADR-0044`, and runs the Worker VM build/install/verify/revoke drills in [dev-sandbox.md](../runbooks/dev-sandbox.md) (saving redacted outputs under `evidence/R0/R0-012/`).
+2. After R0-012 merges, start a fresh session on `main` and execute R0-010, the [exit audit](../../specs/R0/R0-010-exit-audit.md).
 
 ## How to work on the code
-Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check` before every commit; the pre-commit hook runs the secret scan and needs Docker.
-
-Recreate local dev databases: migration 0001 was edited in place during R0-003, and migrations now go up to 0006. Run `make services-down`, then `docker volume rm` of the pgdata volume. On a fresh machine, copy `.env.example` to `.env` and follow the bootstrap runbook. After restoring a copied folder, run `git worktree prune`: the old worktrees under `.claude/worktrees/` hold no unpushed work.
+Machine setup and gate commands: [developer bootstrap](../runbooks/developer-bootstrap.md). Run `make check && make supply-chain` before every commit; the pre-commit hook runs `gitleaks` and needs Docker. Keep all local work inside this repository folder (`uv 0.13.10`, Python `3.15.2`, `pnpm 12.23.0`, Node `26.13.1`).
 
 ## Blockers
-None for R0.
+None for code/CI. R0-012 DoD live drills require Worker VM (`VM 140`) with Docker `>= 25.0.5` + `runsc` and owner decisions on Proposed ADRs `ADR-0041` to `ADR-0044`.
 
 ## Owner decisions waiting
-- **ADR-0040 (Proposed, merged with R0-011):** an in-repo controller replaces OpenHands. Accept or reverse it. If you accept, update spec R0-011 to revision 4 and `AGENTS.md:115` to match.
-- **One real end-to-end run** of the R0-011 controller (definition of done). See "Before the first real run" in the [runbook](../operations/development-controller.md). It needs your approval through `devctl approve` at a terminal.
-- **Worker VM resource headroom** (R0-009 finding L8).
-- **Registrable domain** for hosted client sites and previews.
-- **Cloud storage target** for the offsite backup copy.
-- **24 questions for R2 and R3** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md). None of them blocks R0 or R1.
+- **PR #13 (`security/django-6-1-4`) and R0-012 draft PR:** review protected-path changes and apply `owner-approved-protected-change` (owner-only).
+- **ADR-0041 to ADR-0044 (Proposed, R0-012):** separate sandbox users + root launcher, API-key egress proxy (`br-presence-api`), harness login isolation & shell-read residual risk (`ADR-0043` vs R0-012 rev 3), and in-house Python stdlib proxy.
+- **ADR-0040 (Proposed, R0-011):** in-repo controller replacing OpenHands. Accept or reverse; if accepted, update R0-011 to rev 4 and `AGENTS.md`.
+- **One real end-to-end run** of the R0-011 controller (`devctl approve` at a terminal) and **Worker VM live sandbox drills** (`dev-sandbox.md`).
+- **Worker VM resource headroom** (R0-009 L8), **registrable domain** for hosted client sites/previews, **offsite backup cloud storage target**, and **24 R2/R3 questions** in [ASSUMPTIONS_AND_OPEN_QUESTIONS.md](../ASSUMPTIONS_AND_OPEN_QUESTIONS.md).
 
 ## Known follow-ups (non-blocking)
-- **R0-003:**
-  - Workers must call `reset_tenant_setting()`.
-  - The R0-005 worker's `tenant_scope` only logs. The first activity that uses the database must call `django.setup()` and `reset_tenant_setting()`, and wrap its work in `tenant_context()`.
-  - R0-005 m5: activity heartbeats.
-- **R0-004:** identity events go through its own audit shim, not R0-006's audit table.
-- **R0-007:** n2 (Makefile).
-- **R0-008:** three low findings, listed in its report.
-- **R0-011:** n2. The reverse migration is not exercised in CI.
-- **Licence-check gate:** it has no owning task.
-- **`uv audit`:** it is experimental.
+- **R0-003 / R0-005:** workers must call `reset_tenant_setting()` and wrap DB work in `tenant_context()`; R0-005 m5 activity heartbeats.
+- **R0-004:** identity audit shim not yet migrated to R0-006 audit table; `devctl/views.py` docstrings still say 403 while `Person.is_operator` is active.
+- **R0-007 / R0-008 / R0-011:** R0-007 n2 (`Makefile`), R0-008 three low findings, R0-011 n2 (reverse migration not exercised in CI).
+- **R0-012:** host-level 20 GB bind-mount disk quota and fresh verification-worktree dependency cache in gate container.
+- **`uv audit`:** still behind `--preview-features audit-command`.
 
 ## Latest handoff
-[log/2026-12-08-r0-012-partial.md](log/2026-12-08-r0-012-partial.md)
+[log/2026-12-23-process-control-repairs.md](log/2026-12-23-process-control-repairs.md)
 
 
 ---
@@ -6037,6 +6304,91 @@ In a fresh session, check out `feat/R0-012-dev-sandbox-supply-chain` and start w
 
 ## Owner decisions waiting
 See [STATUS.md](../STATUS.md).
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-22-r0-012-complete.md`
+
+# Session Handoff — 2026-12-22 — R0-012 sandbox & supply-chain implementation ready for draft PR
+
+- Date: 2026-12-22
+- Phase / release: R0
+- Task contract(s): `specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md` (revision 3, ADR-0030 amendments)
+- Starting commit: `0ccd745` on `feat/R0-012-dev-sandbox-supply-chain` (merged `b942b38` Django 6.1.4 security patch at `f3be9b1`)
+- Ending commit: head of `feat/R0-012-dev-sandbox-supply-chain` (draft PR open; PR #13 open for `security/django-6-1-4`)
+- Worker / model: Antigravity (Gemini Neon XHigh) orchestrating Claude Code CLI (`claude-opus-5-6`, high/medium) and Codex CLI (`gpt-6.3-astra`, high)
+
+## Done
+- Bootstrapped local CachyOS workstation inside `/home/waqar/Documents/projects/mine/presence-os` (`uv 0.13.10`, Python `3.15.2`, `pnpm 12.23.0`, Node `26.13.1`, Docker `29.10.2`, pruned 13 clean legacy `.claude/worktrees/*`).
+- Patched 7 newly disclosed `django==6.1.3` CVEs to `django==6.1.4` on `security/django-6-1-4` (`b942b38`, PR #13) and merged it into `feat/R0-012-dev-sandbox-supply-chain` (`f3be9b1`).
+- Built `tools/supply_chain_check.py`, `infra/devsandbox/license-reviews.json`, `tools/tests/test_supply_chain.py`, and `.dockerignore`; wired `make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` baselines + GPL/audit/secret seeds, and expanded `.github/protected-paths` (including `GNUmakefile` and `makefile`).
+- Built the complete host sandbox stack in `infra/devsandbox/`: `run-sandbox` (dual bridges `br-presence`/`br-presence-api`, locked IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair, persistent `claude-state`, `NO_PROXY=10.88.1.1`), `proxy.py` (dual-listener CONNECT + key-injecting API reverse proxy for Anthropic, DeepSeek, and Google/Gemini with per-IP lease auth and request cap), `verify-inside.py`, `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`), `revoke-login.sh`, and 35 offline/loopback tests in `infra/tests/test_devsandbox.py`.
+- Hardened `apps/core/presence_core/devctl/` (`SAFE_GIT_FLAGS`, `-z --no-renames`, `O_NOFOLLOW` `events.jsonl` and `controller-settings.json` outside `session/`, `_stop_sandbox` ordered before `stop_tree` and wired into `HandshakeError` + `_run_interruptible` gate/verify timeouts, strict `verify_sandbox` evidence validation, fail-closed `scrub_artifacts`, redacted `changes.diff`, cumulative limits).
+- Wrote Proposed ADRs `ADR-0041` to `ADR-0044`, `docs/runbooks/dev-sandbox.md`, updated controller/security/provenance docs and `CHANGELOG.md`, and rebuilt compiled docs (`python3 tools/build_docs.py` → `links: ok`).
+- Completed two independent adversarial security reviews (Codex `gpt-6.3-astra` high + Claude Opus 5.6 high) plus post-repair re-reviews; recorded full findings and closures in `evidence/R0/R0-012/independent-review.md` and `evidence/R0/R0-012/report.md`.
+- Passed all 7 stages of `python3 tools/ci_run.py` (`static`, `unit`, `integration`, `security`, `supply-chain`, `protected-paths`, `gate-selftest`).
+
+## Decided
+- Separate sandbox accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) and root-only `run-sandbox` launcher → `docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md` (`Status: Proposed`).
+- Host-side plain-HTTP-to-HTTPS API-key reverse proxy on dedicated `br-presence-api` (`10.88.1.1:3129`) → `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md` (`Status: Proposed`).
+- Harness subscription login `:ro` mount isolation and explicit shell-read residual risk → `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md` (`Status: Proposed`).
+- In-house Python stdlib egress proxy (`proxy.py`) instead of Squid/Envoy → `docs/adrs/ADR-0044-in-house-egress-proxy.md` (`Status: Proposed`).
+
+## Not finished
+- Worker VM (`VM 140`) hardware deployment and live drills — operator-only (`docs/runbooks/dev-sandbox.md`): `docker build` with verified SHA-256 digests, `install.sh`, live `run-sandbox verify` in both `subscription` and `api` modes, live `revoke-login.sh` drill, live container kill drill, and measured overhead.
+- Owner review and merge of PR #13 (`security/django-6-1-4`) and the R0-012 draft PR (needs owner-only `owner-approved-protected-change` label).
+- `R0-010` exit audit (`specs/R0/R0-010-exit-audit.md`) — starts after R0-012 merges and Worker VM evidence is saved.
+
+## Not checked
+- Real gVisor (`runsc`), real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime CLI API-mode handshake against `10.88.1.1:3129`, and host-level 20 GB bind-mount disk quotas (none run on the dev workstation).
+- Fresh verification worktree `.venv`/`node_modules` availability inside the built Worker VM container image for `r0-default@2`.
+
+## Next step
+Owner merges PR #13 (`security/django-6-1-4`), reviews the R0-012 draft PR and Proposed ADRs `ADR-0041` to `ADR-0044`, and runs the Worker VM procedures in `docs/runbooks/dev-sandbox.md` (recording redacted evidence under `evidence/R0/R0-012/`). Once R0-012 is merged, open `specs/R0/R0-010-exit-audit.md` in a fresh session.
+
+## Owner decisions waiting
+- Accept, amend, or reject Proposed `ADR-0041`, `ADR-0042`, `ADR-0043` (notably shell-read residual risk on the subscription login vs R0-012 rev 3), and `ADR-0044`.
+- Accept or reverse Proposed `ADR-0040` (in-repo controller replacing OpenHands).
+- Apply `owner-approved-protected-change` label (owner-only) after reviewing protected-path changes on the R0-012 PR.
+
+
+---
+
+# FILE: `docs/handoff/log/2026-12-23-process-control-repairs.md`
+
+# Session handoff — 2026-12-23 — Process control repairs
+
+- Phase and release — R0
+- Task contracts — [R0-011](../../../specs/R0/R0-011-openhands-prime-controller.md) on the [R0-012](../../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md) branch
+- Starting commit — `fc09f16f61e8ebe2001fb508bd2bbc42cead3edb` with local repairs already present
+- Ending state — uncommitted on `feat/R0-012-dev-sandbox-supply-chain` for PR #14
+- Worker — Codex, GPT-6
+
+## Done
+
+- Addressed the 14 process-control re-review findings and regression gaps. The [repair report](../../../evidence/R0/R0-011/adapter-repairs_2026-12-23.json) records the checks and scope.
+- All 69 targeted tests passed. All 33 process-control tests passed five more times. The seven methods reserved for PRs #16 and #20 are unchanged.
+
+## Decided
+
+No architectural change. Teardown failures survive requeue in the existing run result because lease transitions replace the reason.
+
+## Not finished
+
+The local changes still need PR review and CI.
+
+## Not checked
+
+Database integration, live harnesses and Worker VM drills.
+
+## Next step
+
+Review the [repair report](../../../evidence/R0/R0-011/adapter-repairs_2026-12-23.json) alongside the PR #14 working diff before committing.
+
+## Owner decisions waiting
+
+The [R0-012 handoff](2026-12-22-r0-012-complete.md) lists pending sandbox decisions and drills.
 
 
 ---
@@ -6610,7 +6962,7 @@ Do not leave permanent stale flags; give flags owner, purpose and cleanup condit
 
 # Development Controller Runbook
 
-> R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
+> R0-011 / R0-012, 2026-12-22. Decisions: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md), [ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md), [ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md), [ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md). Code: `apps/core/presence_core/devctl/`, `infra/devsandbox/`.
 
 The development controller turns one task contract into one verified candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
 
@@ -6618,7 +6970,15 @@ The development controller turns one task contract into one verified candidate b
 1. Check the pinned harness versions in `apps/core/presence_core/ai/registry_seed.json` against the Worker VM: `claude --version` and `prime-agent --version`. A mismatch makes the startup handshake refuse the run (on 2026-12-02 the seed pins Claude Code 2.1.331 while 2.1.332 is installed on the development machine). Change the seed, not the check.
 2. For Prime, start `prime-agent --mode rpc` once by hand and compare its first lines with [prime-worker-adapter.md](../ai/prime-worker-adapter.md#implementation-status-r0-011-2026-12-02).
 3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
-4. The Worker VM has no production secrets and no management-LAN access (R0-009). Gates run without a sandbox until R0-012.
+4. The Worker VM has no production secrets and no management-LAN access (R0-009). Apply [dev-sandbox.md](../runbooks/dev-sandbox.md) (`infra/devsandbox/install.sh`) so every worker and gate runs inside a verified `runsc` container (`dev-worker@1`, gate policy `r0-default@2`).
+
+## Harness and credential class
+Checked at `submit`, before the launch, in the adapter and again in `run-sandbox`. Any other pair is refused with `harness_credential_mismatch`.
+
+| Harness | `API` | `OPERATOR_SUBSCRIPTION` |
+|---|---|---|
+| Claude Code | yes; `apiKeySource` must be `ANTHROPIC_API_KEY` or `apiKeyHelper` | yes; `apiKeySource` must be `none` |
+| Prime Agent | yes | no |
 
 ## Commands
 All commands are `uv run python apps/core/manage.py devctl <action>`.
@@ -6628,34 +6988,42 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
 | `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
 | `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal; it asks for the owner's database password (`presence_migrator`) with a hidden prompt, so leave `PRESENCE_DB_MIGRATOR_PASSWORD` unset and the password never sits in the process environment. It refuses without a terminal or inside a development run. `run` and `tick` refuse while `PRESENCE_DB_MIGRATOR_PASSWORD` is set. |
-| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
-| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
+| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process, which stays until the run settles and stops the worker if it is interrupted. |
+| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). It does not launch workers: only the process that holds a run's lease may, and each `tick` is a new process. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
+| `cleanup` | Recovers expired leases, stops orphaned processes and containers (`run-sandbox list`/`stop`), cleans finished worktrees, and prunes run artifacts past their 90-day `retain_until` retention window. |
 
 The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator sign-in. There is no approve endpoint.
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, or the spec changed after pinning;
-- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
-- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
-- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
-- `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);
+- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`, `invalid_limits`, `harness_credential_mismatch`, `legacy_session_state_invalid`), or git could not read the repository before a workspace existed (`git_inspection_failed`), or another run of the same task may still have a worker (`task_teardown_pending`): requeue or cancel that run on its own host first, then requeue this one;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`), or `git_inspection_failed` before the launch;
+- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, the diff did not apply, the pinned gate policy is gone (`unknown_gate_policy`) or has another revision (`gate_policy_revision_mismatch`), or git could not read the workspace the worker left (`git_inspection_failed`; the log names the run and state, never git's own text);
+- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`), or `git_inspection_failed`;
+- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033; `children` counts the children alive at the same time, not all that ever ran), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost, or a controller that died before the first usage checkpoint: submit a new run;
 - `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
-- `CONFLICT`: the candidate does not merge cleanly into the base;
+- `CONFLICT`: the candidate does not merge cleanly into the base, or `git_inspection_failed` while integrating;
 - `CANCELLED`;
-- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
+- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides. After a requeue the run launches only on the original host, once that host has confirmed the old worker is gone.
+
+`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). A worker whose teardown nobody has confirmed still counts, so an ORPHANED run holds a place until it is requeued and stopped, or cancelled. `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
 
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` kills anything left with the run's marker and resumes the same session; no second worker starts.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, stops the launch attempt that the run records and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget. During verification, review or integration the next controller on the same host stops the old gate and repeats that step from the workspace. Each verification has a worktree of its own, `verify-<uuid>`; all of them are removed when the run ends.
+- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID` (containers carry the same attempt in their name and label), and leaves the run to whoever holds the lease.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
+- **Run started before 2026-12-23.** Its stored session is kept on the first resume and audited as `devctl.legacy_session_adopted`. Files in `claude-state` that are not session data move to `claude-state-quarantine`. `legacy_session_state_invalid` means the directory is missing or is a link: submit a new run. A launch stored without a mark of how it ended counts as a possibly running worker, and holds a place, until the run is requeued or cancelled on its own host; without stored usage the run then ends with `limit:usage_unknown`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
 
 ## What the controller records
-Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log (redacted) under the run's artifact folder, and the candidate branch and commit.
+Run state and every transition (`devctl.transition` in the audit ledger), events per run, usage per actor class (controller, worker parent, children, tools) with a cost grade, the raw worker log and scrubbed session artifacts under the run's artifact folder (90-day retention), `sandbox-evidence.json`, `provenance.json` (`contracts/schemas/run-provenance.schema.json`, hash audited as `devctl.provenance_written`), and the candidate branch and commit.
+
+## Release verification note (PR #10 finding N2)
+The PostgreSQL trigger on `DevelopmentRun` checks only the **shape** of `result.gates` when entering `MERGE_CANDIDATE`, not where those exit codes came from: a compromised runtime database role could still walk valid state transitions with a forged `result` payload. Therefore `MERGE_CANDIDATE` is never sufficient release evidence on its own—`R0-010` and the Release Controller **must re-run the gate policy independently on the candidate commit** (and CI on the pull request must pass) before merging or promoting.
 
 
 ---
@@ -8049,6 +8417,116 @@ Before any DNS-provider migration, inventory MX/SPF/DKIM/DMARC and other records
 
 ---
 
+# FILE: `docs/runbooks/dev-sandbox.md`
+
+# Development Sandbox Runbook (Worker VM)
+
+> R0-012, 2026-12-22. Decisions: [ADR-0033 §3](../adrs/ADR-0033-technical-defaults-for-r0-and-r1.md), [ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md), [ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md), [ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md).
+
+**Operator only.** Autonomous workers never run `install.sh`, `revoke-login.sh`, `docker`, or `nft`. Run these steps on the Worker VM (`VM 140`, [topology.md](../infrastructure/topology.md)) after `R0-009` baseline isolation is in place.
+
+## 1. Prerequisites on the Worker VM
+1. Debian stable (`amd64`) with Docker Engine `>= 25.0.5` (for `CVE-2024-29018` internal-network DNS isolation) and gVisor (`runsc`) installed and registered in `/etc/docker/daemon.json`. Confirm `runsc` appears in:
+   ```bash
+   docker info --format '{{range $name, $_ := .Runtimes}}{{println $name}}{{end}}'
+   ```
+2. `nftables` enabled (`systemctl enable --now nftables`).
+3. A reviewed checkout of `presence-os` on the Worker VM with all active runs paused.
+
+## 2. Build the Worker Container Image
+Independently download and verify the SHA-256 digests of the pinned release archives (`uv 0.13.10` and `pnpm 12.23.0`) from their official release pages, then build from the repository root:
+
+```bash
+docker build \
+  -f infra/devsandbox/Dockerfile \
+  -t presence/dev-worker:v1 \
+  --build-arg UV_SHA256=<64-hex-sha256-of-uv-0.13.10-x86_64-unknown-linux-gnu.tar.gz> \
+  --build-arg PNPM_SHA256=<64-hex-sha256-of-pnpm-12.23.0-linux-x64.tar.gz> \
+  --build-arg NODE_SHA256=<64-hex-sha256-of-node-v26.13.1-linux-x64.tar.xz> \
+  .
+```
+
+Install the pinned worker harness CLI(s) (`claude` / `prime-agent`) into a locally built layer tagged `presence/dev-worker:v1` (matching `infra/devsandbox/profiles/dev-worker.v1.json`) — never pull `presence/dev-worker:v1` from a public registry (`run-sandbox` enforces `--pull=never`).
+
+## 3. Install Users, Launcher, Proxy, Sudoers, and Firewall
+From the repository root as `root`:
+
+```bash
+sudo infra/devsandbox/install.sh
+```
+
+What `install.sh` applies (idempotently, failing closed on unexpected state):
+- Creates group `presence-dev` (`GID 21000`) and locked accounts `presence-devctl` (`21000`), `presence-worker` (`21001`), `presence-gate` (`21002`), and `presence-proxy` (`21003`, own group, `/usr/sbin/nologin`).
+- Creates `/var/lib/presence-devctl/runs` (`0750`, `presence-devctl:presence-dev`), `/etc/presence/devsandbox` (`0755`), and `/etc/presence/proxy/keys` (`0700`, `presence-proxy:presence-proxy`).
+- Installs `/usr/local/libexec/presence/run-sandbox` and `/usr/local/libexec/presence/proxy.py` (`0755`, `root:root`), and copies `dev-worker.v1.json` and `r0-default.v2.json` to `/etc/presence/devsandbox/` (`0644`).
+- Creates two `--internal` Docker networks: `presence-sandbox` (`br-presence`, `10.88.0.0/24`, gateway `10.88.0.1`, `enable_icc=false`, CONNECT `:3128` only) for subscription workers, subscription `verify` runs, and gates; and `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, gateway `10.88.1.1`, `enable_icc=false`, CONNECT `:3128` + API proxy `:3129`) for `API`-class workers and `verify --credential-class api` (with `verify` receiving a non-API lease so `:3129` still refuses it with `403`).
+- Validates (`nft -c -f`) and loads `/etc/nftables.d/presence-sandbox.nft`. `presence-devsandbox-proxy.service` also reloads this table on every boot via `ExecStartPre=+`, and `run-sandbox` refuses to start any container if `table inet presence_sandbox` is missing.
+- Validates (`visudo -cf`) and installs `/etc/sudoers.d/presence-devsandbox` (`0440`) granting `presence-devctl` `NOPASSWD` only on `/usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset`.
+- Enables, starts, and confirms active `presence-devsandbox-proxy.service` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list, and `10.88.1.1:3129` API-key reverse proxy with `--leases-dir /run/presence-proxy/leases`).
+
+**Boot persistence:** Ensure `/etc/nftables.conf` includes `/etc/nftables.d/presence-sandbox.nft` (for example `include "/etc/nftables.d/*.nft"`) so firewall isolation loads automatically on reboot before any run starts.
+
+## 4. Configure Development Credentials (No Production Secrets)
+- **For `API`-class runs (`ADR-0042`):** Place development-only provider keys (never production/client keys) in `/etc/presence/proxy/keys/` as `root`, then lock ownership:
+  ```bash
+  sudo install -o presence-proxy -g presence-proxy -m 0600 /dev/null /etc/presence/proxy/keys/anthropic
+  # Repeat for `deepseek` and/or `google` as needed; write the single-line key into each file.
+  ```
+  `proxy.py` reads keys per request, so key rotation requires no proxy restart.
+- **For `OPERATOR_SUBSCRIPTION` runs (`ADR-0043`):** Authenticate Claude Code once as `presence-worker`:
+  ```bash
+  sudo -u presence-worker -H claude auth login
+  sudo chmod 0600 /home/presence-worker/.claude/.credentials.json
+  ```
+
+## 5. Verify the Sandbox Before Allowing Runs (Evidence for R0-010)
+Run an end-to-end verification check from `presence-devctl`:
+
+```bash
+TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
+```
+
+Repeat with `--credential-class api`. The option has no default and may be given once: `worker` and `verify` refuse to start without it. `worker` accepts `subscription` only for `claude`; `prime-agent` runs on `api` only.
+
+Expected output: JSON with `"ok": true` confirming:
+- `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
+- `gate_home_isolated`: `/home/presence-gate` is unreadable from `presence-worker`;
+- `read_only_root`: `/` mounted `ro` and write probe under `/etc` rejected;
+- `no_runtime_sockets`: Docker/containerd/podman/crio sockets absent/unreachable;
+- `not_root`: non-root UID (`21001`);
+- `unreachable:169.254.169.254:80`, `unreachable:10.77.10.30:5432`, `unreachable:10.77.10.20:8000`, `unreachable:10.77.20.1:22`, `unreachable:10.77.20.1:8006`, `unreachable:10.88.0.1:22`, `unreachable:10.88.1.1:22`, `unreachable:10.77.10.40:8080`, `unreachable:10.77.10.40:8188`, and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs): all direct/disallowed connections fail (on the Worker VM, gateway `:22` probes should time out from `sandbox.nft` `drop`, not merely report `ConnectionRefusedError`).
+- `egress_denied:example.com`: explicit HTTP `403` from `presence-proxy`;
+- `egress_allowed:pypi.org`: HTTP `200` through `presence-proxy`.
+
+Save the redacted output under `evidence/R0/R0-012/` for the `R0-010` exit audit.
+
+Check proxy logs (`journalctl -u presence-devsandbox-proxy.service -n 50`) to confirm every allow/deny decision is logged as structured JSON with no secrets.
+
+## 6. Revoke and Re-Issue the Harness Subscription Login
+Perform this procedure once during R0 verification (`R0-012` rev 3) and immediately on any suspected prompt-injection or credential exposure (`docs/runbooks/security-incident.md`):
+
+```bash
+sudo infra/devsandbox/revoke-login.sh
+```
+
+The script stops every running sandbox, confirms none remain, deletes `/home/presence-worker/.claude/.credentials.json` as `presence-worker` (refusing symlinked paths), and prints the follow-up steps:
+1. Revoke the active Claude session in `claude.ai` account settings.
+2. Re-authenticate as `presence-worker` (`sudo -u presence-worker -H claude auth login` and `chmod 0600 /home/presence-worker/.claude/.credentials.json`).
+3. Re-run `/usr/local/libexec/presence/run-sandbox verify --credential-class subscription <uuid>` and confirm `"ok": true` before resuming runs.
+
+## 7. Orphan Cleanup and Artifact Retention
+Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:
+
+```bash
+uv run python apps/core/manage.py devctl cleanup
+```
+
+This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop <run_id>` for orphaned containers (without `--attempt`, `stop` ends every container of the run; with `--attempt <uuid>`, only that launch's), removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.
+
+
+---
+
 # FILE: `docs/runbooks/developer-bootstrap.md`
 
 # Developer Bootstrap
@@ -8741,6 +9219,19 @@ Hitting a limit means `BUDGET_EXHAUSTED`/`TIMED_OUT`, not success.
 ## Production boundary
 
 Development agents may produce merge candidates and staging artifacts. They do not receive standing authority to deploy to production. Production promotion remains Release Controller/human-authorized initially, with canary/rollback later.
+
+## Concrete R0-012 Implementation (`dev-worker@1`)
+
+Implemented on the Worker VM (`infra/devsandbox/`, operator runbook [dev-sandbox.md](../runbooks/dev-sandbox.md)):
+
+- **Sandbox profile:** `infra/devsandbox/profiles/dev-worker.v1.json` (`contracts/schemas/sandbox-profile.schema.json`), pinned per run by `<id>@<revision>`. Changing the profile requires a new revision and re-submission.
+- **Account and launcher separation ([ADR-0041](../adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md)):** Four dedicated accounts (`presence-devctl`, `presence-worker`, `presence-gate`, `presence-proxy`) and one root-owned launcher (`/usr/local/libexec/presence/run-sandbox`, invoked through `sudo -n` with `!setenv`). Neither workers nor `presence-devctl` have Docker socket access. Every container uses `--runtime=runsc`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pull=never`, and hard cgroup caps (`4` vCPUs, `8192` MB RAM with no swap, `1024` PIDs).
+- **Egress allow-list and firewall ([ADR-0044](../adrs/ADR-0044-in-house-egress-proxy.md)):** Subscription workers, `verify`, and gate containers attach only to the `--internal` bridge `presence-sandbox` (`br-presence`, `10.88.0.0/24`, `enable_icc=false`, `10.88.0.1:3128` CONNECT only); `API`-class workers attach only to `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, `enable_icc=false`, `10.88.1.1:3128` + `10.88.1.1:3129`). `infra/devsandbox/sandbox.nft` drops all forwarding and is reloaded on boot by `presence-devsandbox-proxy.service` (`ExecStartPre=+`) and checked by `run-sandbox` before every launch. Allowed hosts in `dev-worker@1`: `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `nodejs.org`, `deb.debian.org`, `security.debian.org`, `api.osv.dev`, `api.anthropic.com`, `claude.ai`, `platform.claude.com`, `console.anthropic.com`, `api.deepseek.com`, `generativelanguage.googleapis.com`.
+- **Credential confinement ([ADR-0042](../adrs/ADR-0042-egress-proxy-api-key-injection.md), [ADR-0043](../adrs/ADR-0043-harness-login-isolation-and-residual-risk.md)):**
+  - `API`-class runs never receive API keys in the container; `proxy.py` injects provider keys on `10.88.1.1:3129` from `/etc/presence/proxy/keys/` (`0700`, `presence-proxy`), gated by per-IP leases (`--leases-dir`) and proxy-side per-run request caps.
+  - `OPERATOR_SUBSCRIPTION` runs stay on `br-presence` (blocked from `:3129` by nftables), mount `/home/presence-worker/.claude/.credentials.json` read-only, and never enable the API-key proxy; `ClaudeCodeWorkerAdapter` denies `Read`/`Edit` on the login path, while shell-read residual risk is recorded in Proposed ADR-0043 pending owner sign-off and mitigated by artifact redaction and `infra/devsandbox/revoke-login.sh`.
+  - `devctl/sandbox.py` runs `credential_sweep` before launch and `verify-inside.py` proves isolation from inside the container (`sandbox-evidence.json`).
+- **Hard limits & retention:** Default per-run caps in `dev-worker@1`: `7200` s wall time, `500` model calls, `20,000,000` tokens, `2000` tool calls, `2` children, child depth `1`, `20` retries, USD `5` spend; re-checked at `VERIFYING` so late-turn overruns become `BUDGET_EXHAUSTED` / `TIMED_OUT`. Redacted session artifacts and `provenance.json` are retained for `90` days and pruned by `devctl cleanup`.
 
 
 ---
@@ -11834,6 +12325,1131 @@ To be filled in by the operator after the drill (`docs/runbooks/infrastructure-b
 
 ---
 
+# FILE: `evidence/R0/R0-011/adapters-independent-review.md`
+
+# R0-011 — Independent process-control and security review
+
+**Verdict: `REQUEST_CHANGES`**
+
+**10 BLOCKER · 6 MAJOR · 1 MINOR · 1 NIT**
+
+The adapter does not yet satisfy the R0-011 process-control acceptance criteria. Several failures allow a worker to outlive cancellation, prevent the controller from enforcing deadlines, invalidate usage accounting, or advance a failed worker to verification.
+
+I recommend withholding approval for live autonomous development runs until the blockers are repaired and independently re-reviewed.
+
+This report is formatted for `evidence/R0/R0-011/adapters-independent-review.md`. The workspace is read-only, so I could not save it there.
+
+---
+
+## 1. Review record
+
+| Field | Value |
+|---|---|
+| Task | R0-011 |
+| Review date | 2026-12-23 |
+| Reviewer | OpenAI Codex, GPT-6 |
+| Review type | Independent adversarial source review and bounded regression probes |
+| Branch | `feat/R0-012-dev-sandbox-supply-chain` |
+| Reviewed commit | `fc09f16f61e8ebe2001fb508bd2bbc42cead3edb` |
+| Local checkout | `fix/R0-011-e028-e029-lane-serialization` |
+| Python used for probes | 3.15.2 |
+| Code changes | None |
+| Migration changes | None |
+| External worker/model calls | None |
+| Review token/cost telemetry | Unavailable |
+
+All line numbers below refer to the reviewed commit, obtained directly through `git show`. The local checkout was not used as the implementation baseline.
+
+### Scope
+
+The following files were inspected together.
+
+| Reference | File |
+|---|---|
+| A | `apps/core/presence_core/devctl/adapters.py` |
+| C | `apps/core/presence_core/devctl/controller.py` |
+| K | `apps/core/presence_core/devctl/contracts.py` |
+| T | `apps/core/presence_core/devctl/tests.py` |
+| F | `apps/core/presence_core/devctl/fake_harness.py` |
+| S | `infra/devsandbox/run-sandbox` |
+| O | `apps/core/presence_core/observability.py` |
+
+Additional inspection covered the sandbox implementation, registry, settings, database migration, management command, Git operations, proxy, relevant ADRs, and R0-011/R0-012 specifications.
+
+### Threat model
+
+The review assumes that worker output, worker-created files, protocol messages, and descendant processes may be faulty or hostile. Controller-owned configuration is normally trusted, with malformed configuration and corrupted persisted state considered separately.
+
+The Docker/gVisor boundary and host installation were inspected through their source. They were not exercised on the Worker VM.
+
+**Evidence classifications**
+
+- **Reproduced** means the observed behavior was confirmed using the pinned Python implementation with bounded inputs, isolated subprocesses, or mocked dependencies.
+- **Source-confirmed** means the failure follows directly from the implementation. Its full operating-system or deployment scenario was not executed.
+- **Conditional** identifies a finding requiring an additional configuration, platform, or protocol assumption.
+
+---
+
+## 2. Executive findings
+
+| ID | Severity | Finding |
+|---|---|---|
+| B01 | BLOCKER | Cancellation reports success despite failed teardown |
+| B02 | BLOCKER | Launch and recovery lack exclusive, durable ownership |
+| B03 | BLOCKER | Stale process-group identifiers can target unrelated processes |
+| B04 | BLOCKER | Blocking pipe operations defeat controller deadlines |
+| B05 | BLOCKER | Unbounded stdout, queues, and drain batches exhaust controller resources |
+| B06 | BLOCKER | Reader exceptions and launch failures bypass reliable cleanup |
+| B07 | BLOCKER | Terminal failure and limit events can be overwritten by success |
+| B08 | BLOCKER | Invalid usage values defeat accounting or crash enforcement |
+| B09 | BLOCKER | Worker-controlled data bypasses redaction boundaries |
+| B10 | BLOCKER | Subscription credential isolation remains insufficient |
+| M01 | MAJOR | Handshake assigns work prematurely and accepts incomplete evidence |
+| M02 | MAJOR | Credential routing fails open on malformed inputs |
+| M03 | MAJOR | Message deduplication and child accounting are unsound |
+| M04 | MAJOR | Malformed protocol objects raise uncaught exceptions |
+| M05 | MAJOR | Controller lifetime and recovery undermine cumulative hard limits |
+| M06 | MAJOR | Resume verification misses persistent worker-controlled state |
+| m01 | MINOR | Process scanning mishandles non-UTF-8 process names |
+| n01 | NIT | Process-control documentation overstates established guarantees |
+
+---
+
+# 3. BLOCKER findings
+
+## B01 — Cancellation reports success despite failed teardown
+
+**Severity:** `BLOCKER`  
+**Location:** C:753–796, 927–960, 965–985; K:59–62  
+**Evidence:** Reproduced
+
+`cancel_run()` discards the return values of both `_stop_sandbox()` and `stop_tree()` or `kill_run_processes()`.
+
+It subsequently:
+
+1. Records `CANCELLED`.
+2. Clears `process_group_id`.
+3. Releases the lease.
+4. Attempts to remove the worktrees.
+
+I reproduced this using a mocked sandbox stop and adapter stop that both returned `False`. The controller still requested the `CANCELLED` transition and invoked cleanup.
+
+The same weakness exists in `_finish_worker()`. Failed teardown changes `VERIFYING` to `ORPHANED`, but leaves other intended terminal outcomes unchanged.
+
+A timed-out or failed worker can therefore remain active after the controller has discarded its recovery metadata.
+
+`recover_orphaned_run()` also clears the PGID when teardown fails. An explicit `requeue()` can subsequently return the run to `READY` without establishing that the previous worker is gone.
+
+### Minimal fix
+
+- Centralize teardown in a single controller operation returning a structured result for container, launcher, descendants, and reader termination.
+- Require verified termination before recording `CANCELLED`, `TIMED_OUT`, `WORKER_FAILED`, or `BUDGET_EXHAUSTED`.
+- Preserve the process identity, workspace, and exclusive ownership while termination remains uncertain.
+- Reject requeue until cleanup succeeds.
+- Extend the state machine and database trigger where necessary to represent pending or failed cleanup safely.
+
+### Required regression
+
+Force both teardown operations to fail during cancellation, timeout, handshake failure, and budget exhaustion. Assert that no successful terminal cleanup, workspace removal, or replacement launch occurs.
+
+---
+
+## B02 — Launch and recovery lack exclusive, durable ownership
+
+**Severity:** `BLOCKER`  
+**Location:** C:412–435, 456–469, 514–530, 570–615, 685–692, 927–946; A:253–293  
+**Evidence:** Source-confirmed
+
+The per-task database lease does not provide exclusive ownership of the launch operation.
+
+`launch_worker()` receives a `WORKSPACE_READY` run and starts its worker without first verifying that the current controller owns the live lease or atomically claiming the launch.
+
+Two controllers can observe the same state and enter launch concurrently.
+
+The subsequent `_move()` compare-and-set occurs **after** spawning. Losing that compare-and-set raises `StaleRun` without guaranteed teardown of the newly started process.
+
+The production container's deterministic name mitigates simultaneous creation of two same-role containers. It does not resolve conflicting launch and stop operations associated with the same run ID.
+
+There are additional failure windows:
+
+- The controller dies after spawning but before saving the session ID and PGID.
+- Approval expires during sandbox verification, which can take up to 300 seconds.
+- A cancellation request increments the run version during handshake.
+- An old controller continues monitoring after its lease has expired or been replaced.
+
+`_renew()` ignores its update count, so loss of ownership is not detected.
+
+### Minimal fix
+
+1. Atomically claim a launch attempt under the active lease and run version.
+2. Generate and persist the session ID and attempt identity before spawning.
+3. Revalidate approval, cancellation, lease ownership, and version immediately before launch.
+4. Require lease renewal to update exactly one eligible lease.
+5. Enclose every post-spawn operation in cleanup protection, including the final state transition.
+6. Associate container ownership and teardown with the specific launch attempt.
+
+A failed ownership check must prevent further worker instructions and state advancement.
+
+### Required regression
+
+Use two controllers synchronized immediately before launch. Exercise cancellation and lease expiry during handshake, and controller death between `Popen()` and `_move()`.
+
+Exactly one authorized launch may survive.
+
+---
+
+## B03 — Stale process-group identifiers can target unrelated processes
+
+**Severity:** `BLOCKER`  
+**Location:** A:193–202, 317–386; C:927–959, 1058–1068  
+**Evidence:** Reproduced with mocked signals and process discovery
+
+`kill_run_processes()` sends signals to `pgid` even when `_run_pids()` returns no matching process.
+
+The persisted process identity consists of a numeric process-group ID and hostname. It contains no process start identity, boot identity, or equivalent stable handle.
+
+A stale PGID can be reused by an unrelated process group. Recovery then risks signalling that unrelated group.
+
+I confirmed that an empty process match still results in:
+
+```python
+os.killpg(pgid, signal.SIGTERM)
+```
+
+The individual `os.kill(target, sig)` calls also operate on numeric PIDs obtained earlier during a `/proc` scan. That introduces a separate reuse race.
+
+Linux documents this exact race and provides PID file descriptors as stable process references. [Linux pidfd_send_signal documentation](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html)
+
+### Additional isolation limitation
+
+`start_new_session=True` correctly creates a separate session and process group for the immediate child.
+
+It cannot guarantee control over every descendant. The fallback environment marker is an inherited attribute that may disappear when a descendant executes another program with a different environment.
+
+The sandbox container is therefore the authoritative containment boundary for production workers.
+
+### Minimal fix
+
+- Reject nonpositive, reserved, malformed, and controller-owned process-group identifiers.
+- Retain a stable process handle for the immediate child where supported.
+- Record sufficient launch identity for restart recovery, including host boot identity and process start time.
+- Never signal a recovered numeric PGID without validating that it still belongs to the intended launch.
+- Use verified container or per-run cgroup membership as the authoritative production cleanup mechanism.
+- Treat ambiguous ownership as incomplete cleanup.
+
+### Required regression
+
+Simulate stale PGIDs, PID reuse between discovery and signalling, inaccessible process metadata, and a missing group leader. Assert that unrelated processes are never signalled.
+
+---
+
+## B04 — Blocking pipe operations defeat controller deadlines
+
+**Severity:** `BLOCKER`  
+**Location:** A:153–177, 230–235, 253–280; C:685–707  
+**Evidence:** Reproduced
+
+There are two independent blocking paths.
+
+### A. EOF causes an unlimited process wait
+
+At A:174:
+
+```python
+run.status, run.reason = WorkerStatus.FAILED, f"exit:{run.proc.wait()}"
+```
+
+Closing stdout does not establish process termination.
+
+A worker can close stdout and remain alive. The controller then waits indefinitely inside `stream_events()` and cannot check cancellation, renew the lease, or enforce wall time.
+
+I confirmed this with a local child that closed stdout and remained alive for approximately 300 ms.
+
+| Requested wait | Observed duration |
+|---|---:|
+| `stream_events(wait=0)` | 303 ms |
+
+An indefinitely running child would create an indefinitely blocked controller.
+
+`EXIT_GRACE_SECONDS` does not protect this branch. It applies only when the queue is empty.
+
+### B. Worker input can block before handshake timeout begins
+
+`_launch()` writes the entire opening message synchronously before creating the handshake deadline.
+
+A worker that does not consume stdin can block the controller when the prompt exceeds pipe capacity.
+
+`send()` and `abort_current()` have the same issue.
+
+Python's subprocess documentation specifically warns about blocking pipe interactions and unbounded waits. [Python subprocess documentation](https://docs.python.org/3/library/subprocess.html)
+
+### Minimal fix
+
+- Replace the unlimited `wait()` with `poll()` and bounded termination handling.
+- Treat unexpected EOF from a still-running worker as a protocol failure.
+- Establish the startup deadline before spawning or writing.
+- Use bounded, cancellable writes with a finite deadline.
+- Close worker stdin during teardown.
+- Ensure abort and cancellation can proceed even when input delivery is blocked.
+
+### Required regression
+
+Exercise stdout closure with a live process, blocked stdin, an opening message larger than pipe capacity, and retained descendant stdout.
+
+Every case must terminate within the configured deadline and cleanup grace.
+
+---
+
+## B05 — Unbounded stdout, queues, and drain batches exhaust controller resources
+
+**Severity:** `BLOCKER`  
+**Location:** A:84, 153–177, 271–283, 295–314, 514–534, 614–642; C:693–696, 758, 1130–1140  
+**Evidence:** Reproduced with bounded inputs and source-confirmed scaling
+
+The controller has no effective resource bounds across the event ingestion pipeline.
+
+| Resource | Current behavior |
+|---|---|
+| Individual stdout line | Unlimited |
+| Parsed JSON object | Unlimited structural complexity |
+| Pending message queue | Unlimited |
+| Events drained per monitoring iteration | Unlimited |
+| Raw event artifact | Unlimited |
+| Distinct actor records | Unlimited until a later budget check |
+| Event persistence batch | Unlimited |
+
+`for line in stdout` can accumulate a very large line before JSON parsing or redaction starts.
+
+A single 500 MB line may require multiple simultaneous allocations during decoding, parsing, redaction, and serialization. These allocations occur in the controller process, outside the worker container's memory limit.
+
+The queue is unbounded because its default factory is `queue.Queue`.
+
+I confirmed that 4,096 queued messages were all processed in one `stream_events(wait=0)` call.
+
+The deadline determines how long `get()` waits for an empty queue. It does not terminate consumption while messages remain available.
+
+The handshake loop has the same deadline weakness. A continuous stream of non-handshake objects can keep the loop consuming messages beyond `HANDSHAKE_SECONDS`.
+
+### Minimal fix
+
+Introduce explicit resource limits at each boundary. Conservative initial values could be:
+
+| Control | Suggested initial value |
+|---|---:|
+| Maximum encoded event line | 1 MiB |
+| Maximum pending queue | 128 messages |
+| Maximum aggregate queued bytes | 8 MiB |
+| Maximum events per monitoring batch | 128 |
+| Maximum JSON nesting | 64 |
+| Maximum raw event artifact | 64 MiB per run |
+
+These are proposed review defaults requiring compatibility testing against real harness output.
+
+Read stdout as bytes using a bounded line operation. Reject oversize, excessive nesting, and aggregate-budget violations through a terminal protocol error.
+
+Check monotonic deadlines independently of queue availability. Enforce actor and event cardinality before allocating additional records.
+
+Queue saturation must provide bounded backpressure or controlled termination. A blocked reader must remain stoppable.
+
+### Required regression
+
+Test oversized terminated and unterminated lines, an event flood, excessive JSON nesting, many unique actor IDs, and continuous pre-handshake messages.
+
+Measure controller memory and cancellation latency.
+
+---
+
+## B06 — Reader exceptions and launch failures bypass reliable cleanup
+
+**Severity:** `BLOCKER`  
+**Location:** A:193–202, 230–235, 249–314; C:592–615, 685–707  
+**Evidence:** Reproduced
+
+The `try` surrounding `Popen()` closes the raw artifact on spawn failure. Protection ends immediately after successful process creation.
+
+Subsequent failures can escape without teardown.
+
+I reproduced the following outcomes.
+
+| Failure | Observed behavior |
+|---|---|
+| Invalid UTF-8 stdout | `UnicodeDecodeError`, queue remained empty |
+| Raw artifact flush failure | `OSError`, queue remained empty |
+| Deeply nested JSON during redaction | `RecursionError`, queue remained empty |
+| Raw handle cleared during redaction | `AttributeError`, queue remained empty |
+| Broken opening pipe | `BrokenPipeError`, zero `stop_tree()` calls, raw handle remained open |
+
+The reader enqueues `None` only after normal iteration finishes.
+
+With a dead reader and a live worker, the controller can remain in `RUNNING` until another limit intervenes. The worker may also block on its undrained stdout.
+
+### Raw descriptor race
+
+A:306–310 repeatedly accesses the mutable `run.raw` field.
+
+`stop_tree()` can close the handle and set that field to `None` between the initial check and the subsequent write. Catching `ValueError` does not cover `AttributeError` or `OSError`.
+
+Neither the reader thread nor the stdin/stdout descriptors have a complete, explicit ownership lifecycle.
+
+The controller catches only `HandshakeError` during launch. Transport, decoding, path resolution, and other initialization failures escape that handling.
+
+### Minimal fix
+
+- Give the reader exclusive ownership of the raw handle.
+- Store the reader thread in `_Run`.
+- Use a `finally` block to publish a reliable completion or failure indication.
+- Distinguish normal EOF from reader failure.
+- Ensure delivery of a terminal indication cannot block forever on a full queue.
+- Enclose all post-spawn initialization in cleanup protection.
+- Translate expected transport and protocol failures into controlled adapter failures.
+- Stop the container, terminate/reap the launcher, close pipes, and join the reader within bounded deadlines.
+- Make teardown idempotent.
+
+A redaction or artifact-writing failure must prevent successful verification.
+
+### Required regression
+
+Inject each failure above, including reader-start failure, and assert that worker processes, container, pipes, raw descriptor, and reader thread are all accounted for.
+
+---
+
+## B07 — Terminal failure and limit events can be overwritten by success
+
+**Severity:** `BLOCKER`  
+**Location:** A:475–515, 537–540, 614–652; C:693–707, 753–761  
+**Evidence:** Reproduced
+
+The normalizers mutate worker status without enforcing legal status transitions.
+
+A subsequent success message can overwrite a previously recorded failure or limit.
+
+Confirmed outcomes:
+
+| Protocol sequence | Final adapter state | Controller decision |
+|---|---|---|
+| Claude rejected rate limit → successful result | `FINISHED` | Eligible for `VERIFYING` |
+| Prime `limit` → `agent_end` | `FINISHED` | `VERIFYING` |
+| Prime `error` → `agent_end` | `FINISHED` | `VERIFYING` |
+| Prime child-scoped `agent_end` | `FINISHED` | Eligible for `VERIFYING` |
+
+Prime's `agent_end` branch does not distinguish root completion from child completion.
+
+A second race exists in `_finish_worker()`. It drains additional messages after assigning the intended next state, but only rechecks numerical limits. It does not re-evaluate terminal worker status.
+
+A late error or provider-limit notification can therefore be persisted while the run advances to verification.
+
+Claude's `error_max_budget_usd` result also becomes `FAILED` when the reported cost equals the configured budget. I reproduced that behavior. The documented SDK result type includes this explicit budget termination subtype. [Claude Agent SDK result types](https://code.claude.com/docs/en/agent-sdk/typescript)
+
+### Minimal fix
+
+- Implement an explicit worker protocol state machine.
+- Make limit and failure outcomes sticky.
+- Accept completion only from the root worker.
+- Reject contradictory terminal sequences.
+- Drain the reader to bounded completion before making the final lifecycle decision.
+- Re-evaluate both worker status and usage after the final drain.
+- Map the documented budget and provider-limit subtypes explicitly.
+
+### Required regression
+
+Exercise every failure/limit/success ordering, child completion, duplicate terminal messages, and a late limit arriving during teardown.
+
+No failure or exhausted run may enter `VERIFYING`.
+
+---
+
+## B08 — Invalid usage values defeat accounting or crash enforcement
+
+**Severity:** `BLOCKER`  
+**Location:** A:44–75, 389–393, 504–507, 524–530, 622–628, 638–642; C:709–751  
+**Evidence:** Reproduced
+
+### Token values
+
+`_add_usage()` accepts any `isinstance(value, int)`.
+
+This includes:
+
+- Negative integers.
+- Boolean values.
+- Excessively large integers outside a practical accounting range.
+
+Missing values are ignored, while `ActorUsage` initializes counters to zero and reports them with grade B.
+
+This violates the requirement to preserve unavailable measurements as unavailable.
+
+### Cost values
+
+Python's standard JSON decoder accepts non-finite number constants by default. [Python JSON documentation](https://docs.python.org/3/library/json.html)
+
+The implementation passes numeric results into `Decimal` without validating finiteness, sign, or type sufficiently.
+
+I reproduced the following outcomes against `_over_limit()` using the default USD limit.
+
+| Input | Observed outcome |
+|---|---|
+| `NaN` | `decimal.InvalidOperation` |
+| `Infinity` | USD limit detected |
+| `-Infinity` | No USD limit detected |
+| `1e400` | Converted to positive infinity |
+| `true` | `decimal.InvalidOperation` |
+| `-3` | Negative cost accepted |
+| `"5"` | Cost silently unavailable |
+
+Positive infinity does trigger the existing greater-than comparison. Negative infinity and negative values are the direct undercount cases.
+
+A malformed cost can also contaminate persisted usage and subsequent resume calculations.
+
+### Child depth
+
+Prime accepts:
+
+```python
+depth = int(msg.get("depth", 1))
+```
+
+Confirmed behavior includes negative depths, Boolean conversion, arbitrary numeric strings, and uncaught `ValueError`.
+
+A repeated `child_start` can overwrite an earlier excessive depth before the controller checks the limit.
+
+### Minimal fix
+
+Validate values before mutating run usage.
+
+For integral measurements:
+
+```python
+if type(value) is not int or not 0 <= value <= MAX_COUNTER:
+    raise ProtocolError("invalid_counter")
+```
+
+For monetary measurements:
+
+```python
+if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+    raise ProtocolError("invalid_cost")
+
+amount = Decimal(str(value))
+if not amount.is_finite() or amount < 0:
+    raise ProtocolError("invalid_cost")
+```
+
+Additionally:
+
+- Reject non-standard JSON number constants.
+- Validate exponent and magnitude limits.
+- Check the resulting accumulated totals.
+- Preserve missing measurements using `UNAVAILABLE`.
+- Reject invalid child depths and duplicate child creation.
+- Validate configured limits and stored prior usage independently.
+- Refuse successful completion where required budget evidence is missing.
+
+A worker's self-reported usage cannot independently guarantee a hard spend limit. Enforce financial boundaries through trusted provider or proxy controls as well.
+
+### Required regression
+
+Cover negative values, Booleans, missing values, strings, oversized integers, non-finite numbers, duplicate depth updates, and malformed persisted usage.
+
+---
+
+## B09 — Worker-controlled data bypasses redaction boundaries
+
+**Severity:** `BLOCKER`  
+**Location:** A:284–290, 306–314, 472, 485, 500–514, 534, 543–545, 616–648; C:461–467, 597–604, 765–784, 1032, 1130–1140; O:49–93  
+**Evidence:** Reproduced
+
+Raw message redaction and normalized event redaction exist, but several persistence paths remain uncontrolled.
+
+### Confirmed raw artifact leakage
+
+`redact()` examines mapping keys to decide whether to replace their values. It does not sanitize arbitrary key text itself.
+
+Using a synthetic bearer-like canary, I confirmed that the canary was removed from an ordinary value while remaining visible when used as a JSON object key in the raw artifact.
+
+### Confirmed actor leakage
+
+Claude actor names originate from `parent_tool_use_id`. Prime actor names originate from worker-controlled child fields.
+
+The controller redacts `Event.data`, but persists `actor` directly.
+
+A synthetic credential-like actor identifier survived normalization and would reach `DevelopmentEvent.actor` and `UsageRecord.actor_ref`.
+
+### Additional uncontrolled paths
+
+- Handshake mismatch values appear in exception messages.
+- Prime error and limit reasons reach `state_reason`.
+- Claude terminal reasons and rate-limit types reach run state.
+- `state_reason` is included in provenance and reports.
+- Tool names and retry fields remain unredacted in the in-memory `Event.data` object until controller persistence.
+
+The actor columns are limited to 200 characters. Oversized identifiers introduce another failure path during database insertion.
+
+### Minimal fix
+
+- Validate opaque worker identifiers against a short, protocol-specific grammar.
+- Assign controller-generated internal actor references.
+- Persist stable error and limit codes instead of arbitrary worker explanations.
+- Build normalized event data through an allowlist of known typed fields.
+- Sanitize raw mapping keys, or discard unknown keys before writing.
+- Redact every remaining free-text field before persistence.
+- Reject invalid Unicode and enforce database-compatible lengths.
+- Record redaction counts and fail closed on redaction errors.
+
+Avoid retaining arbitrary worker output solely because its values passed a regular-expression scanner.
+
+### Required regression
+
+Place synthetic credential canaries in keys, nested values, actor identifiers, tool names, handshake mismatches, worker errors, and limit reasons.
+
+Inspect the raw event file, database events, usage records, run report, audit payload, and provenance.
+
+---
+
+## B10 — Subscription credential isolation remains insufficient
+
+**Severity:** `BLOCKER`  
+**Location:** A:412–445; S:315–360; `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`:16–24  
+**Evidence:** Source-confirmed; acknowledged in proposed ADR-0043
+
+The controller generates Claude settings that deny the harness's built-in file tools access to the login path.
+
+The launcher mounts the subscription login read-only into the worker environment.
+
+However, the harness and its tool subprocesses share the same worker identity. A read-only mount protects against modification while still allowing reads by that identity.
+
+The repository already records this limitation in proposed ADR-0043.
+
+There is an additional tool-policy problem. A:430–431 passes `--allowedTools`, which Claude's current CLI documentation describes as controlling automatic permission grants. The documented option for restricting available tools is `--tools`. [Claude Code CLI reference](https://code.claude.com/docs/en/cli-reference)
+
+The Prime adapter does not consume `spec.allowed_tools` at all.
+
+R0-012 revision 3, lines 7–13, explicitly requires preventing a worker task from reading the harness login through its allowed tools and paths. The proposed ADR has not superseded that acceptance criterion.
+
+### Minimal fix
+
+Until that boundary is demonstrated:
+
+- Disable subscription execution profiles capable of arbitrary shell or uncontrolled tool execution.
+- Enforce a tested, restrictive tool policy for each supported harness.
+- Fail closed when requested tool restrictions cannot be expressed.
+- Prohibit unsupported harness and credential-class combinations.
+- Keep unattended execution API-only.
+- Resolve ADR-0043 explicitly before accepting the documented residual risk.
+
+### Required regression
+
+Use a synthetic login fixture in the actual sandbox. Verify denial through every enabled tool category, subprocess route, and artifact path.
+
+Do not use the operator's real credentials for the test.
+
+---
+
+# 4. MAJOR findings
+
+## M01 — Handshake assigns work prematurely and accepts incomplete evidence
+
+**Severity:** `MAJOR`  
+**Location:** A:269–293, 457–473, 601–612; K:163–175; F:50–77  
+**Evidence:** Reproduced and source-confirmed
+
+The adapter sends `spec.task_contract` before completing handshake validation.
+
+An incompatible worker receives the task before the controller establishes that it matches the pinned profile.
+
+The existing fake harness emits its handshake before reading stdin, so it does not establish that sending the task early is necessary.
+
+Additional problems:
+
+- Prime accepts missing `children`, `None`, `False`, empty strings, and empty mappings as evidence of no stale children.
+- Missing Prime thinking information can normalize to an empty reasoning configuration.
+- Claude accepts every `apiKeySource` other than `"none"` for an API profile, including missing and incorrectly typed values.
+- Both adapters resolve worker-reported paths using the controller's filesystem namespace.
+- Embedded NUL characters in a reported path raise `ValueError`.
+- A matching path, model, version, or session field is only a worker assertion. It does not independently establish the worker's identity.
+
+I confirmed that malformed child fields passed the stale-child check and malformed API-source fields passed the API credential check.
+
+Claude's current documentation also identifies `"none"` as absence of an API key, with multiple possible alternative authentication methods. It does not uniquely establish a subscription login. [Claude SDK ApiKeySource reference](https://code.claude.com/docs/en/agent-sdk/typescript)
+
+### Minimal fix
+
+- Perform a protocol-supported initialization exchange before task delivery.
+- Require every mandatory field with its exact type.
+- Require Prime `children` to be explicitly `[]`.
+- Validate reasoning and credential source against the qualified protocol profile.
+- Compare container paths directly against canonical container paths.
+- Establish executable, sandbox, and credential identity through trusted launcher configuration.
+- Reject unavailable mandatory capabilities during qualification.
+
+Real Claude and Prime startup behavior needs verification before changing message ordering.
+
+---
+
+## M02 — Credential routing fails open on malformed inputs
+
+**Severity:** `MAJOR`  
+**Location:** A:241–247, 468–473, 578–590; C:484–489, 547–568, 635–637; S:578–603; `settings.py`:119–134  
+**Evidence:** Reproduced; configuration-dependent
+
+The controller and launcher infer sensitive behavior from command text.
+
+```python
+if "--" in cmd and any(
+    Path(part).name == "run-sandbox" for part in cmd
+) and "worker" in cmd:
+```
+
+This test can miss a renamed launcher or wrapper, match incidental arguments, or insert the credential option before an earlier separator belonging to a wrapper.
+
+I confirmed that the shipped command constructs the intended API invocation. Alternative command shapes misplace or omit the credential option.
+
+The launcher currently defaults to subscription mode when the option is missing.
+
+A further inconsistency exists with invalid credential classes:
+
+- `_approval()` permits any class other than `OPERATOR_SUBSCRIPTION` without approval.
+- `_launch()` and `verify_sandbox()` map any class other than `API` to subscription mode.
+
+The execution-profile table has a credential-class constraint. The persisted `run.pins` JSON is independently mutable by the runtime role under migration `0005_devctl.py`:249–252. This makes explicit validation at launch important.
+
+### CLI argument injection assessment
+
+Claude generally uses `--flag=value` and `Popen()` with an argument list. I found no direct shell-string injection in this path.
+
+Prime passes model, effort, and session identifiers as separate argument elements. Leading-dash values can have parser-dependent option semantics. The controller does not validate them at this boundary.
+
+Claude's comma-joined tool list also needs validation against the intended permission grammar.
+
+### Minimal fix
+
+- Construct sandbox invocations using an explicit typed launcher configuration.
+- Require `--credential-class` in launcher worker and verification modes.
+- Convert persisted credential classes through `CredentialClass(...)` and reject unknown values.
+- Use a single exhaustive credential-mode mapping.
+- Validate canonical UUID session identifiers, model IDs, supported reasoning values, and approved tool entries.
+- Require exact agreement between profile, launcher, verification evidence, and runtime mode.
+
+---
+
+## M03 — Message deduplication and child accounting are unsound
+
+**Severity:** `MAJOR`  
+**Location:** A:89, 517–545, 614–642; C:740–750  
+**Evidence:** Reproduced
+
+Claude stores one `last_message_id` for the entire run.
+
+Consequences include:
+
+- Adjacent messages from different actors with identical IDs suppress usage.
+- Missing IDs suppress model-call and token accounting.
+- Interleaved repeated IDs can count an earlier message again.
+- Later usage associated with another content block can be discarded.
+- Tool calls are counted independently of message deduplication.
+
+I confirmed both cross-actor suppression and repeated-message overcounting.
+
+Prime creates actor records before checking the event type and permits child activity without a valid creation event. Such actors receive depth zero.
+
+Claude hardcodes all child depths to one. Its comment claims Claude subagents cannot create further subagents. Current Claude documentation describes nested subagent support, so this assumption requires pinned-version verification. [Claude Code subagent depth documentation](https://code.claude.com/docs/en/sub-agents)
+
+### Minimal fix
+
+- Track message identity per actor with bounded storage.
+- Define whether usage reports are snapshots or increments for each protocol.
+- Reject missing or malformed mandatory message IDs.
+- Deduplicate tool calls using validated tool-call identifiers.
+- Maintain explicit child lifecycle and parent relationships.
+- Derive child depth from validated ancestry where available.
+- Disable unobservable nesting through qualified harness controls.
+- Enforce child creation limits before allocating additional actor records.
+
+---
+
+## M04 — Malformed protocol objects raise uncaught exceptions
+
+**Severity:** `MAJOR`  
+**Location:** A:295–305, 489–507, 524–534, 548–550, 614–642; C:693–707  
+**Evidence:** Reproduced
+
+The reader validates that the top-level JSON object is a dictionary. Nested structures remain largely unchecked.
+
+Confirmed exceptions:
+
+| Input condition | Exception |
+|---|---|
+| Claude `rate_limit_info` is a nonempty list | `AttributeError` |
+| Claude `message` is a string | `AttributeError` |
+| Prime `type` is a list | `TypeError` |
+| Prime `depth` is nonnumeric | `ValueError` |
+| Deeply nested raw object | `RecursionError` |
+
+Other unsafe inputs include malformed usage objects, non-string identifiers, unknown boolean representations, and unbounded nested fields.
+
+Invalid JSON lines and non-object JSON values are silently discarded. This can lose accounting or terminal information while allowing a subsequent success message.
+
+### Minimal fix
+
+Introduce small, explicit protocol validators for recognized event types.
+
+Require exact primitive and collection types, bounded lengths, valid identifiers, valid measurements, and supported event structures before mutation.
+
+Convert malformed supported-protocol messages into a terminal `ProtocolError`.
+
+Permit only explicitly classified, bounded, non-semantic extensions to be ignored.
+
+Ensure the controller translates protocol exceptions into verified teardown and a stable failure reason.
+
+---
+
+## M05 — Controller lifetime and recovery undermine cumulative hard limits
+
+**Severity:** `MAJOR`  
+**Location:** C:437–454, 609–615, 709–751, 762–777, 927–946; `management/commands/devctl.py`:87–94; A:425  
+**Evidence:** Source-confirmed
+
+Several timing and accounting gaps interact.
+
+### Controller lifetime
+
+The default `run_until_settled()` timeout is 600 seconds. The sandbox profile permits 7,200 seconds of worker time.
+
+A normal run can therefore outlive its driver. The method returns the current state without guaranteed teardown or transfer of supervision.
+
+The `tick` command also creates a controller, steps live runs once, and exits.
+
+### Lost usage during controller failure
+
+Cumulative totals include persisted usage records, but worker consumption is normally recorded only in `_finish_worker()`.
+
+A controller killed before that step loses the in-memory usage measurements for the attempt.
+
+Recovery then resumes with incomplete historical totals.
+
+### Per-attempt budget reset
+
+Claude receives the entire `spec.limits.usd` on each launch.
+
+Current Claude documentation states that previous-session totals do not contribute to the newly supplied budget when resuming. The CLI uses estimated spend and may exceed the requested cap. [Claude Code budget flag documentation](https://code.claude.com/docs/en/cli-reference)
+
+The API proxy independently enforces a request count at `proxy.py`:361–379. This does not establish an exact per-run monetary or token ceiling.
+
+### Additional discrepancies
+
+- `_over_limit()` uses strict `>` throughout. Exact attainment does not trigger termination, despite the specifications describing hitting a limit as terminal.
+- The wall clock begins after handshake.
+- Controller recovery does not reconstruct lost consumption from durable, validated events.
+- The global two-root-worker limit from ADR-0033 is not enforced by the per-task lease.
+
+### Minimal fix
+
+- Keep an active supervisor for the authorized worker lifetime or perform verified teardown before driver exit.
+- Persist usage checkpoints incrementally with deduplication.
+- Account for startup time.
+- Calculate remaining run budget before every launch.
+- Refuse resumption when the remaining budget is exhausted or cannot be established.
+- Define and test inclusive budget boundaries.
+- Enforce global root-worker capacity transactionally.
+
+---
+
+## M06 — Resume verification misses persistent worker-controlled state
+
+**Severity:** `MAJOR`  
+**Location:** C:575–585, 627–632, 992–998; S:320–353, 389–405; `git.py`:96–114  
+**Evidence:** Source-confirmed
+
+The actual worker receives a persistent writable `claude-state` directory mounted at its Claude configuration location.
+
+The verification container receives a fresh temporary Claude directory.
+
+The controller-side credential sweep checks the workspace and session directory, excluding `claude-state`.
+
+Consequently, the verified filesystem differs from the filesystem used by the resumed worker.
+
+The protected-path check also relies on `git add --all` followed by a staged diff. Ignored, untracked files can be absent from this comparison. The reviewed `.gitignore`:24 explicitly ignores `.claude/settings.local.json`.
+
+The existing `--setting-sources=` and controller-generated settings provide meaningful mitigation for Claude settings. They do not establish that every persistent harness artifact is safe.
+
+### Minimal fix
+
+- Verify the actual persistent state that will be mounted.
+- Separate resumable session data from harness configuration and executable extensions.
+- Allowlist the persistent files required for resume.
+- Check protected control paths directly on disk, including ignored files.
+- Quarantine unknown configuration, plugins, executable state, and credential-bearing files.
+- Ensure rerouting to another credential class cannot inherit prohibited prior state.
+
+---
+
+# 5. MINOR and NIT findings
+
+## m01 — Process scanning mishandles non-UTF-8 process names
+
+**Severity:** `MINOR`  
+**Location:** A:349–386  
+**Evidence:** Reproduced with mocked `/proc` entries
+
+The existing parsing approach:
+
+```python
+.read_text().rsplit(")", 1)[1].split()
+```
+
+correctly handles ordinary process names containing additional closing parentheses and embedded newlines. I verified those cases.
+
+The state field and process-group field are also indexed correctly.
+
+The problem is decoding the entire process name as text.
+
+A non-UTF-8 process name can cause `_run_pids()` to skip the process because `UnicodeDecodeError` is a `ValueError`. `marked_runs()` does not catch `ValueError`, so the same condition can abort orphan cleanup.
+
+Environment parsing correctly compares complete NUL-delimited entries, including an entry with no final NUL. Linux documents that `/proc/<pid>/environ` represents the initial environment and has access restrictions. [Linux proc_pid_environ documentation](https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html)
+
+### Minimal fix
+
+Parse the `stat` suffix as bytes.
+
+```python
+fields = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
+if fields[0] == b"Z":
+    continue
+```
+
+Validate field count, process-group identity, and canonical run-marker UUIDs. Distinguish disappearance from inaccessible or malformed metadata.
+
+---
+
+## n01 — Documentation overstates established guarantees
+
+**Severity:** `NIT`  
+**Location:** A:5–7, 194, 261, 306–310, 554–557
+
+Several comments imply stronger guarantees than the implementation establishes.
+
+Examples include:
+
+- Reaching every descendant through `start_new_session`.
+- Establishing that nothing survives through process scanning.
+- Guaranteeing that nothing unredacted reaches storage.
+- Treating `flush()` as durable persistence.
+- Describing five checked Prime fields while enumerating additional startup properties.
+
+### Minimal fix
+
+Document the distinction between process-group signalling, best-effort process discovery, authoritative container teardown, redaction coverage, and filesystem durability.
+
+If crash-durable event persistence is required, establish an explicit synchronization or transactional persistence policy.
+
+---
+
+# 6. Protocol and hardening assessment
+
+| Control | Location | Assessment |
+|---|---|---|
+| Argument-list process launch | A:253–262 | Present. No direct shell-string execution |
+| Separate process session | A:261 | Correct for initial process-group isolation |
+| Restricted inherited environment | A:37–39, 241 | Present. Explicit worker overrides remain trusted inputs |
+| Prime RPC mode | A:578–590 | Present |
+| Prime `--no-self-refine` | A:588 | Present |
+| Prime session directory | A:586–587; S:158–181 | Present with launcher path remapping |
+| Claude `--setting-sources=` | A:421 | Present. Pinned-version semantics require live qualification |
+| Claude `--strict-mcp-config` | A:423 | Present |
+| Claude hooks disabled | A:438 | Present |
+| Claude `--max-budget-usd` | A:425 | Present. Insufficient for cumulative hard enforcement |
+| Claude credential-source check | A:468–473 | Incomplete |
+| Prime credential-source check | A:125–126 | Absent |
+| Claude allowed-tool enforcement | A:430–431 | Insufficient |
+| Prime allowed-tool enforcement | A:578–590 | Absent |
+| Exact model and version comparison | K:163–175 | Present for reported values |
+| Session identity comparison | A:285–286 | Present |
+| Mandatory stale-child evidence | K:173–174 | Incomplete |
+| Event artifact leaf symlink protection | A:248–251 | Present |
+| Settings leaf symlink protection | A:435–445 | Present |
+| Container CPU, memory, and PID limits | S:230–253 | Present in generated Docker arguments |
+| Container removal and re-query | S:560–570 | Present |
+| Independent verification | C:802–850 | Present, subject to lifecycle findings |
+
+### Symlink assessment
+
+The R0-012 changes materially improve the original artifact placement.
+
+`events.jsonl` and `controller-settings.json` are located outside the worker-writable session directory. Both use `O_NOFOLLOW`. The launcher additionally checks and mounts the controller settings file read-only.
+
+I found no demonstrated direct leaf-symlink overwrite against those two files in the intended sandbox configuration.
+
+Residual hardening should include trusted parent-directory ownership, descriptor-relative opening, regular-file validation, restrictive permissions, and refusal of unexpected hard links or special files.
+
+These are defense-in-depth improvements under the documented mount boundary.
+
+### Zombie handling assessment
+
+The implementation correctly excludes zombie processes when checking live descendants and uses `proc.poll()` to reap its immediate child during teardown.
+
+That behavior should be retained.
+
+A zombie alone is not evidence of a surviving executable worker. Conversely, finding no visible process is insufficient evidence that a separately managed container has terminated.
+
+### Real protocol qualification
+
+`docs/ai/prime-worker-adapter.md`:87–95 explicitly records that the Prime event names and startup fields are assumed.
+
+The fake harness implements those same assumptions.
+
+The existing conformance tests therefore demonstrate consistency between the adapter and its fixture. They do not independently qualify the real Prime RPC protocol.
+
+Real Claude and Prime protocol captures remain necessary before declaring the profiles qualified.
+
+---
+
+# 7. Existing test coverage and gaps
+
+The existing suite provides useful positive coverage.
+
+| Existing coverage | Location |
+|---|---|
+| Shared adapter success and usage | T:282–301 |
+| Event-file symlink refusal | T:303–325 |
+| Handshake mismatches | T:327–336 |
+| Subscription source mismatch | T:338–343 |
+| Marked escaped descendants | T:345–355 |
+| Rate limits and children | T:357–372 |
+| Prime self-refinement argument | T:374–376 |
+| Subscription approval boundary | T:468–502 |
+| Resume and rerouting | T:551–592 |
+| Child and wall limits | T:602–611 |
+| Cancellation and lease recovery | T:613–646 |
+| Failed sandbox stop on successful completion | T:758–763 |
+| Handshake cleanup | T:765–778 |
+| Usage thresholds | T:827–833 |
+| Controller and worker kill drills | T:848–907 |
+
+However, `fake_harness.py`:34–77 always produces a structurally valid startup object for its ordinary scenarios. Its hang scenario at F:152–157 also retains the inherited run marker.
+
+These fixtures do not cover many of the failure modes identified in this review.
+
+## Required adversarial regression matrix
+
+| Test | Expected result |
+|---|---|
+| Oversized unterminated stdout | Bounded memory and controlled failure |
+| Continuous valid event flood | Responsive cancellation and bounded queue |
+| Invalid UTF-8 | Prompt protocol failure and verified cleanup |
+| Excessive JSON nesting | Controlled rejection |
+| Closed stdout with live worker | No unlimited wait |
+| Blocked stdin during startup | Bounded handshake failure |
+| Broken opening pipe | No worker or descriptor leak |
+| Raw artifact write failure | Terminal failure |
+| Reader shutdown race | No uncaught thread exception |
+| Failed cancellation teardown | Ownership retained and cleanup pending |
+| Failed timeout teardown | No replacement worker |
+| Stale PID or PGID | No unrelated signal |
+| Malformed process names | Reliable orphan scanning |
+| Concurrent controller launch | Exactly one authorized attempt |
+| Controller death before launch persistence | No duplicate session |
+| Lease expiry during handshake | Stale owner cannot continue |
+| Missing credential source | Fail closed |
+| Unknown credential class | Refused before launch |
+| Missing or malformed Prime children | Handshake rejected |
+| Invalid nested message types | Controlled failure |
+| Negative and Boolean counters | Rejected |
+| Non-finite monetary values | Rejected |
+| Interleaved actor message IDs | Correct accounting |
+| Duplicate child creation | Rejected |
+| Limit followed by success | `BUDGET_EXHAUSTED` |
+| Error followed by success | `WORKER_FAILED` |
+| Child-scoped completion | Root remains active |
+| Credential canaries in every persistence field | No disclosure |
+| Resume with unverified persistent state | Refused |
+| Repeated recovery attempts | Cumulative budget remains enforced |
+
+The tests should include explicit assertions for surviving processes, container membership, reader termination, descriptor ownership, final state, lease ownership, usage accuracy, and redacted persistence.
+
+---
+
+# 8. Verification performed
+
+I loaded the reviewed adapter, contract, gateway, and redaction modules directly from Git objects into an isolated Python process. Selected controller methods were executed from the same commit with database and process dependencies mocked where appropriate.
+
+The following probes produced concrete evidence.
+
+| Probe | Result |
+|---|---|
+| Invalid UTF-8 from actual child process | Reader exception and empty queue |
+| Actual child closing stdout before exit | `wait=0` blocked for 303 ms |
+| 4,096 queued messages | Entire queue consumed in one drain |
+| Simulated raw flush failure | Reader exited without terminal notification |
+| Simulated concurrent raw closure | `AttributeError` |
+| Simulated broken opening pipe | Cleanup skipped |
+| Failed sandbox and process teardown | Controller requested `CANCELLED` |
+| Empty process discovery | Group signal still attempted |
+| Parentheses and newline in process name | Parsed correctly |
+| Non-UTF-8 process name | Skipped or scanner exception |
+| Negative and Boolean usage | Accepted |
+| Non-finite costs | Invalid comparison or incorrect accounting |
+| Invalid child depth | Accepted or uncaught exception |
+| Cross-actor message IDs | Usage suppressed |
+| Contradictory terminal events | Failure overwritten |
+| Child-scoped Prime completion | Root marked finished |
+| Credential canary in JSON key | Preserved in raw artifact |
+| Credential canary in actor reference | Preserved in normalized actor |
+| Standard launcher command | Correct credential placement |
+| Alternative launcher shapes | Credential insertion missed or misplaced |
+
+### Verification limitations
+
+The following were not performed:
+
+- Full Django/PostgreSQL integration suite.
+- Real Claude Code or Prime Agent execution.
+- Worker VM Docker/gVisor kill drills.
+- Live credential-isolation testing.
+- Large-scale memory exhaustion or destructive stress testing.
+- Repository documentation regeneration or commits.
+
+Resource-exhaustion findings were established through bounded probes and inspection of the unbounded allocation paths.
+
+---
+
+# 9. Recommended repair order
+
+| Priority | Repairs |
+|---|---|
+| 1 | B01–B03. Establish exclusive worker ownership and verified teardown |
+| 2 | B04–B06. Bound pipe operations, event ingestion, and reader lifecycle |
+| 3 | B07–B08, M03–M05. Enforce terminal-state integrity and cumulative usage |
+| 4 | B09–B10, M01–M02, M06. Repair credential handling, redaction, handshake, and resume isolation |
+| 5 | Add the adversarial regression matrix and repeat independent review |
+| 6 | Perform authorized Worker VM qualification and the real low-risk controller run |
+
+No new third-party runtime dependency is inherently necessary for most of these repairs. Python's standard library, Linux process APIs, the existing container boundary, and the current database-backed controller provide the relevant foundations.
+
+---
+
+# 10. Definition of Done disposition
+
+| Requirement | Review disposition |
+|---|---|
+| Independent inspection of `devctl/adapters.py` | **Performed** |
+| Independent inspection against R0-012 head | **Performed** |
+| Process-control security approval | **Withheld** |
+| Independent review committed under evidence | Pending — read-only workspace |
+| Cancellation and timeout reliably terminate all activity | **Failed** |
+| Handshake fails closed on malformed evidence | **Failed** |
+| Resource consumption remains bounded | **Failed** |
+| Required usage accounting remains trustworthy | **Failed** |
+| Credential redaction and isolation | **Failed** |
+| Real low-risk end-to-end run | Outstanding |
+
+**Final verdict: `REQUEST_CHANGES`.**
+
+The existing implementation contains meaningful isolation improvements, including separate process sessions, controller-owned settings, leaf-symlink protection, independent verification, and explicit container teardown. The remaining defects affect the controller's ability to enforce its own security and resource boundaries.
+
+Recording this review establishes that independent inspection occurred. It does not constitute approval of the process-control implementation or completion of the remaining R0-011 release requirements.
+
+
+---
+
 # FILE: `evidence/R0/R0-011/report.md`
 
 # Implementation Report — R0-011 Development Controller and Worker Adapters
@@ -11984,6 +13600,190 @@ Not measured for the session. All tests use the fake harness and spend nothing.
 
 ## Docs updated
 `docs/adrs/ADR-0040-in-repo-development-controller.md`, `docs/operations/development-controller.md`, `docs/ai/openhands-prime-development-factory.md`, `docs/ai/prime-worker-adapter.md`, `docs/ai/openhands-controller-start.md`, `docs/DECISION_REGISTER.md`, `docs/security/audit-ledger.md`, `docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`, `CHANGELOG.md`, handoff files.
+
+
+---
+
+# FILE: `evidence/R0/R0-012/independent-review.md`
+
+# Independent Security Reviews — R0-012 Autonomous Development Sandbox and Supply-Chain Controls
+
+Date: 2026-12-22. Branch: `feat/R0-012-dev-sandbox-supply-chain`.
+
+Two separate read-only adversarial reviews were run from independent model families against the complete R0-012 diff (Python control plane, supply-chain gate, CI protected-paths, host sandbox stack, and Proposed ADRs 0041–0044), followed by post-repair re-reviews after every code and policy fix.
+
+## Reviewers
+
+| Pass | Reviewer / Harness | Model & Effort | Scope | Outcome |
+|---|---|---|---|---|
+| Round 1A | Codex CLI (`0.179.0`, `-s read-only`) | `gpt-6.3-astra` (high) | `devctl/`, `tools/supply_chain_check.py`, `tools/ci_run.py`, `.github/protected-paths`, ADRs 0041–0044 | `REQUEST_CHANGES` (7 blockers, 13 majors, 4 minors, 2 notes) |
+| Round 1B | Claude Code CLI (`2.1.353`, `--permission-mode plan`, read-only tools) | `claude-opus-5-6` (high) | `infra/devsandbox/*` (`run-sandbox`, `proxy.py`, `verify-inside.py`, `sandbox.nft`, systemd unit, `Dockerfile`, `install.sh`, `revoke-login.sh`, profile) | `REQUEST_CHANGES` (5 blockers, 9 majors, 7 minors, 4 notes) |
+| Round 2A | Codex CLI (`-s read-only`) | `gpt-6.3-astra` (high) | Post-repair re-review of Python control plane, supply-chain gate, lease lifecycle, docs | `REQUEST_CHANGES` (5 remaining code/policy items) |
+| Round 2B | Claude Code CLI (read-only tools) | `claude-opus-5-6` (high) | Post-repair re-review of host/container stack and cross-UID/sudo lifecycle | `REQUEST_CHANGES` (`N1–N6`, `B2`, `B3`, `M6`) |
+| Round 3 | Claude Code CLI (read-only tools) | `claude-opus-5-6` (medium) | Targeted verification of `N1–N6`, `B2`, `B3`, `M6`, Docker `>= 25.0.5` | Confirmed `N1`, `N2`, `N4`, `N5`, `N6`, `B2`, `B3`, `M6` **CLOSED**; caught 2 remaining `N3` root-`sudo` timeout/handshake paths (both fixed immediately after with regression tests) |
+
+## Code and Policy Findings Closed
+
+### Host, container, and network isolation (`infra/devsandbox/`)
+- **B1 (Gate home & sweep roots):** `verify-inside.py` sweeps `/workspace`, `/session`, and `HOME`, and adds `gate_home_isolated` confirming `/home/presence-gate` is unreadable from `presence-worker`.
+- **B2 & N1 (Cross-UID access, host `.git`, symlink-safe permission repair):** `run-sandbox` mounts worktree `.git` read-only and repairs permissions via `os.fwalk(..., follow_symlinks=False)` + `os.open(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=...)` + `os.fstat` + `os.fchmod` (stripping setuid/setgid on files and ignoring symlinks, closing the `presence-devctl → root` TOCTOU escalation `N1`). `run-sandbox stop` runs `repair_run_permissions` after containers stop so worker/gate-created files are scrubbable and removable by `presence-devctl`. Top-level `.git` only is skipped so nested worker `.git` directories cannot block cleanup. Regression test: `test_prepare_shared_tree_does_not_follow_symlinks_and_repairs_permissions`.
+- **B3 (Writable `HOME` & Claude resume under gVisor):** `run-sandbox` mounts uid/gid-owned `tmpfs` for worker/gate/verify `HOME` (`uid=21001/21002,gid=21000,mode=0700`) and bind-mounts persistent `<base>/claude-state` (`os.lchown` to `21001:21000`) to `/home/presence-worker/.claude:rw` before overlaying `.credentials.json:ro`, keeping `~/.claude` writable under gVisor and preserving `--resume` state across attempts.
+- **B4 & N4 (API proxy network split & `NO_PROXY`):** Split into two `--internal` `enable_icc=false` Docker bridges: `presence-sandbox` (`br-presence`, `10.88.0.0/24`, `:3128` only) for subscription workers, subscription `verify`, and gates; `presence-sandbox-api` (`br-presence-api`, `10.88.1.0/24`, `:3128` + `:3129`) for API workers. `run-sandbox` sets `NO_PROXY=localhost,127.0.0.1,10.88.1.1` (plus lowercase proxy env vars) on API runs so clients connect directly to `:3129`.
+- **B5 & N5 (Firewall reload & gateway probes):** `presence-devsandbox-proxy.service` reloads `sandbox.nft` via `ExecStartPre=+/usr/sbin/nft -f ...`; `run-sandbox` checks `nft list table inet presence_sandbox` contains `chain input`, `chain forward`, and `drop` before launching any container; `verify-inside.py` probes Data VM (`10.77.10.30:5432`), Core VM (`10.77.10.20:8000`), Proxmox bridge (`10.77.20.1:22`), both sandbox gateways (`10.88.0.1:22`, `10.88.1.1:22`), inference ports (`8080`, `8188`), and `api_proxy_blocked` (`10.88.1.1:3129` on subscription runs), and requires HTTP `403` on `egress_denied:example.com`.
+- **N6 & M7 (Per-run proxy attribution, lease auth & cap):** `run-sandbox` allocates static container IPs under `fcntl.flock` (querying Docker inside the lock, 120s startup grace window, `0o022` dir permission check), writes `/run/presence-proxy/leases/<ip>.json`, and removes leases in `stop`. `install.sh` installs `/etc/tmpfiles.d/presence-devsandbox.conf` and requires Docker Engine `>= 25.0.5` (`CVE-2024-29018`, accepting `+` distro suffixes). `proxy.py` logs `run_id` on every decision, authorizes only `credential_class == "api"` leases on `:3129` (`verify` gets a non-API lease), and enforces a per-run request cap (`429 proxy_request_limit`).
+- **Dockerfile & `revoke-login.sh`:** `Dockerfile` pins `debian:trixie-slim@sha256:...`, SHA-256 checks `uv`, `pnpm`, and `Node 26.13.1`, bakes `Python 3.15.2`, copies `sandbox.py` and `verify-inside.py`, and ends as non-root `presence-worker`. `revoke-login.sh` prints the remote revocation step first, stops all containers (including created/exited via `docker ps --all`), and deletes the login file as `presence-worker` with symlink refusal.
+
+### Development controller and adapters (`apps/core/presence_core/devctl/`)
+- **N2 (Controller files outside worker-writable `/session`):** `events.jsonl` and `controller-settings.json` moved to `<base>/` (never mounted writable into the container) and opened with `os.O_NOFOLLOW` (before spawning the worker process); `run-sandbox` maps `--settings` exclusively to `/etc/presence/controller-settings.json:ro`. Regression test: `test_events_log_refuses_planted_symlink_and_kill_tolerates_permission_error`.
+- **N3 & B6 (Root-owned `sudo` child kill, gate/verify timeouts, handshake stop):** `_stop_sandbox(run)` runs before `stop_tree()` / `kill_run_processes()` in `_finish_worker`, `recover_orphaned_run`, `cancel_run`, and `HandshakeError`. `kill_run_processes` catches `PermissionError` and tracks `proc.poll() is None`. `_run_interruptible` replaces `subprocess.run(..., timeout=...)` in `_run_gates` and `verify_sandbox`, calling `_stop_sandbox(run)` before reaping so a root-owned `sudo` child never hangs or raises uncaught `PermissionError`. A failed stop on `VERIFYING` or `HandshakeError` moves the run to `State.ORPHANED` (`tree_survived`) instead of `VERIFYING` / `WORKER_FAILED`. Regression tests: `test_failed_sandbox_stop_moves_run_to_orphaned_not_verifying`, `test_handshake_failure_stops_sandbox_and_marks_orphaned_if_stop_fails`, `test_gate_timeout_stops_sandbox_even_when_kill_raises_permission_error`.
+- **B2 (`git` host-execution hardening) & M2 (Path quoting/renames):** `devctl/git.py` applies `SAFE_GIT_FLAGS` (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `core.sshCommand=false`, `filter.lfs.process=false`) on every `git` call and uses `-z --no-renames` for path extraction.
+- **M3 (Strict `verify_sandbox` contract):** `controller.verify_sandbox` verifies `ok is True`, exact `credential_class` match, presence of all mandatory checks (`credential_sweep`, `gate_home_isolated`, `read_only_root`, `no_runtime_sockets`, `not_root`, `proxy_configured`, `egress_denied:example.com`, plus `api_proxy_blocked` on subscription runs), and `ok is True` on every check.
+- **M6 (Fail-closed artifact scrubbing & diff redaction):** `write_provenance` redacts `changes.diff` before writing and scrubs both `session/` and `claude-state/`. `sandbox.scrub_artifacts` removes unreadable/binary files and raises `SandboxError` if removal fails (regression test: `test_scrub_fails_closed_when_unreadable_artifact_cannot_be_removed`).
+- **B7 (Cumulative limits & retention):** `_over_limit` sums prior `UsageRecord` rows across resumes; `artifact_retention_days` loads from the sandbox profile; `cleanup_orphans` tracks and reports `errors`.
+
+### Supply-chain gate and CI (`tools/`, `.github/`)
+- **M2 & protected paths:** `tools/ci_run.py` reads protected patterns from `git show <base>:.github/protected-paths` and diffs with `-z --no-renames`. `.github/protected-paths` covers `GNUmakefile`, `makefile`, `Makefile`, `.dockerignore`, `.githooks/*`, `infra/devsandbox/*`, `infra/tests/*`, `tools/supply_chain_check.py`, `tools/tests/*`, `apps/core/presence_core/devctl/*`, and package-manager config files (`.npmrc`, `pnpm-workspace.yaml`, `.pnpmfile.cjs`, `uv.toml`).
+- **M4, M5 & M9 (`tools/supply_chain_check.py`, `tools/gate_selftest.sh`):** Order-independent SPDX `OR`/`AND` parsing; conflicting classifier refusal; numeric Python directory sorting; pinned `node@runtime:26.13.1` review; full base64 byte-length SRI integrity validation (`sha256`/`sha384`/`sha512`); spaced `.npmrc` and `pnpm-workspace.yaml` checks; `COPY --from=`, `# syntax=`, `${VAR:-default}`, and fail-closed unresolved `${VAR}` image checks; Docker-free workspace secret scan; clean baselines and specific failure-reason assertions for `uv audit`, `scan-staged`, and `supply-chain` in `gate_selftest.sh`; Python 3.12 AST compatibility verified by `test_standalone_scripts_parse_on_python_3_12`.
+
+## Remaining Open Items (Worker VM Hardware, Deferred Scope, and Owner Decisions)
+
+These items cannot be closed on a dev workstation without the Worker VM (`VM 140`) or owner architectural sign-off; all are documented in [report.md](report.md):
+1. **Owner ADR decisions (`Status: Proposed`):** Accept, amend, or reject `ADR-0041` through `ADR-0044` (notably `ADR-0043` shell-read residual risk on the subscription login vs R0-012 rev 3 wording, and `ADR-0042` request-cap vs full USD metering at the proxy).
+2. **Worker VM live evidence (required before R0-010 exit audit):** Real `docker build` with verified SHA-256 digests, `install.sh`, `run-sandbox verify` in both `subscription` and `api` modes (confirming gVisor isolation, reboot firewall persistence, gateway timeout drops, and real harness API/subscription handshake behavior), live harness-login revoke/re-issue drill (`revoke-login.sh`), live container kill-drill under real `sudo`, and measured build/startup overhead.
+3. **Deferred hardening follow-ups (documented in `report.md`):** Host-level 20 GB disk quota enforcement on bind-mounted worktrees (beyond `tmpfs` sizes) and fresh verification-worktree `node_modules`/`.venv` provisioning inside the Docker-less gate container on the Worker VM. *(Note: proxy request-cap persistence across restarts via `--state-dir` / `StateDirectory=presence-proxy` and the independent base-commit protected-path check step in `.github/workflows/ci.yml` were closed in the follow-up hardening commit on PR #14.)*
+
+
+---
+
+# FILE: `evidence/R0/R0-012/report.md`
+
+# Implementation Report — R0-012 Autonomous Development Sandbox and Supply-Chain Controls
+
+Written 2026-12-22. Spec: [R0-012](../../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3 (its "ADR-0030 amendments" section overrides older text). Decisions: ADR-0026, ADR-0027, ADR-0030, ADR-0033 §3, ADR-0040 (Proposed), and new Proposed ADRs [ADR-0041](../../../docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md) through [ADR-0044](../../../docs/adrs/ADR-0044-in-house-egress-proxy.md).
+
+- Starting commit: `5993246` (from PR #10 / R0-011), continued from WIP commit `0ccd745` merged with Django `6.1.4` security patch `b942b38` (PR #13) at `f3be9b1`.
+- Resulting commit: head of branch `feat/R0-012-dev-sandbox-supply-chain`. It contains this report, so it cannot name its own hash.
+- Execution profile: operator-supervised multi-model development session on the local CachyOS workstation (single working folder, no sibling worktrees). Host/network install scripts were written and offline-tested only; nothing was applied to the workstation or Worker VM.
+- Harness: Antigravity (orchestration, integration, CI, final repairs), Claude Code CLI `2.1.353` (host sandbox stack & independent security reviews), Codex CLI `0.179.0` (proxy implementation & independent security reviews).
+- Model: Gemini Neon (XHigh) + Claude Opus 5.6 (`claude-opus-5-6`, high/medium) + Codex `gpt-6.3-astra` (high).
+- Reasoning: high / XHigh across implementation and adversarial reviews; medium for final targeted verification.
+- Task/spec hash: sha256 `49095656edc41e880167ef553cbbf804d1a67fd3e3ed65110610bfd28be7199a` of `specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md`.
+- Changed files: see `git diff --stat main..feat/R0-012-dev-sandbox-supply-chain`.
+  - New:
+    - `tools/supply_chain_check.py`, `tools/tests/test_supply_chain.py`, `.dockerignore`;
+    - `infra/devsandbox/`: `run-sandbox`, `proxy.py`, `verify-inside.py`, `sandbox.nft`, `presence-devsandbox-proxy.service`, `Dockerfile`, `install.sh`, `revoke-login.sh`, `license-reviews.json`, `profiles/dev-worker.v1.json`, `gate-policies/r0-default.v1.json`, `gate-policies/r0-default.v2.json`;
+    - `infra/tests/test_devsandbox.py`;
+    - `apps/core/presence_core/devctl/sandbox.py`;
+    - `contracts/schemas/`: `sandbox-profile.schema.json`, `gate-policy.schema.json`, `run-provenance.schema.json`;
+    - `docs/adrs/ADR-0041` through `ADR-0044`, `docs/runbooks/dev-sandbox.md`;
+    - `evidence/R0/R0-012/report.md`, `evidence/R0/R0-012/independent-review.md`.
+  - Changed:
+    - `Makefile`, `tools/ci_run.py`, `tools/gate_selftest.sh`, `.github/protected-paths`, `pyproject.toml`, `uv.lock` (merged `django==6.1.4` from PR #13);
+    - `apps/core/presence_core/settings.py`, `apps/core/presence_core/devctl/{adapters.py,contracts.py,controller.py,fake_harness.py,git.py,tests.py}`, `apps/core/presence_core/management/commands/devctl.py`;
+    - `contracts/schemas/development-run.schema.json`, `contracts/tests/test_schemas.py`;
+    - `CHANGELOG.md`, `docs/ai/code-provenance-and-dependencies.md`, `docs/operations/development-controller.md`, `docs/security/autonomous-development-security.md`, `docs/handoff/STATUS.md`, `docs/handoff/log/2026-12-22-r0-012-complete.md`, compiled docs (`docs/INDEX.md`, `docs/MASTER_SPEC.md`, `docs/COMPLETE_CONTEXT_EXPORT.md`).
+- Dependencies: none added for R0-012. All new host, proxy, launcher, verification, and supply-chain tools use the Python 3.12+ standard library only (`ast.parse(..., feature_version=(3, 12))` verified by unit test). Prerequisite security patch PR #13 (`b942b38`) bumped `django` `6.1.3 → 6.1.4` (`make audit` reports 0 vulnerabilities).
+- Migrations: none.
+- Rollback: revert the PR branch. No database schema changes were added and no Worker VM host state is changed until the operator runs `infra/devsandbox/install.sh`.
+
+## What was built
+
+- **Versioned contracts and policies** (started in `0ccd745`, completed here):
+  - `infra/devsandbox/profiles/dev-worker.v1.json` (gVisor `runsc`, read-only root, non-root `presence-worker`/`presence-gate`, no Docker socket, explicit egress allow-list including Anthropic, DeepSeek, and Google/Gemini hosts, resource limits, 90-day retention).
+  - `infra/devsandbox/gate-policies/r0-default.v1.json` and `r0-default.v2.json` (adds `make supply-chain` and `python3 tools/supply_chain_check.py`).
+  - Schemas `sandbox-profile.schema.json`, `gate-policy.schema.json`, `run-provenance.schema.json`, and updated `development-run.schema.json`.
+- **Supply-chain gate (`tools/supply_chain_check.py`):**
+  - Enforces official PyPI/npm registries, SHA-256 hashes in `uv.lock`, full base64 byte-length SRI hashes (`sha256`/`sha384`/`sha512`) in `pnpm-lock.yaml`, `.venv` reconciliation against `uv.lock`, `.npmrc` and `pnpm-workspace.yaml` policy checks, ADR-0033 license policy with order-independent SPDX parsing and protected `infra/devsandbox/license-reviews.json`, npm install-script refusal, `@sha256:` image pinning across Compose/Dockerfiles/Makefile/workflows (including `COPY --from=`, `# syntax=`, `${VAR:-default}`, and fail-closed unresolved `${VAR}`), and a Docker-free workspace secret scan.
+  - Wired into `Makefile` (`make supply-chain`), `tools/ci_run.py` (`supply-chain` stage), and `tools/gate_selftest.sh` (clean baselines + seeded GPL-3.0-only, vulnerable Django 4.2.0, and credential rejections).
+  - Hardened `.github/protected-paths` (including `GNUmakefile`, `makefile`, `infra/devsandbox/*`, `tools/supply_chain_check.py`, `apps/core/presence_core/devctl/*`, and package-manager configs) and fixed `tools/ci_run.py` to diff with `-z --no-renames` against patterns read from the base commit.
+- **Host sandbox stack (`infra/devsandbox/`):**
+  - `run-sandbox`: root-owned (`0755`) launcher invoked exclusively via `sudo` by `presence-devctl`; fail-closed UUID/cwd/profile/firewall validation; symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` cross-UID permission repair before launch and after `stop`; persistent `claude-state` mount + uid/gid-owned tmpfs `HOME`; read-only `.git` and `/etc/presence/controller-settings.json` mounts; locked static IP + `/run/presence-proxy/leases/<ip>.json` allocation and cleanup; separate bridges (`presence-sandbox` vs `presence-sandbox-api`) and `NO_PROXY=localhost,127.0.0.1,10.88.1.1` on API runs.
+  - `proxy.py`: stdlib dual-listener service (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list with DNS-rebinding/private-CIDR IP pinning, and `10.88.1.1:3129` key-injecting reverse proxy for Anthropic, DeepSeek, and Google/Gemini reading keys per request from `/etc/presence/proxy/keys/`), per-IP lease authorization, per-run request cap (`429`), request-smuggling refusal, Google query-param stripping, structured JSON logs with `run_id` and zero secret leakage.
+  - `verify-inside.py`: in-container verification checking credential sweep, `gate_home_isolated`, read-only root, runtime sockets, non-root UID, private/Data/Core/gateway/inference unreachability, `api_proxy_blocked` on subscription runs, HTTP `403` on denied egress, and HTTP `200` on allowed egress.
+  - `sandbox.nft`, `presence-devsandbox-proxy.service` (`ExecStartPre=+/usr/sbin/nft -f ...`, strict systemd hardening), digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5`, `runsc`, 4 UIDs `21000..21003`, two `--internal` `enable_icc=false` networks, `tmpfiles.d`, `visudo -cf`), and `revoke-login.sh`.
+- **Controller & adapter hardening (`apps/core/presence_core/devctl/`):**
+  - Mandatory pre-launch `verify_sandbox` enforcing JSON contract, `credential_class`, and all required checks; `SAFE_GIT_FLAGS` and `-z --no-renames` in `git.py`; `events.jsonl` and `controller-settings.json` moved outside worker-writable `session/` with `O_NOFOLLOW`; `_stop_sandbox` ordered before `stop_tree`/`kill_run_processes` and wired into `HandshakeError` and `_run_interruptible` gate/verify timeouts (tolerating `PermissionError` on root-owned `sudo` children); fail-closed `scrub_artifacts` + redacted `changes.diff` + `claude-state` scrubbing; cumulative `_over_limit` across resumes; `cleanup_orphans` / `manage.py devctl cleanup`.
+
+## Tests
+
+All tests and deterministic gates ran locally on the final working tree on 2026-12-22:
+
+| Stage / Command | Result |
+|---|---|
+| `static` (`ruff format --check`, `biome format`, `ruff check`, `biome lint`, `mypy` on 84 files, `tsc --noEmit`) | passed (0 issues) |
+| `unit` (105 core unit tests, 3 schema tests, 17 supply-chain tests, 36 devsandbox tests including live loopback proxy/launcher/lease/persistence/symlink/py312 tests, web tests) | passed |
+| `integration` (108 Django/PostgreSQL/RLS/devctl integration tests including kill drills, handshake/gate-timeout sudo tests + 9 Temporal worker integration tests) | passed |
+| `security` (`uv audit` 0 vulns, `pnpm audit` 0 vulns, `gitleaks` 0 leaks) | passed |
+| `supply-chain` (`make supply-chain`: python=35/lock=36, npm=32/lock=109, images=6, secrets_scanned=466, reviews_used=5, violations=0) | passed |
+| `protected-paths` (`tools/ci_run.py protected-paths` + `.github/workflows/ci.yml` base-commit step) | passed locally; verified fail-closed on GitHub Actions run `51090070606` (all 6 other stages passed on Ubuntu runner; protected-paths expanded to cover security test suites and PresenceBench verifier) |
+| `gate-selftest` (`tools/gate_selftest.sh`: all 12 seeded negative checks including `uv audit`, `scan-staged`, and GPL `supply-chain`) | passed |
+| `python3 tools/build_docs.py` | `links: ok` |
+
+## Security checks
+
+- Zero production or client secrets in code, tests, fixtures, or container environments (`gitleaks` + workspace scanner clean).
+- Zero API keys inside worker containers (`ADR-0042`); subscription login never mounted on API or gate containers (`ADR-0043`); `presence-devctl` has no `docker` group membership (`ADR-0041`).
+- Two independent read-only adversarial reviews (Codex `gpt-6.3-astra` high + Claude Code `claude-opus-5-6` high) plus post-repair re-reviews closed all code-level privilege-escalation, symlink, `sudo`-kill, timeout, firewall-check, lease-race, evidence-contract, and supply-chain findings. Full log: [independent-review.md](independent-review.md).
+
+## Acceptance criteria
+
+| Criterion (R0-012 rev 3 + ADR-0030 amendments) | Status | Notes |
+|---|---|---|
+| Versioned sandbox profile, gate policies, provenance schemas | **yes** | `dev-worker@1`, `r0-default@1/@2`, 4 JSON schemas tested |
+| Unsandboxed runs refused by default (`allow_unsandboxed=False`) | **yes** | `controller.verify_sandbox` + unit/integration tests |
+| Separate Unix users + root-only launcher (no `docker` group on controller) | **yes (code & offline tests)** | Proposed `ADR-0041`; operator applies `install.sh` on VM 140 |
+| Egress proxy allow-list, DNS-rebinding/SSRF checks, structured logging | **yes (code & loopback tests)** | Proposed `ADR-0044`; 35 tests in `test_devsandbox.py` |
+| API-key injection at host proxy; zero API keys in sandbox | **yes (code & loopback tests)** | Proposed `ADR-0042`; dual bridges + lease auth + request cap |
+| Subscription login isolation (`:ro`, never on API/gate, revoke script) | **partial — owner ADR decision** | `ADR-0043` records same-UID shell-read residual risk vs rev 3 wording; awaiting owner acceptance/amendment |
+| Pre-launch credential sweep + fail-closed session artifact scrubbing | **yes** | `devctl/sandbox.py`, `verify-inside.py`, regression tests |
+| Cumulative tool-call / token / wall-time / USD limits + kill drills | **yes (offline/fake harness)** | Live Worker VM container kill drill open |
+| Supply-chain gate (`uv.lock`, `pnpm-lock.yaml`, licenses, `@sha256:`, secrets) | **yes** | `make supply-chain`, CI stage, `gate_selftest.sh` GPL seed |
+| Per-run `provenance.json` + 90-day retention + `devctl cleanup` | **yes** | `write_provenance`, `cleanup_orphans`, `devctl.provenance_written` |
+| **DoD:** Live `runsc` `verify-inside.py` evidence on Worker VM | **open (Worker VM)** | Requires operator run on VM 140 (commands below) |
+| **DoD:** Live revoke/re-issue drill (`revoke-login.sh`) | **open (Worker VM)** | Requires operator run on VM 140 |
+| **DoD:** Live container kill drill + measured build/startup overhead | **open (Worker VM)** | Requires operator run on VM 140 |
+| **DoD:** Independent security review of sandbox & supply-chain code | **yes** | Codex `gpt-6.3-astra` + Claude Opus 5.6 ([independent-review.md](independent-review.md)) |
+
+## Operator Worker VM commands (run on VM 140 after reviewing PR & ADRs)
+
+Follow [docs/runbooks/dev-sandbox.md](../../../docs/runbooks/dev-sandbox.md) on the Worker VM (`VM 140`, Docker Engine `>= 25.0.5` + `runsc` + `nftables`):
+
+```bash
+# 1. Independently verify SHA-256 digests of uv 0.13.10, pnpm 12.23.0, and Node 26.13.1, then build:
+docker build -f infra/devsandbox/Dockerfile -t presence/dev-worker:v1 \
+  --build-arg UV_SHA256=<sha256> --build-arg PNPM_SHA256=<sha256> --build-arg NODE_SHA256=<sha256> .
+
+# 2. Install users, launcher, proxy, sudoers, tmpfiles.d, Docker networks, and nftables:
+sudo infra/devsandbox/install.sh
+
+# 3. Populate development-only API keys (0600, presence-proxy) and/or Claude login (0600, presence-worker), then verify:
+TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class api "$TEST_RUN_ID"
+
+# 4. Run the login revocation drill and save redacted evidence under evidence/R0/R0-012/:
+sudo infra/devsandbox/revoke-login.sh
+```
+
+## Reviewer
+
+Independent reviews by Codex (`gpt-6.3-astra`, high) and Claude Code (`claude-opus-5-6`, high/medium) on 2026-12-22; full history in [independent-review.md](independent-review.md). Draft PR awaits owner review, protected-path label (`owner-approved-protected-change`, applied only by the owner), and decisions on Proposed ADRs 0041–0044.
+
+## Cost/tokens/cache
+
+Not totaled across CLI sessions; all automated tests use the fake harness and loopback servers with zero live provider API spend.
+
+## Known limitations
+
+- **Worker VM hardware verification open:** gVisor `runsc` runtime, real `sudo` UID transitions, reboot `nftables` persistence, real Claude/Prime API-mode handshake behavior (`ANTHROPIC_BASE_URL` without a raw key in container env), live `revoke-login.sh`, and live container kill drills have not run on VM 140 yet.
+- **20 GB worktree disk quota:** `dev-worker.v1.json` declares `disk_gb: 20` and `run-sandbox` bounds all `tmpfs` mounts, but bind-mounted Git worktrees do not yet enforce a host XFS/ext4 project quota.
+- **Proxy dollar metering:** `proxy.py`'s per-run 500-request cap now persists across restarts via `--state-dir /var/lib/presence-proxy` (`StateDirectory=presence-proxy`), while provider-side USD metering (parsing response bodies) remains deferred to R1 per `ADR-0042` (cumulative USD tracking runs in `devctl/controller.py`).
+- **Fresh verification worktree dependencies in gate container:** `r0-default.v2.json` runs `make check` in a fresh detached worktree; on the Worker VM, either pre-warmed `.venv`/`node_modules` caches or a bootstrap step in the gate image/cache is needed before running `r0-default@2` inside the container.
+- **Pre-existing non-R0-012 observations:** `devctl/views.py` operator endpoints now authorize `Person.is_operator` from R0-004 even though older module docstrings still mention 403; `identity/audit.py` remains on its R0-004 shim.
+
+## Docs updated
+
+`docs/adrs/ADR-0041-separate-sandbox-users-and-root-launcher.md`, `docs/adrs/ADR-0042-egress-proxy-api-key-injection.md`, `docs/adrs/ADR-0043-harness-login-isolation-and-residual-risk.md`, `docs/adrs/ADR-0044-in-house-egress-proxy.md`, `docs/runbooks/dev-sandbox.md`, `docs/operations/development-controller.md`, `docs/security/autonomous-development-security.md`, `docs/ai/code-provenance-and-dependencies.md`, `CHANGELOG.md`, `docs/handoff/STATUS.md`, `docs/handoff/log/2026-12-22-r0-012-complete.md`, `docs/INDEX.md`, `docs/MASTER_SPEC.md`, `docs/COMPLETE_CONTEXT_EXPORT.md`.
 
 
 ---

@@ -1,5 +1,47 @@
 # Changelog
 
+## 2026-12-23 — R0-011/R0-012 third review round on PR #14
+
+- Recovery checks and renews its lease right before a teardown and stops only the launch attempt it claimed, so a controller that was paused cannot stop a replacement.
+- A run is refused with `task_teardown_pending` while another run of the same task may still have a worker. Launches stored by `93bfa67` without a mark of how they ended count as outstanding, with unknown spending if no usage was stored.
+- Each verification runs in a worktree of its own (`verify-<uuid>`), and the lease is checked before the worktree is made, before the gates and before the candidate commit. `run-sandbox gate` accepts that directory: **reinstall the launcher together with the controller.**
+- Usage records without a credential class take the run's, if the harness is still the same. A repeated Prime `child_end` no longer raises the number of children alive at once.
+- Limits: `wall_seconds` is 1 second to 365 days, counts are at most 10^8, and a sandbox profile must write out every limit.
+- `observability`: `pwd` is a secret name; an unquoted value is redacted up to the next `name=`, quote, closing bracket or line end; escaped quotes inside escaped JSON stay in the value; an object whose `str()` fails cannot make `logging` print raw arguments.
+
+## 2026-12-23 — R0-011/R0-012 second review round on PR #14
+
+- Ownership: a spawn, a finished worker and a gate result are recorded only while the controller holds the live lease and the row names its launch attempt. Containers are named and labelled by attempt (`run-sandbox … --attempt`), so a controller that lost its lease stops only its own. A dead controller's verification is taken over on the same host.
+- An unconfirmed worker on another host keeps `teardown_pending`, still counts towards the two-worker cap, and blocks a relaunch until its own host confirms the teardown.
+- Harness and credential class are checked as a pair everywhere, `run-sandbox` included: Prime Agent runs on `API` profiles only (`harness_credential_mismatch`). Claude Code's `apiKeySource` is matched against an exact list. `--credential-class` may be given once.
+- Accounting: a crash before the first usage checkpoint makes the run's spending unknown instead of zero (`limit:usage_unknown`); a metric that one model call left out is grade X; `limit:children` counts children alive at once; limits are validated strictly (`invalid_limits`).
+- Control directories (`.claude`, `.prime`, `.codex`) are protected as entries, so a link in their place is caught. Git failures end the run with `git_inspection_failed`. Gate policy failures are `unknown_gate_policy` or `gate_policy_revision_mismatch` (was `gate_policy_revision_changed`).
+- Sessions stored before this branch are kept once, audited, with unexpected files quarantined.
+- `observability`: redaction covers more secret names, `(key, value)` pairs and messages that fail to format, without backtracking.
+
+## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
+
+- Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.
+- Credential classes are parsed, never defaulted: `run-sandbox worker` and `verify` now require `--credential-class`. `PRESENCE_DEVCTL` has a `sandbox_launcher` entry and `harness_commands` names only the harness. Model, reasoning, session and tool values are validated before they reach an argument list.
+- Cumulative run budgets (cost, tokens, model calls, tool calls, wall time, retries) are inclusive (`>=`), count startup time and survive a controller crash; a resume gets the remaining budget. Structural child caps (`children`, `child_depth`) remain exclusive (`>`) so ADR-0033's default of 2 direct children at depth 1 works.
+- Protected files are checked on disk, ignored ones included, and `claude-state` keeps only session data and is cleared when a run is rerouted to another harness or credential class.
+
+## 2026-12-23 — R0-011 process control on PR #14
+
+- Fixed worker teardown and cancellation retries, final event delivery, usage grades and redaction. Added subprocess and timing regressions.
+
+## 2026-12-22 — R0-012 autonomous development sandbox and supply-chain controls
+
+- Versioned sandbox profile (`infra/devsandbox/profiles/dev-worker.v1.json`), gate policies (`r0-default.v1.json`, `r0-default.v2.json`), and contract schemas (`sandbox-profile`, `gate-policy`, `run-provenance`); `development-run.schema.json` references provenance and pinned profile/policy revisions.
+- `presence_core.devctl`: mandatory pre-launch sandbox verification (`verify_sandbox`, `devctl/sandbox.py` credential sweep and session artifact scrubbing), tool-call and USD cost limits re-checked at `VERIFYING`, pinned gate-policy revisions, `foreign_licence_notice` deterministic review check, per-run `provenance.json` + `devctl.provenance_written` audit event, `cleanup_orphans` / `manage.py devctl cleanup`, sandboxed container handshake paths (`/workspace`, `/session`), and strict separation between `--credential-class subscription` and `--credential-class api`.
+- Supply-chain gate `tools/supply_chain_check.py` (`make supply-chain`, CI `supply-chain` stage, `gate_selftest.sh` GPL seed, protected `infra/devsandbox/license-reviews.json`): checks `uv.lock` and `pnpm-lock.yaml` registries/hashes, ADR-0033 license policy, npm install scripts, and `@sha256:` container image pinning.
+- Host sandbox stack under `infra/devsandbox/` with offline tests in `infra/tests/test_devsandbox.py`: root launcher `run-sandbox` (`worker`, `gate`, `verify`, `stop`, `list`, `--dry-run`, static IP/lease allocation, symlink-safe `fwalk`/`O_NOFOLLOW`/`fchmod` permission repair), in-container `verify-inside.py`, in-house dual-listener `proxy.py` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list and `10.88.1.1:3129` API-key reverse proxy on separate bridge `br-presence-api` for Anthropic, DeepSeek, and Google/Gemini), `sandbox.nft`, `presence-devsandbox-proxy.service`, digest-pinned `Dockerfile`, operator-only `install.sh` (Docker `>= 25.0.5` + `tmpfiles.d`) and `revoke-login.sh`.
+- Proposed ADRs `ADR-0041` to `ADR-0044`, runbook `docs/runbooks/dev-sandbox.md`, and PR #10 finding N2 documented in `docs/operations/development-controller.md`.
+
+## 2026-12-22 — Security patch: Django 6.1.4
+
+- Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.
+
 ## 2026-12-02 — R0-011 development controller
 
 - `presence_core.devctl`: in-repo deterministic development controller (ADR-0040; OpenHands not deployed). State machine with compare-and-set transitions, one lease per task with expiry and recovery, worktree per run, spec and start-commit pinning, dependency readiness, `Limits` enforcement, cancellation that kills the whole process tree.

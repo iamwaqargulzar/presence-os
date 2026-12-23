@@ -42,6 +42,7 @@ class Command(BaseCommand):
         r = sub.add_parser("run", help="step one run until it settles")
         r.add_argument("run", type=UUID)
         sub.add_parser("tick", help="step every unsettled run once; recover runs whose controller is gone")
+        sub.add_parser("cleanup", help="stop orphaned processes and sandboxes, remove stale worktrees (R0-012)")
         sub.add_parser("ready", help="list tasks whose dependencies are done")
         sh = sub.add_parser("show")
         sh.add_argument("run", type=UUID)
@@ -61,7 +62,7 @@ class Command(BaseCommand):
                 password = getpass.getpass("Owner database password (presence_migrator): ")
                 owner = {**connections.databases["default"], "USER": "presence_migrator", "PASSWORD": password}
                 connections.databases["migrator"] = owner
-        elif action in ("run", "tick") and "migrator" in settings.DATABASES:
+        elif action in ("run", "tick", "cleanup") and "migrator" in settings.DATABASES:
             raise CommandError("the controller must not hold the owner's database role; unset it for run and tick")
         config = dc.Config.from_settings()
         ctl = dc.Controller(config)
@@ -84,14 +85,19 @@ class Command(BaseCommand):
                 run = dc.requeue(options["run"], f"operator:{options['operator']}", options["profile"])
                 self.stdout.write(f"{run.id} {run.state}")
             elif action == "run":
-                self.stdout.write(ctl.run_until_settled(options["run"]))
+                # This process is the worker's supervisor, so it stays for as long as the run's own limits allow.
+                self.stdout.write(ctl.run_until_settled(options["run"], timeout=float("inf")))
             elif action == "tick":
                 live = [s for s in State if TRANSITIONS[s]]
                 for run_id in DevelopmentRun.objects.filter(state__in=live).values_list("id", flat=True):
                     self.stdout.write(f"{run_id} {ctl.step(run_id)}")
+            elif action == "cleanup":
+                self.stdout.write(json.dumps(ctl.cleanup_orphans()))
             elif action == "ready":
                 self.stdout.write("\n".join(ctl.ready_tasks()))
             elif action == "show":
                 self.stdout.write(json.dumps(dc.run_report(DevelopmentRun.objects.get(id=options["run"])), indent=2))
         except dc.Refused as e:
             raise CommandError(e.reason) from e
+        finally:
+            ctl.shutdown()  # never leave a worker without a driver

@@ -118,7 +118,8 @@
       "minimum": 1
     },
     "sandbox_profile_id": {
-      "type": "string"
+      "type": "string",
+      "description": "'<id>@<revision>' of infra/devsandbox/profiles (R0-012), or 'none-unsandboxed' for a run started without a sandbox."
     },
     "gate_policy": {
       "type": "object",
@@ -172,7 +173,42 @@
         "child_depth",
         "retries",
         "usd"
-      ]
+      ],
+      "properties": {
+        "model_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "children": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "child_depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wall_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "usd": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$"
+        }
+      },
+      "description": "Hard per-run limits (ADR-0033 section 3). tool_calls arrived with R0-012, so older runs may lack it."
     },
     "started_by": {
       "type": "string",
@@ -267,6 +303,13 @@
         },
         "additionalProperties": false
       }
+    },
+    "provenance_ref": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Path of the run's provenance record once it has finished (R0-012)."
     }
   },
   "additionalProperties": false,

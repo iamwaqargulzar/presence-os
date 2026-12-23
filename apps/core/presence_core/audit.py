@@ -69,7 +69,7 @@ def append_audit(event: AuditEvent, using: str = DEFAULT_DB_ALIAS) -> UUID:
     row: dict[str, Any] = {
         key: ids.get(key) if value is None and key != "tenant_id" else value for key, value in asdict(event).items()
     }
-    row, hits = redact(row)  # keys come back unchanged; strings and detail are redacted
+    row, hits = redact(row)  # redact strings, including keys in nested detail
     row["detail"] = Jsonb(row["detail"])
     if event.tenant_id is None:
         table = "audit.platform_event"

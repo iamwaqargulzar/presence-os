@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunProvenance",
+  "description": "Provenance record written once per finished development run to <work_root>/<run_id>/provenance.json (R0-012). Its sha256 is in the devctl.provenance_written audit event.",
+  "type": "object",
+  "required": ["run_id", "task_id", "spec_path", "spec_sha256", "start_commit", "authority_revision", "controller", "execution_profile_id", "profile_revision", "pins", "sandbox_profile_id", "gate_policy", "diff_sha256", "changed_files", "gates", "review", "redactions", "final_state", "state_reason", "candidate", "sandbox_evidence", "written_at", "retain_until"],
+  "properties": {
+    "run_id": {"type": "string", "format": "uuid"},
+    "task_id": {"type": "string"},
+    "spec_path": {"type": "string"},
+    "spec_sha256": {"type": "string"},
+    "start_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "authority_revision": {"type": "object"},
+    "controller": {"type": "object", "required": ["id", "version", "mode"]},
+    "execution_profile_id": {"type": "string"},
+    "profile_revision": {"type": "integer"},
+    "pins": {"type": "object"},
+    "sandbox_profile_id": {"type": "string"},
+    "gate_policy": {"type": "object", "required": ["id", "revision"]},
+    "diff_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+    "changed_files": {"type": "array", "items": {"type": "string"}},
+    "gates": {"type": "array"},
+    "review": {"type": ["object", "null"], "description": "The controller's deterministic review. Model and human review are on the candidate's pull request."},
+    "redactions": {"type": "object", "description": "Redaction hits per session artifact file."},
+    "final_state": {"type": "string"},
+    "state_reason": {"type": "string"},
+    "candidate": {"type": ["object", "null"]},
+    "sandbox_evidence": {"type": ["string", "null"], "description": "Path of the in-sandbox reachability and credential evidence kept for R0-010."},
+    "written_at": {"type": "string", "format": "date-time"},
+    "retain_until": {"type": "string", "format": "date-time"}
+  },
+  "additionalProperties": false
+}
