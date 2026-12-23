@@ -25,6 +25,16 @@ logger = logging.getLogger("presence.ai")
 SEED_FILE = Path(__file__).with_name("registry_seed.json")
 APPLIED_BY = "service:migrate"
 NEW_PROFILE_STATUSES = {Status.DISCOVERED, Status.CANDIDATE}
+IMMUTABLE_FIELDS = {
+    "models": frozenset({"provider", "provider_model_id", "version", "locality"}),
+    "harnesses": frozenset({"version"}),
+    "profiles": frozenset({"model_id", "harness_id", "credential_class", "reasoning", "context_strategy", "adapter"}),
+}
+STATUS_TARGETS = {
+    "profiles": ("ai.profile_status", "execution_profile"),
+    "harnesses": ("ai.harness_status", "harness"),
+    "controllers": ("ai.controller_status", "controller"),
+}
 # Section in the data file -> (model name, primary-key field). Order matters: references come first.
 SECTIONS = (
     ("models", "AiModel", "id"),
@@ -46,13 +56,19 @@ def load_registry(using: str = DEFAULT_DB_ALIAS) -> Registry:
     )
 
 
-def approval_recorded(ctx: RunContext) -> bool:
-    """True only if ctx.approval_id names a recorded, unexpired operator approval for ctx.task_id."""
+def approval_recorded(ctx: RunContext, profile_id: str) -> bool:
+    """A gateway approval must match the task and profile and must not belong to a devctl run."""
     from presence_core.ai.models import RunApproval
 
     if ctx.approval_id is None or ctx.task_id is None:
         return False
-    return RunApproval.objects.filter(id=ctx.approval_id, task_id=ctx.task_id, expires_at__gt=timezone.now()).exists()
+    return RunApproval.objects.filter(
+        id=ctx.approval_id,
+        task_id=ctx.task_id,
+        execution_profile_id=profile_id,
+        run_id__isnull=True,
+        expires_at__gt=timezone.now(),
+    ).exists()
 
 
 def profile_contract(profile: ExecutionProfile) -> dict[str, Any]:
@@ -84,10 +100,10 @@ def apply_registry_data(data: dict[str, Any], using: str, apps: Apps = global_ap
     """Insert or update registry entries as the owner role; a changed entry gets revision + 1.
 
     Rejects: a `revision` key; routes to unknown profiles; a new profile that is not DISCOVERED or CANDIDATE; an
-    invalid status transition; a new model or harness under an existing profile ID (that is a new profile).
-    Audits every status change and the list of changed entries. Returns the changed keys ("section:key").
+    invalid status transition; changes to immutable fields under an existing ID.
+    Audits every status change and field diff. Returns the changed keys ("section:key").
     """
-    changed = []
+    diffs: dict[str, list[dict[str, Any]]] = {}
     with transaction.atomic(using=using):
         Profile = apps.get_model("presence_core", "ExecutionProfile")
         profile_ids = {p["id"] for p in data.get("profiles", [])}
@@ -101,42 +117,58 @@ def apply_registry_data(data: dict[str, Any], using: str, apps: Apps = global_ap
                 if "revision" in entry:
                     raise ValueError(f"{section}:{entry[key]} sets revision; revisions are assigned on apply")
                 fields = {k: v for k, v in entry.items() if k != key}
+                name = f"{section}:{entry[key]}"
                 obj = Model.objects.using(using).select_for_update().filter(**{key: entry[key]}).first()
                 if obj is None:
                     if section == "profiles" and entry.get("status") not in NEW_PROFILE_STATUSES:
                         raise ValueError(f"new profile {entry[key]} must start as DISCOVERED or CANDIDATE")
                     Model.objects.using(using).create(**entry)
-                elif any(getattr(obj, f) != v for f, v in fields.items()):
-                    if section == "profiles" and any(
-                        f in fields and fields[f] != getattr(obj, f) for f in ("model_id", "harness_id")
-                    ):
+                    diff = {f: (None, v) for f, v in fields.items()}
+                else:
+                    diff = {f: (getattr(obj, f), v) for f, v in fields.items() if getattr(obj, f) != v}
+                    if not diff:
+                        continue
+                    immutable = diff.keys() & IMMUTABLE_FIELDS.get(section, frozenset())
+                    if section == "harnesses" and "version" in immutable and obj.version in ("", "unpinned"):
+                        version = fields["version"]
+                        if isinstance(version, str) and version.strip() not in ("", "unpinned"):
+                            immutable.remove("version")
+                    if immutable & {"model_id", "harness_id"}:
                         raise ValueError(f"profile {entry[key]} changes model or harness; create a new profile ID")
-                    if section == "profiles" and "status" in fields and fields["status"] != obj.status:
+                    if immutable:
+                        raise ValueError(f"{name} changes immutable fields {sorted(immutable)}")
+                    if section in STATUS_TARGETS and "status" in diff:
                         check_transition(obj.status, fields["status"])
-                        _audit_status(entry[key], obj.status, fields["status"], obj.revision + 1, using)
-                    for f, v in fields.items():
-                        setattr(obj, f, v)
+                        _audit_status(section, entry[key], obj.status, fields["status"], obj.revision + 1, using)
+                    for f in diff:
+                        setattr(obj, f, fields[f])
                     obj.revision += 1
                     obj.save(using=using)
-                else:
-                    continue
-                changed.append(f"{section}:{entry[key]}")
+                # Field names such as credential_ref would trigger redaction as keys.
+                diffs[name] = [{"field": f, "old": old, "new": new} for f, (old, new) in diff.items()]
+        changed = list(diffs)
         if changed:
             append_audit(
-                AuditEvent(action="ai.registry_apply", result="success", actor=APPLIED_BY, detail={"changed": changed}),
+                AuditEvent(
+                    action="ai.registry_apply",
+                    result="success",
+                    actor=APPLIED_BY,
+                    detail={"changed": changed, "diffs": diffs},
+                ),
                 using=using,
             )
     return changed
 
 
-def _audit_status(profile_id: str, previous: str, status: str, revision: int, using: str) -> None:
+def _audit_status(section: str, entry_id: str, previous: str, status: str, revision: int, using: str) -> None:
+    action, target = STATUS_TARGETS[section]
     append_audit(
         AuditEvent(
-            action="ai.profile_status",
+            action=action,
             result="success",
             actor=APPLIED_BY,
-            target=f"execution_profile:{profile_id}",
-            execution_profile_id=profile_id,
+            target=f"{target}:{entry_id}",
+            execution_profile_id=entry_id if section == "profiles" else None,
             detail={"from": previous, "to": status, "revision": revision},
         ),
         using=using,

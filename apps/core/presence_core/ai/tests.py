@@ -70,9 +70,9 @@ def make_profile(pid: str, **overrides: Any) -> ExecutionProfile:
     return ExecutionProfile(id=pid, model=model, harness=harness, **{**fields, **overrides})
 
 
-def recorded(ctx: RunContext) -> bool:
+def recorded(ctx: RunContext, profile_id: str) -> bool:
     """Stands in for the database lookup: one recorded approval, for task t-1."""
-    return (ctx.approval_id, ctx.task_id) == (APPROVAL, "t-1")
+    return (ctx.approval_id, ctx.task_id, profile_id) == (APPROVAL, "t-1", "sub")
 
 
 def registry(*profiles: ExecutionProfile, **routes: list[str]) -> Registry:
@@ -418,21 +418,29 @@ class RegistryDatabaseTests(SimpleTestCase):
     def test_only_a_recorded_unexpired_approval_for_the_same_task_counts(self) -> None:
         now = datetime.now(UTC)
         live = RunApproval.objects.using(OWNER).create(
-            task_id="t-1", approved_by="operator:owner", approved_at=now, expires_at=now + timedelta(hours=1)
+            execution_profile_id="sub",
+            task_id="t-1",
+            approved_by="operator:owner",
+            approved_at=now,
+            expires_at=now + timedelta(hours=1),
         )
         old = RunApproval.objects.using(OWNER).create(
-            task_id="t-1", approved_by="operator:owner", approved_at=now, expires_at=now - timedelta(seconds=1)
+            execution_profile_id="sub",
+            task_id="t-1",
+            approved_by="operator:owner",
+            approved_at=now,
+            expires_at=now - timedelta(seconds=1),
         )
         try:
             ctx = RunContext(started_by="operator:owner", task_id="t-1", approval_id=live.id)
-            self.assertTrue(approval_recorded(ctx))
+            self.assertTrue(approval_recorded(ctx, "sub"))
             for name, forged in {
                 "other task": RunContext(started_by="operator:owner", task_id="t-2", approval_id=live.id),
                 "expired": RunContext(started_by="operator:owner", task_id="t-1", approval_id=old.id),
                 "made up": RunContext(started_by="operator:owner", task_id="t-1", approval_id=uuid.uuid4()),
             }.items():
                 with self.subTest(name):
-                    self.assertFalse(approval_recorded(forged))
+                    self.assertFalse(approval_recorded(forged, "sub"))
             sub = registry(make_profile("sub", credential_class="OPERATOR_SUBSCRIPTION"), implementation=["sub"])
             db_reg = Registry(profiles=sub.profiles, routes=sub.routes, approval_recorded=approval_recorded)
             self.assertEqual(resolve(db_reg, "implementation", ctx, operation=CODE).id, "sub")
