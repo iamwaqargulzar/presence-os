@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
+
+- Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.
+- Credential classes are parsed, never defaulted: `run-sandbox worker` and `verify` now require `--credential-class`. `PRESENCE_DEVCTL` has a `sandbox_launcher` entry and `harness_commands` names only the harness. Model, reasoning, session and tool values are validated before they reach an argument list.
+- Cumulative run budgets (cost, tokens, model calls, tool calls, wall time, retries) are inclusive (`>=`), count startup time and survive a controller crash; a resume gets the remaining budget. Structural child caps (`children`, `child_depth`) remain exclusive (`>`) so ADR-0033's default of 2 direct children at depth 1 works.
+- Protected files are checked on disk, ignored ones included, and `claude-state` keeps only session data and is cleared when a run is rerouted to another harness or credential class.
+
 ## 2026-12-23 — R0-011 process control on PR #14
 
 - Fixed worker teardown and cancellation retries, final event delivery, usage grades and redaction. Added subprocess and timing regressions.

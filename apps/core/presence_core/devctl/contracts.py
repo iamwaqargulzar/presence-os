@@ -67,6 +67,14 @@ class InvalidTransition(Exception):
     pass
 
 
+class Refused(Exception):
+    """A request the controller will not accept; `reason` is a stable code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def check_transition(current: str, new: str) -> None:
     if State(new) not in TRANSITIONS[State(current)]:
         raise InvalidTransition(f"{current} -> {new}")
@@ -117,7 +125,7 @@ class WorkerStatus(StrEnum):
 
 @dataclass(frozen=True, kw_only=True)
 class Limits:
-    """Per-run limits (ADR-0033 section 3). Hitting one ends the run TIMED_OUT or BUDGET_EXHAUSTED."""
+    """Per-run limits (ADR-0033 section 3). Reaching one, not passing it, ends the run TIMED_OUT or BUDGET_EXHAUSTED."""
 
     wall_seconds: float = 2 * 3600
     model_calls: int = 500
@@ -150,6 +158,7 @@ class RunSpec:
     harness_login: str | None = None  # the harness's own login file; its tools are denied it (R0-012)
     container_workspace: str | None = None  # inside a sandbox container the harness reports /workspace
     container_session_dir: str | None = None  # and /session rather than the host worktree paths
+    launch_attempt_id: str = ""  # the one launch this spec belongs to; teardown reaches only its processes
 
 
 class HandshakeError(Exception):

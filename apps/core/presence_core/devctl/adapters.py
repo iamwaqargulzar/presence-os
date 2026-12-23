@@ -31,6 +31,7 @@ from presence_core.devctl.contracts import (
     Event,
     EventType,
     HandshakeError,
+    Refused,
     RunSpec,
     WorkerStatus,
     handshake_mismatches,
@@ -39,6 +40,7 @@ from presence_core.observability import redact
 
 logger = logging.getLogger("presence.devctl")
 RUN_MARKER = "PRESENCE_DEVCTL_RUN_ID"
+ATTEMPT_MARKER = "PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID"
 # The only parent variables a worker inherits. Credentials reach it only through RunSpec.env (ADR-0027).
 INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_CONFIG_HOME")
 HANDSHAKE_SECONDS = 60.0
@@ -51,6 +53,39 @@ MAX_RAW_BYTES = 64 * 1024 * 1024
 MAX_JSON_DEPTH = 64
 MAX_ACTORS = 256
 MAX_MESSAGE_IDS = 4096
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
+_EFFORTS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+# One Claude Code permission rule, `Tool` or `Tool(specifier)`. The list is joined with commas, so a rule holds none.
+_TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,127}(\((?=[^)]*[!-'*-~])[ -'*+\--~]{1,512}\))?")
+
+
+def parse_credential_class(raw: object) -> CredentialClass:
+    """The one reading of a stored credential class. Anything but an exact value is refused, never defaulted."""
+    if isinstance(raw, str):
+        try:
+            return CredentialClass(raw)
+        except ValueError:
+            pass
+    raise Refused("invalid_credential_class")
+
+
+def check_launch(spec: RunSpec, session_id: str) -> None:
+    """Refuse a value that a harness could read as something other than what it is, before it reaches an argv."""
+    parse_credential_class(spec.credential_class)
+    if not isinstance(spec.provider_model_id, str) or not _MODEL.fullmatch(spec.provider_model_id):
+        raise Refused("invalid_model")
+    effort = spec.reasoning.get("effort", "off") if isinstance(spec.reasoning, Mapping) else None
+    if not isinstance(effort, str) or effort not in _EFFORTS:
+        raise Refused("invalid_reasoning")
+    try:
+        canonical = str(uuid.UUID(session_id)) == session_id
+    except AttributeError, TypeError, ValueError:
+        canonical = False
+    if not canonical:
+        raise Refused("invalid_session_id")
+    tools = spec.allowed_tools
+    if isinstance(tools, str) or not all(isinstance(t, str) and _TOOL.fullmatch(t) for t in tools):
+        raise Refused("invalid_allowed_tools")
 
 
 @dataclass(frozen=True)
@@ -216,8 +251,9 @@ class ProcessWorkerAdapter:
             "resume": True,
         }
 
-    def start(self, spec: RunSpec) -> str:
-        return self._launch(spec, str(uuid.uuid4()), resume=False)
+    def start(self, spec: RunSpec, session_id: str | None = None) -> str:
+        """`session_id` lets the caller record the session before the process exists (B02)."""
+        return self._launch(spec, session_id or str(uuid.uuid4()), resume=False)
 
     def resume(self, spec: RunSpec, session_id: str) -> str:
         """Continue the same harness session (never a fresh duplicate after a disconnect, E-027)."""
@@ -294,13 +330,13 @@ class ProcessWorkerAdapter:
         self._write(self.interrupt())
 
     def stop_tree(self, grace: float = 3.0) -> bool:
-        """Stop the worker, its process group and any marked escapee. True when nothing of the run survives."""
+        """Stop this launch: its process group and any marked escapee. True when nothing of it survives."""
         run = self._require()
         if run.status in (WorkerStatus.STARTING, WorkerStatus.RUNNING):
             run.status, run.reason = WorkerStatus.STOPPED, run.reason or "stopped"
         if run.proc.stdin is not None:
             run.proc.stdin.close()
-        stopped = kill_run_processes(run.spec.run_id, run.proc.pid, grace, proc=run.proc)
+        stopped = self._kill(run.spec, run.proc, grace)
         # The reader closes stdout. Closing a buffered pipe here could wait forever on its read lock.
         reader = run.reader_thread
         if reader is not None and reader.ident is not None:
@@ -339,6 +375,13 @@ class ProcessWorkerAdapter:
             raise RuntimeError("no worker started")
         return self.run
 
+    @staticmethod
+    def _kill(spec: RunSpec, proc: subprocess.Popen[bytes], grace: float = 3.0) -> bool:
+        # By attempt when there is one: a newer launch of the same run carries the same run marker.
+        if spec.launch_attempt_id:
+            return kill_run_processes(spec.launch_attempt_id, proc.pid, grace, proc=proc, marker=ATTEMPT_MARKER)
+        return kill_run_processes(spec.run_id, proc.pid, grace, proc=proc)
+
     def _write(self, msg: Mapping[str, Any], *, deadline: float | None = None) -> None:
         run = self._require()
         stdin = run.proc.stdin
@@ -366,21 +409,18 @@ class ProcessWorkerAdapter:
     def _launch(self, spec: RunSpec, session_id: str, *, resume: bool) -> str:
         if self.run is not None:
             raise RuntimeError("adapter already has a worker")  # one adapter instance per worker
+        check_launch(spec, session_id)
         spec.session_dir.mkdir(parents=True, exist_ok=True)
         env = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ} | dict(spec.env) | {RUN_MARKER: spec.run_id}
-        cmd = list(self.command)
-        # Tell run-sandbox whether to mount the subscription login or enable the API-key proxy (ADR-0042, ADR-0043).
-        if "--" in cmd and any(Path(part).name == "run-sandbox" for part in cmd) and "worker" in cmd:
-            cut = cmd.index("--")
-            cred_mode = "api" if spec.credential_class == CredentialClass.API else "subscription"
-            cmd = [*cmd[:cut], "--credential-class", cred_mode, *cmd[cut:]]
+        if spec.launch_attempt_id:
+            env[ATTEMPT_MARKER] = spec.launch_attempt_id
         # Keep event log outside worker-writable session_dir and open with O_NOFOLLOW before spawning (review N2).
         events_path = spec.session_dir.parent / "events.jsonl"
         raw_fd = os.open(events_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o640)
         raw = os.fdopen(raw_fd, "a", encoding="utf-8")
         try:
             proc = subprocess.Popen(  # noqa: S603 (pinned harness executable from settings, no shell)
-                [*cmd, *self.argv(spec, session_id, resume)],
+                [*self.command, *self.argv(spec, session_id, resume)],
                 cwd=spec.workspace,
                 env=env,
                 stdin=subprocess.PIPE,
@@ -426,7 +466,7 @@ class ProcessWorkerAdapter:
         except BaseException:
             if self.run is None:  # allocating the run itself failed
                 raw.close()
-                kill_run_processes(spec.run_id, proc.pid, proc=proc)
+                self._kill(spec, proc)
                 if proc.stdin is not None:
                     proc.stdin.close()
                 if proc.stdout is not None:
@@ -514,9 +554,16 @@ def _exit_code(proc: subprocess.Popen[bytes]) -> int | None:
 
 
 def kill_run_processes(
-    run_id: str, pgid: int | None, grace: float = 3.0, proc: subprocess.Popen[bytes] | None = None
+    run_id: str,
+    pgid: int | None,
+    grace: float = 3.0,
+    proc: subprocess.Popen[bytes] | None = None,
+    marker: str = RUN_MARKER,
 ) -> bool:
-    """SIGTERM then SIGKILL the run's process group and marked escapees; True once none is left."""
+    """SIGTERM then SIGKILL the run's process group and marked escapees; True once none is left.
+
+    With ATTEMPT_MARKER, `run_id` is a launch attempt ID and only that launch is reached.
+    """
     if pgid is not None and (type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp()):
         pgid = None
     # An unreaped leader reserves its PGID even after exit. Keep it through escalation
@@ -525,7 +572,7 @@ def kill_run_processes(
         owned = proc is not None and proc.pid == pgid and proc.returncode is None
         # After restart or reaping, the number alone proves nothing. Discover by marker first,
         # then verify group membership before signalling the group (an escapee alone cannot vouch for it).
-        targets = _run_pids(run_id, pgid if owned else None)
+        targets = _run_pids(run_id, pgid if owned else None, marker)
         members: set[int] = set()
         if pgid is not None:
             for target in targets:
@@ -546,16 +593,16 @@ def kill_run_processes(
                 pass
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            if not _run_pids(run_id, pgid) and (proc is None or proc.poll() is not None):
+            if not _run_pids(run_id, pgid, marker) and (proc is None or proc.poll() is not None):
                 return True
             time.sleep(0.05)
     reaped = proc is None or proc.poll() is not None
-    return reaped and not _run_pids(run_id, pgid)
+    return reaped and not _run_pids(run_id, pgid, marker)
 
 
-def _run_pids(run_id: str, pgid: int | None) -> list[int]:
-    """Live (non-zombie) processes of this user in the group or carrying the run marker. Linux /proc only."""
-    marker = f"{RUN_MARKER}={run_id}".encode()
+def _run_pids(run_id: str, pgid: int | None, marker: str = RUN_MARKER) -> list[int]:
+    """Live (non-zombie) processes of this user in the group or carrying the marker. Linux /proc only."""
+    wanted = f"{marker}={run_id}".encode()
     found = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
@@ -566,7 +613,7 @@ def _run_pids(run_id: str, pgid: int | None) -> list[int]:
             stat = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
             if stat[0] == b"Z":
                 continue
-            if (pgid is not None and int(stat[2]) == pgid) or marker in (entry / "environ").read_bytes().split(b"\0"):
+            if (pgid is not None and int(stat[2]) == pgid) or wanted in (entry / "environ").read_bytes().split(b"\0"):
                 found.append(int(entry.name))
         except OSError, IndexError, ValueError:
             continue

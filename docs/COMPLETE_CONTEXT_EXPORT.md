@@ -324,6 +324,13 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
+
+- Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.
+- Credential classes are parsed, never defaulted: `run-sandbox worker` and `verify` now require `--credential-class`. `PRESENCE_DEVCTL` has a `sandbox_launcher` entry and `harness_commands` names only the harness. Model, reasoning, session and tool values are validated before they reach an argument list.
+- Cumulative run budgets (cost, tokens, model calls, tool calls, wall time, retries) are inclusive (`>=`), count startup time and survive a controller crash; a resume gets the remaining budget. Structural child caps (`children`, `child_depth`) remain exclusive (`>`) so ADR-0033's default of 2 direct children at depth 1 works.
+- Protected files are checked on disk, ignored ones included, and `claude-state` keeps only session data and is cleared when a run is rerouted to another harness or credential class.
+
 ## 2026-12-23 — R0-011 process control on PR #14
 
 - Fixed worker teardown and cancellation retries, final event delivery, usage grades and redaction. Added subprocess and timing regressions.
@@ -2742,7 +2749,7 @@ At the same time, a standard HTTPS `CONNECT` tunnel (`10.88.0.1:3128`) carries e
      - `/google/<path>` → `https://generativelanguage.googleapis.com/<path>` (injects `x-goog-api-key`)
    - Enforces per-client lease authorization and an independent proxy-side per-run request cap when `--leases-dir` is configured (`403 api_not_authorized`, `429 proxy_request_limit`), strips all client-supplied credential headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `proxy-authorization`) and Google query-string credential parameters (`key`, `access_token`, `oauth_token`), refuses unknown prefixes (`403`), refuses request smuggling (`400`), fails closed if a key file is missing (`503`), validates the upstream host against `allow_hosts` and every resolved IP against `deny_cidrs` + `is_global`, opens verified TLS (`ssl.create_default_context()` with `server_hostname` and `conn.auto_open = 0`), and never logs key material or raw tracebacks.
 2. **Strict separation from `OPERATOR_SUBSCRIPTION` runs:**
-   - `run-sandbox worker` and `run-sandbox verify` accept `--credential-class {subscription,api}` (passed by `devctl`).
+   - `run-sandbox worker` and `run-sandbox verify` require `--credential-class {subscription,api}` (passed by `devctl`).
    - On `api` runs, `run-sandbox` attaches to `presence-sandbox-api`, sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, and `GOOGLE_GEMINI_BASE_URL` to `http://10.88.1.1:3129/<provider>`, and does **not** mount the operator's subscription login file.
    - On `subscription` runs, `run-sandbox` attaches to `presence-sandbox` (where port `3129` is blocked by nftables) and omits all `*_BASE_URL` proxy variables so subscription traffic uses the harness login over `CONNECT` (`10.88.0.1:3128`) and is never billed to an API key.
 
@@ -6952,8 +6959,8 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
 | `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
 | `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal; it asks for the owner's database password (`presence_migrator`) with a hidden prompt, so leave `PRESENCE_DB_MIGRATOR_PASSWORD` unset and the password never sits in the process environment. It refuses without a terminal or inside a development run. `run` and `tick` refuse while `PRESENCE_DB_MIGRATOR_PASSWORD` is set. |
-| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
-| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
+| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process, which stays until the run settles and stops the worker if it is interrupted. |
+| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). It does not launch workers: only the process that holds a run's lease may, and each `tick` is a new process. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
@@ -6963,18 +6970,21 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, or the spec changed after pinning;
-- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
+- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`);
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`);
 - `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
 - `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
-- `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);
+- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost: submit a new run;
 - `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
 - `CONFLICT`: the candidate does not merge cleanly into the base;
 - `CANCELLED`;
 - `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
 
+`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
+
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` kills anything left with the run's marker and resumes the same session; no second worker starts.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, kills anything left with the run's marker and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget.
+- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID`, and leaves the run to whoever holds the lease.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
@@ -8444,8 +8454,10 @@ Run an end-to-end verification check from `presence-devctl`:
 
 ```bash
 TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify "$TEST_RUN_ID"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
 ```
+
+Repeat with `--credential-class api`. The option has no default: `worker` and `verify` refuse to start without it.
 
 Expected output: JSON with `"ok": true` confirming:
 - `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
@@ -8471,7 +8483,7 @@ sudo infra/devsandbox/revoke-login.sh
 The script stops every running sandbox, confirms none remain, deletes `/home/presence-worker/.claude/.credentials.json` as `presence-worker` (refusing symlinked paths), and prints the follow-up steps:
 1. Revoke the active Claude session in `claude.ai` account settings.
 2. Re-authenticate as `presence-worker` (`sudo -u presence-worker -H claude auth login` and `chmod 0600 /home/presence-worker/.claude/.credentials.json`).
-3. Re-run `/usr/local/libexec/presence/run-sandbox verify <uuid>` and confirm `"ok": true` before resuming runs.
+3. Re-run `/usr/local/libexec/presence/run-sandbox verify --credential-class subscription <uuid>` and confirm `"ok": true` before resuming runs.
 
 ## 7. Orphan Cleanup and Artifact Retention
 Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:

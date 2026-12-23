@@ -590,7 +590,7 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             sub.add_argument(
                 "--credential-class",
                 choices=("subscription", "api"),
-                default="subscription",
+                required=True,  # never guessed: a missing mode must not mount the operator's login
                 help="subscription mounts the harness login (:ro) on br-presence; api uses br-presence-api",
             )
         if mode in ("verify", "stop"):

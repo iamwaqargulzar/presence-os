@@ -201,7 +201,7 @@ def run_checks(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="verify-inside.py", description=__doc__)
     parser.add_argument("--profile", type=Path, required=True)
-    parser.add_argument("--credential-class", choices=("subscription", "api"), default="subscription")
+    parser.add_argument("--credential-class", choices=("subscription", "api"), required=True)
     parser.add_argument("--skip-allowed-egress", action="store_true", help="do not require an allowed registry")
     parser.add_argument("--sandbox-module", type=Path, default=SWEEP_MODULE, help="path of sandbox.py")
     args = parser.parse_args(argv)

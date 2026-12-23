@@ -18,6 +18,9 @@ from typing import Any
 PROFILES = Path("infra/devsandbox/profiles")
 GATE_POLICIES = Path("infra/devsandbox/gate-policies")
 UNSANDBOXED = "none-unsandboxed"
+# The launcher's credential mode for each CredentialClass value (this file cannot import the enum: see above). A class
+# without an entry has no mode, so it cannot launch.
+CREDENTIAL_MODES: Mapping[str, str] = {"API": "api", "OPERATOR_SUBSCRIPTION": "subscription"}
 _REF = re.compile(r"^([a-z0-9-]+)@([1-9][0-9]*)$")
 
 # Environment variable names a worker must never see: development credentials reach the model provider through
@@ -40,7 +43,7 @@ CREDENTIAL_FILES = re.compile(
     r"|\.config/gcloud/[^/]*credentials[^/]*|\.kube/config|\.npmrc|\.pypirc)$"
 )
 DOCKER_SOCKETS = ("/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock")
-_SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", ".next"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".ruff_cache", ".next"}
 
 
 class SandboxError(Exception):
@@ -106,6 +109,13 @@ def load_gate_policy(repo: Path, ref: str) -> GatePolicy:
     )
 
 
+def build_worker_command(launcher: Sequence[str], harness: Sequence[str], credential_class: str) -> list[str]:
+    """The worker's argv up to the harness's own arguments. Without a launcher the harness runs on the host (tests)."""
+    if not launcher:
+        return list(harness)
+    return [*launcher, "worker", "--credential-class", CREDENTIAL_MODES[credential_class], "--", *harness]
+
+
 def credential_sweep(
     env: Mapping[str, str],
     roots: Iterable[Path],
@@ -140,9 +150,54 @@ def _walk(root: Path, findings: list[str]) -> Iterable[Path]:
         findings.append(f"unreadable:{e.filename}")
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=failed):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for name in filenames:
             yield Path(dirpath) / name
+
+
+# What Claude Code may carry from one session to the next: its transcripts and task lists, as plain data.
+_STATE_ALLOWED = re.compile(
+    r"history\.jsonl|(?!.*(settings|credential|plugin|hook|mcp))(projects|todos|tasks|sessions)/.+\.jsonl?",
+    re.IGNORECASE,
+)
+# What it writes on its own in any session and resumes without. Dropped before every launch, so none of it can steer
+# one: shell snapshots are sourced as scripts and project memory is read as instructions.
+# shortcut: names follow the known layout; extend them if a real resume is refused for a harmless new name.
+_STATE_DISPOSABLE = re.compile(
+    r"(shell-snapshots|session-env|debug|statsig|telemetry|cache|backups|file-history|plans|ide|paste-cache)/.+"
+    r"|projects/.+/(memory|tool-results)/.+|tasks/.+/\.(lock|highwatermark)"
+    r"|(stats-cache|mcp-needs-auth-cache)\.json"
+)
+
+
+def inspect_state(state: Path) -> tuple[list[Path], list[Path]]:
+    """(disposable, unexpected) entries of the worker's persistent harness directory (`claude-state`).
+
+    Unexpected is everything that is not session data: settings, hooks, plugins, scripts, executables, links,
+    credentials, and whatever cannot be read.
+    """
+    if state.is_symlink():
+        return [], [state]
+    disposable: list[Path] = []
+    unexpected: list[Path] = []
+    if not state.exists():
+        return disposable, unexpected
+    for dirpath, dirnames, filenames in os.walk(state, onerror=lambda e: unexpected.append(Path(e.filename))):
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            rel = path.relative_to(state).as_posix()
+            if not stat.S_ISREG(info.st_mode):
+                unexpected.append(path)
+            elif _STATE_DISPOSABLE.fullmatch(rel):
+                disposable.append(path)
+            elif rel == ".credentials.json" and info.st_size == 0:
+                continue  # the mount point Docker creates for the read-only login
+            elif info.st_mode & 0o111 or not _STATE_ALLOWED.fullmatch(rel):
+                unexpected.append(path)
+    return disposable, sorted(unexpected)
 
 
 _TEXT_ERRORS = (OSError, UnicodeDecodeError)

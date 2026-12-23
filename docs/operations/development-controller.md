@@ -18,8 +18,8 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `ready` | Lists tasks whose `depends_on` tasks are done. |
 | `submit --task R0-0xx --profile <execution profile> --started-by operator:<you> --allowed-path <glob> [--allowed-path <glob>]…` | Pins the spec hash and start commit and creates the run in READY. Prints the run ID. A `schedule:` starter is refused for subscription profiles. |
 | `approve <run> --operator <you>` | Records an approval (12 hours) for this run and its current profile. Needed before a run on an `OPERATOR_SUBSCRIPTION` profile can launch; a reroute needs a new one. Run it yourself at a terminal; it asks for the owner's database password (`presence_migrator`) with a hidden prompt, so leave `PRESENCE_DB_MIGRATOR_PASSWORD` unset and the password never sits in the process environment. It refuses without a terminal or inside a development run. `run` and `tick` refuse while `PRESENCE_DB_MIGRATOR_PASSWORD` is set. |
-| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process. |
-| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). From a short-lived process this leaves a launched worker without a driver; the next `tick` or `run` recovers it. |
+| `run <run>` | Drives the run until it settles: lease, worktree, worker, verification, review, candidate branch. Prints the final state. Use this, not `tick`, for a real run: the worker lives only as long as this process, which stays until the run settles and stops the worker if it is interrupted. |
+| `tick` | Steps every unsettled run once and recovers runs whose controller has gone (expired lease). It does not launch workers: only the process that holds a run's lease may, and each `tick` is a new process. |
 | `show <run>` | Prints the run report (`contracts/schemas/development-run.schema.json`). |
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
@@ -29,18 +29,21 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, or the spec changed after pinning;
-- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume);
+- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`);
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`);
 - `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
 - `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
-- `BUDGET_EXHAUSTED`: a model-call, token, child, retry or provider usage limit was reached (requeue);
+- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost: submit a new run;
 - `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
 - `CONFLICT`: the candidate does not merge cleanly into the base;
 - `CANCELLED`;
 - `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
 
+`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
+
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` kills anything left with the run's marker and resumes the same session; no second worker starts.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, kills anything left with the run's marker and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget.
+- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID`, and leaves the run to whoever holds the lease.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.

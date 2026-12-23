@@ -63,8 +63,10 @@ Run an end-to-end verification check from `presence-devctl`:
 
 ```bash
 TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify "$TEST_RUN_ID"
+sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
 ```
+
+Repeat with `--credential-class api`. The option has no default: `worker` and `verify` refuse to start without it.
 
 Expected output: JSON with `"ok": true` confirming:
 - `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
@@ -90,7 +92,7 @@ sudo infra/devsandbox/revoke-login.sh
 The script stops every running sandbox, confirms none remain, deletes `/home/presence-worker/.claude/.credentials.json` as `presence-worker` (refusing symlinked paths), and prints the follow-up steps:
 1. Revoke the active Claude session in `claude.ai` account settings.
 2. Re-authenticate as `presence-worker` (`sudo -u presence-worker -H claude auth login` and `chmod 0600 /home/presence-worker/.claude/.credentials.json`).
-3. Re-run `/usr/local/libexec/presence/run-sandbox verify <uuid>` and confirm `"ok": true` before resuming runs.
+3. Re-run `/usr/local/libexec/presence/run-sandbox verify --credential-class subscription <uuid>` and confirm `"ok": true` before resuming runs.
 
 ## 7. Orphan Cleanup and Artifact Retention
 Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:

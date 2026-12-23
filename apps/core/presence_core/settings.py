@@ -124,10 +124,8 @@ PRESENCE_DEVCTL: dict[str, Any] = {
     # infra/devsandbox/install.sh installs (docs/runbooks/dev-sandbox.md). The profile and policies are protected
     # files named by '<id>@<revision>'.
     "sandbox_profile": os.environ.get("PRESENCE_DEVCTL_SANDBOX_PROFILE", "dev-worker@1"),
-    "harness_commands": {
-        "claude-code-agent-sdk": [*_SANDBOX, "worker", "--", "claude"],
-        "prime-agent": [*_SANDBOX, "worker", "--", "prime-agent"],
-    },
+    "sandbox_launcher": _SANDBOX,  # devctl.sandbox.build_worker_command adds the mode and credential class
+    "harness_commands": {"claude-code-agent-sdk": ["claude"], "prime-agent": ["prime-agent"]},
     "sandbox_verify": [*_SANDBOX, "verify"],
     "sandbox_stop": [*_SANDBOX, "stop"],
     "sandbox_list": [*_SANDBOX, "list"],

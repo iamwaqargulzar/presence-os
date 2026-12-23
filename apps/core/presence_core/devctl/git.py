@@ -7,11 +7,16 @@ is the diff of its working tree against the pinned start commit, re-applied in a
 import fnmatch
 import hashlib
 import os
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from presence_core.devctl.sandbox import SKIP_DIRS
+
 PROTECTED_FILE = ".github/protected-paths"
+# Harness control directories, checked whatever the repository's own list says.
+CONTROL_PATHS = tuple(f"{prefix}{name}/*" for name in (".claude", ".codex", ".prime") for prefix in ("", "*/"))
 
 
 class GitError(Exception):
@@ -80,6 +85,72 @@ def protected_patterns(repo: Path, commit: str) -> list[str]:
 
 def matches(path: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
+
+
+def _worktree_pointer_ok(repo: Path, workspace: Path) -> bool:
+    """True if `.git` is still the pointer `git worktree add` wrote: a file naming this repository's own entry."""
+    pointer = workspace / ".git"
+    try:
+        if not stat.S_ISREG(pointer.lstat().st_mode):
+            return False
+        gitdir = workspace / pointer.read_text().removeprefix("gitdir: ").rstrip("\n")
+        common = os.path.realpath(repo / run(repo, "rev-parse", "--git-common-dir").decode().strip())
+        linked = gitdir / (gitdir / "gitdir").read_text().rstrip("\n")
+        return Path(os.path.realpath(gitdir)).parent == Path(common, "worktrees") and linked.samefile(pointer)
+    except OSError, ValueError:
+        return False
+
+
+def _same_as_commit(path: Path, info: os.stat_result, blob: tuple[str, str] | None) -> bool:
+    link = stat.S_ISLNK(info.st_mode)
+    if blob is None or not (link or stat.S_ISREG(info.st_mode)) or link != (blob[0] == "120000"):
+        return False
+    data = os.fsencode(os.readlink(path)) if link else path.read_bytes()
+    algorithm = "sha256" if len(blob[1]) == 64 else "sha1"  # git object IDs, not a security boundary
+    return hashlib.new(algorithm, b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest() == blob[1]
+
+
+def tampered_on_disk(repo: Path, workspace: Path, commit: str, patterns: Sequence[str]) -> list[str]:
+    """Control and protected files on disk that are not what `commit` holds, whether git ignores them or not.
+
+    Reads the directory tree itself: `git add` skips ignored files such as .claude/settings.local.json, and running
+    git in the workspace first would obey a `.git` the worker planted. Deleted files are the diff's job. Also
+    reported: links that leave the workspace, any planted `.git`, and what cannot be read.
+    shortcut: dependency and cache directories (SKIP_DIRS) are not searched for protected names or links, because
+    installed packages ship both; search them if a harness ever reads its configuration from there.
+    """
+    tree: dict[str, tuple[str, str]] = {}
+    for item in _nul_paths(run(repo, "ls-tree", "-r", "-z", commit)):
+        meta, name = item.split("\t", 1)
+        tree[name] = (meta.split()[0], meta.split()[2])
+    protected = [*patterns, *CONTROL_PATHS]
+    root = os.path.realpath(workspace)
+    found = [] if _worktree_pointer_ok(repo, workspace) else [".git"]
+
+    def unreadable(e: OSError) -> None:
+        found.append(os.path.relpath(e.filename, workspace))
+
+    for dirpath, dirnames, filenames in os.walk(workspace, onerror=unreadable):
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            rel = path.relative_to(workspace).as_posix()
+            if name == ".git":
+                if rel != ".git":
+                    found.append(rel)
+                continue
+            if any(part in SKIP_DIRS for part in rel.split("/")) and not matches(rel, CONTROL_PATHS):
+                continue
+            try:
+                info = path.lstat()
+                if stat.S_ISDIR(info.st_mode):
+                    continue
+                leaves = stat.S_ISLNK(info.st_mode) and not Path(os.path.realpath(path)).is_relative_to(root)
+                if (leaves or matches(rel, protected)) and not _same_as_commit(path, info, tree.get(rel)):
+                    found.append(rel)
+            except OSError:
+                found.append(rel)
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+    return sorted(set(found))
 
 
 def add_worktree(repo: Path, path: Path, commit: str) -> None:

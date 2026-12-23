@@ -17,14 +17,14 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 
@@ -36,8 +36,10 @@ from presence_core.devctl.adapters import (
     ADAPTERS,
     INHERITED_ENV,
     ProcessWorkerAdapter,
+    check_launch,
     kill_run_processes,
     marked_runs,
+    parse_credential_class,
 )
 from presence_core.devctl.contracts import (
     DONE_STATES,
@@ -52,6 +54,7 @@ from presence_core.devctl.contracts import (
     WorkerStatus,
     check_transition,
 )
+from presence_core.devctl.contracts import Refused as Refused  # part of this module's interface
 from presence_core.devctl.models import ACTOR_CLASSES, DevelopmentEvent, DevelopmentRun, TaskLease, UsageRecord
 from presence_core.devctl.taskgraph import TaskGraph, read_task_graph
 from presence_core.observability import redact
@@ -60,22 +63,21 @@ logger = logging.getLogger("presence.devctl")
 CONTROLLER_ID = "presence-direct"
 GATE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TZ")
 APPROVAL_HOURS = 12
+CHECKPOINT_SECONDS = 5  # how much wall time a crashed controller may leave unrecorded
+# Budgets a run spends. The other limits (children, depth, retries) are counts that a run may leave at zero.
+BUDGETS = frozenset({"wall_seconds", "model_calls", "tokens", "tool_calls", "usd"})
 RETENTION_DAYS = 90  # redacted session artifacts (ADR-0033 section 3); the sandbox profile can set its own
 # A licence notice in lines a worker added suggests copied code that brings its licence with it (E-088).
 FOREIGN_LICENCE = re.compile(r"^\+.*(SPDX-License-Identifier|Copyright \(c\)|Copyright ©|Licensed under the)", re.M)
 GatePolicy = sandbox.GatePolicy
 
 
-class Refused(Exception):
-    """A request the controller will not accept; `reason` is a stable code."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
-        self.reason = reason
-
-
 class StaleRun(Exception):
     """Another controller moved the run first (optimistic concurrency)."""
+
+
+class LeaseLost(Exception):
+    """This controller does not hold the run's live lease, so it may not start, instruct or advance its worker."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -88,10 +90,12 @@ class Config:
     commit_env: Mapping[str, str] = field(default_factory=dict)
     limits: Limits = field(default_factory=Limits)
     lease_seconds: float = 300
+    max_concurrent_workers: int = 2  # root workers across all tasks and controllers (ADR-0033 section 3)
     # R0-012. `sandbox_profile` is '<id>@<revision>' under infra/devsandbox/profiles; None runs workers on the
     # host and is refused unless `allow_unsandboxed` (tests and the fake harness only).
     sandbox_profile: str | None = None
     allow_unsandboxed: bool = False
+    sandbox_launcher: Sequence[str] = ()  # run-sandbox and its sudo prefix; empty runs the harness on the host
     harness_login: str | None = None  # the one credential file the sweep allows (the harness's own login)
     sandbox_verify: Sequence[str] = ()  # + run id; prints in-sandbox evidence as JSON, non-zero = refuse to start
     sandbox_stop: Sequence[str] = ()  # + run id; stops the run's container (a killed `docker run` leaves it running)
@@ -113,6 +117,7 @@ class Config:
             gate_policies={k: sandbox.load_gate_policy(repo, ref) for k, ref in c["gate_policies"].items()},
             limits=Limits(**profile["limits"]) if profile else Limits(),
             sandbox_profile=profile_ref,
+            sandbox_launcher=c.get("sandbox_launcher", ()),
             harness_login=profile["harness_login_path"] if profile else None,
             sandbox_verify=c.get("sandbox_verify", ()),
             sandbox_stop=c.get("sandbox_stop", ()),
@@ -137,8 +142,13 @@ def _check_profile(profile: ExecutionProfile, started_by: str) -> None:
     if profile.harness.version in ("", "unpinned"):
         raise Refused("harness_unpinned")  # ADR-0033: pinned exactly
     # An early refusal only: the label proves nothing. A subscription run launches only with a RunApproval for it.
-    if profile.credential_class == CredentialClass.OPERATOR_SUBSCRIPTION and not started_by.startswith("operator:"):
+    subscription = parse_credential_class(profile.credential_class) is CredentialClass.OPERATOR_SUBSCRIPTION
+    if subscription and not started_by.startswith("operator:"):
         raise Refused("unattended_subscription")  # ADR-0030: scheduled and unattended runs use API profiles
+
+
+def _limit_state(limit: str) -> State:
+    return State.TIMED_OUT if limit == "wall_seconds" else State.BUDGET_EXHAUSTED
 
 
 def _pins(profile: ExecutionProfile) -> dict[str, Any]:
@@ -431,7 +441,17 @@ class Controller:
             State.MERGE_CANDIDATE: lambda r: None,  # staging promotion is the Release Controller's (R0-010)
         }
         if state in handler:
-            handler[state](run)
+            try:
+                handler[state](run)
+            except LeaseLost:
+                # Another controller owns the run now, or will: stop what this one started and leave the row alone.
+                logger.warning("lease_lost", extra={"fields": {"run": str(run.id)}})
+                if adapter := self.workers.get(run.id):
+                    self._abandon(run.id, adapter)
+            except Refused as e:  # a stored value that must not reach a launch; the operator decides
+                if State.BLOCKED not in TRANSITIONS[state]:
+                    raise
+                self._move(run, State.BLOCKED, e.reason)
         return DevelopmentRun.objects.get(id=run_id).state
 
     def run_until_settled(self, run_id: uuid.UUID, poll: float = 0.05, timeout: float = 600) -> str:
@@ -448,8 +468,8 @@ class Controller:
             state = self.step(run_id)
             if state == State.ORPHANED or (run.cancel_requested and state == run.state):
                 return state  # teardown needs a later retry, even when this state cannot transition to ORPHANED
-            if state == last and state in (State.PLANNED, State.READY):
-                return state  # waiting for a dependency, an approval or the lease
+            if state == last and state in (State.PLANNED, State.READY, State.WORKSPACE_READY):
+                return state  # waiting for a dependency, an approval, the lease or worker capacity
             last = state
             if state == State.WORKER_RUNNING:
                 time.sleep(poll)
@@ -485,7 +505,7 @@ class Controller:
 
     def _approval(self, run: DevelopmentRun) -> tuple[bool, uuid.UUID | None]:
         """(may launch, approval used). API runs need none; subscription runs need a live RunApproval."""
-        if run.pins.get("credential_class") != CredentialClass.OPERATOR_SUBSCRIPTION:
+        if parse_credential_class(run.pins.get("credential_class")) is CredentialClass.API:
             return True, None
         approval = live_approval(run)
         return approval is not None, approval.id if approval else None
@@ -524,9 +544,13 @@ class Controller:
             )
 
     def _renew(self, run: DevelopmentRun) -> None:
-        TaskLease.objects.filter(run=run, holder=self.holder, released_at__isnull=True).update(
-            expires_at=timezone.now() + timedelta(seconds=self.config.lease_seconds)
-        )
+        """Extend this controller's own live lease. An expired one is lost: another controller may be recovering."""
+        now = timezone.now()
+        updated = TaskLease.objects.filter(
+            run=run, holder=self.holder, released_at__isnull=True, expires_at__gt=now
+        ).update(expires_at=now + timedelta(seconds=self.config.lease_seconds))
+        if updated != 1:
+            raise LeaseLost(str(run.id))
 
     def _release(self, run: DevelopmentRun) -> None:
         TaskLease.objects.filter(run=run, released_at__isnull=True).update(released_at=timezone.now())
@@ -550,8 +574,7 @@ class Controller:
         workspace, session, _ = self._paths(run)
         contract = git.show(self.config.repo, run.start_commit, run.spec_path) or b""
         env = dict(self.config.worker_env)
-        cmd = self.config.harness_commands.get(run.pins["harness"], ())
-        in_container = any(Path(part).name == "run-sandbox" for part in cmd)
+        in_container = bool(self.config.sandbox_launcher)
         return RunSpec(
             run_id=str(run.id),
             task_contract=contract.decode(),
@@ -569,7 +592,54 @@ class Controller:
             container_session_dir="/session" if in_container else None,
         )
 
+    def _worker_change(self, run: DevelopmentRun) -> tuple[bytes | None, list[str], list[str]]:
+        """(diff, changed files, protected files touched). The disk is read first, and with a planted `.git` git never
+        runs in the workspace: the diff is None then."""
+        workspace, _, _ = self._paths(run)
+        protected = self._protected(run)
+        on_disk = git.tampered_on_disk(self.config.repo, workspace, run.start_commit, protected)
+        if any(Path(p).name == ".git" for p in on_disk):
+            return None, [], on_disk
+        diff, files = git.worker_diff(workspace, run.start_commit)
+        return diff, files, sorted({*on_disk, *(f for f in files if git.matches(f, protected))})
+
+    @staticmethod
+    def _state_owner(run: DevelopmentRun) -> str:
+        return f"{run.pins['harness']}:{run.pins['credential_class']}"
+
+    def _sweep_state(self, run: DevelopmentRun, *, before_launch: bool) -> list[str]:
+        """Remove what may not persist in `claude-state` and name what should never have been there (M06)."""
+        state = self.config.work_root / str(run.id) / "claude-state"
+        disposable, unexpected = sandbox.inspect_state(state)
+        found = set(unexpected)
+        for path in [*unexpected, *(disposable if before_launch else ())]:
+            try:
+                path.unlink()
+            except OSError:
+                found.add(path)  # still there: a launch must not see it
+        return sorted(redact(p.relative_to(state).as_posix())[0] for p in found)
+
+    def _isolate_state(self, run: DevelopmentRun) -> None:
+        """Another harness or credential class must not inherit this directory after a reroute (M06)."""
+        state = self.config.work_root / str(run.id) / "claude-state"
+        if state.is_symlink() or not state.exists() or run.result.get("state_owner") == self._state_owner(run):
+            return
+        try:
+            shutil.rmtree(state)
+        except OSError:
+            raise Refused("persistent_state_not_removed") from None
+
+    def _recover_if_abandoned(self, run: DevelopmentRun) -> bool:
+        lease = TaskLease.objects.filter(run=run, released_at__isnull=True).first()
+        if lease is not None and lease.expires_at > timezone.now():
+            return False
+        self.recover_orphaned_run(run.id)  # its controller is gone; never start a duplicate
+        return True
+
     def launch_worker(self, run: DevelopmentRun) -> None:
+        if self._recover_if_abandoned(run):
+            return
+        self._renew(run)  # LeaseLost unless the run is ours; a full lease also covers the sandbox verification
         # Requeue and leasing replace state_reason. Keep sandbox-only failures in result as well.
         reason = run.state_reason or ""
         if (
@@ -592,56 +662,187 @@ class Controller:
             return
         # Never start or resume a session in a workspace whose changes could steer the harness or the gates: the
         # harness would read them (CLAUDE.md, .claude/, .mcp.json) before the controller verifies anything.
-        _, files = git.worker_diff(Path(run.workspace_path), run.start_commit)
-        if touched := sorted(f for f in files if git.matches(f, self._protected(run))):
+        if touched := self._worker_change(run)[2]:
             self._move(
                 run,
                 State.WORKER_FAILED,
                 "resume_refused:protected_path_modified",
-                result={"protected_touched": touched},
+                result=run.result | {"protected_touched": touched},
                 process_group_id=None,
             )
             return
+        self._isolate_state(run)
+        if unexpected := self._sweep_state(run, before_launch=True):
+            self._move(
+                run,
+                State.WORKER_FAILED,
+                "resume_refused:persistent_state_tampered",
+                result=run.result | {"persistent_state_unexpected": unexpected[:50]},
+                process_group_id=None,
+            )
+            return
+        self._settle_usage(run)  # what a crashed controller had checkpointed counts before the budget is read
+        limits = Limits(**run.limits)
+        if over := self._over_limit(run, None, limits):
+            with transaction.atomic():
+                # The state machine reaches a limit state only through WORKER_RUNNING. Both steps commit together, so
+                # nobody sees the run there, and no process is started.
+                self._move(run, State.WORKER_RUNNING, "budget_check")
+                self._move(run, _limit_state(over), f"limit:{over}", process_group_id=None, result=run.result)
+            return
+        remaining = Decimal(limits.usd) - self._prior_totals(run)["usd"]
+        # Resume only a session whose handshake completed; one that was merely claimed never existed.
+        resume = bool(run.worker_session_id) and run.result.get("session_established") == run.worker_session_id
+        session_id = run.worker_session_id if resume else str(uuid.uuid4())
+        spec = replace(
+            self._spec(run), limits=replace(limits, usd=f"{remaining:f}"), launch_attempt_id=str(uuid.uuid4())
+        )
+        check_launch(spec, run.worker_session_id or session_id)
         harness = run.pins["harness"]
-        adapter = ADAPTERS[harness](self.config.harness_commands[harness])
-        spec = self._spec(run)
+        command = sandbox.build_worker_command(
+            self.config.sandbox_launcher, self.config.harness_commands[harness], spec.credential_class
+        )
+        adapter = ADAPTERS[harness](command)
         if problem := self.verify_sandbox(run, spec):
             self._move(
                 run, State.BLOCKED, f"sandbox_unverified:{problem}"[:200], process_group_id=None, result=run.result
             )
             return
-        try:
-            if run.worker_session_id:
-                session = adapter.resume(spec, run.worker_session_id)
-            else:
-                session = adapter.start(spec)
-        except HandshakeError as e:
-            sandbox_stopped = self._stop_sandbox(run)
-            tree_stopped = adapter.stop_tree() if adapter.run is not None else True
-            self._event(run, [(EventType.WORKER_FAILED, "parent", {"handshake": list(e.mismatches)})])
-            if not (sandbox_stopped and tree_stopped):
-                self._move(
-                    run,
-                    State.ORPHANED,
-                    f"handshake:{str(e)[:160]};tree_survived",
-                    process_group_id=adapter.pgid if adapter.run is not None else run.process_group_id,
-                    worker_host=self.host,
-                    result=run.result | {"teardown_pending": True},
-                )
-            else:
-                self._move(run, State.WORKER_FAILED, f"handshake:{e}"[:200], process_group_id=None, result=run.result)
+        if not self._claim_launch(run, spec, session_id):
+            if DevelopmentRun.objects.get(id=run.id).cancel_requested:
+                self.cancel_run(run.id)
             return
+        try:
+            if resume:
+                adapter.resume(spec, session_id)
+            else:
+                adapter.start(spec, session_id)
+            self._record_spawn(run, adapter, session_id)
+        except (HandshakeError, OSError) as e:
+            stopped = self._abandon(run.id, adapter)
+            handshake = isinstance(e, HandshakeError)
+            reason = f"handshake:{e}" if handshake else f"launch_failed:{type(e).__name__}"
+            with transaction.atomic():
+                run = self._own_attempt(run.id, spec.launch_attempt_id)
+                detail = {"handshake": list(e.mismatches)} if isinstance(e, HandshakeError) else {"launch": reason}
+                self._event(run, [(EventType.WORKER_FAILED, "parent", detail)])
+                if stopped:
+                    self._move(run, State.WORKER_FAILED, reason[:200], process_group_id=None)
+                else:
+                    self._move(
+                        run,
+                        State.ORPHANED,
+                        f"{reason[:170]};tree_survived",
+                        process_group_id=adapter.pgid if adapter.run is not None else None,
+                        result=run.result | {"teardown_pending": True},
+                    )
+        except BaseException:
+            self._abandon(run.id, adapter)
+            raise
+
+    def _claim_launch(self, run: DevelopmentRun, spec: RunSpec, session_id: str) -> bool:
+        """Become the one controller that may spawn this worker, recorded before any process exists (B02).
+
+        Everything checked earlier is checked again here under the row lock, because sandbox verification can take
+        minutes. False: nothing may start now. A crash after this commit leaves a WORKER_RUNNING row that names the
+        host and the attempt, so recovery finds the process by its marker even without a process group.
+        """
+        with transaction.atomic():
+            locked = DevelopmentRun.objects.select_for_update().get(id=run.id)
+            now = timezone.now()
+            lease = TaskLease.objects.select_for_update().filter(
+                run=run, holder=self.holder, released_at__isnull=True, expires_at__gt=now
+            )
+            if lease.first() is None:
+                raise LeaseLost(str(run.id))
+            if locked.cancel_requested:
+                return False
+            if locked.state != State.WORKSPACE_READY or locked.version != run.version:
+                raise StaleRun(str(run.id))
+            credential = parse_credential_class(locked.pins.get("credential_class"))
+            profile = ExecutionProfile.objects.filter(id=locked.execution_profile_id).first()
+            if spec.credential_class != credential or (
+                profile is not None and parse_credential_class(profile.credential_class) is not credential
+            ):
+                raise Refused("credential_class_mismatch")
+            if not self._approval(locked)[0]:
+                self._move(run, State.BLOCKED, "awaiting_operator_approval", process_group_id=None, result=run.result)
+                return False
+            with connection.cursor() as cursor:  # serializes the count below across every controller
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtext('devctl_worker_capacity'))")
+            running = DevelopmentRun.objects.filter(state=State.WORKER_RUNNING).exclude(id=run.id).count()
+            if running >= self.config.max_concurrent_workers:
+                DevelopmentRun.objects.filter(id=run.id).update(state_reason="worker_capacity_full")
+                return False
+            self._renew(run)
+            self._move(
+                run,
+                State.WORKER_RUNNING,
+                worker_session_id=session_id,
+                worker_host=self.host,
+                worker_started_at=now,  # startup and handshake count against the wall-time limit
+                process_group_id=None,
+                artifact_ref=str(spec.session_dir.parent / "events.jsonl"),
+                result=run.result
+                | {
+                    "launch_attempt_id": spec.launch_attempt_id,
+                    "launch_claimed_at": now.isoformat(),
+                    "state_owner": self._state_owner(locked),
+                },
+            )
+        return True
+
+    @staticmethod
+    def _own_attempt(run_id: uuid.UUID, attempt: str) -> DevelopmentRun:
+        """The locked row, while `attempt` is still the launch it records. Call inside a transaction."""
+        run = DevelopmentRun.objects.select_for_update().get(id=run_id)
+        if run.state != State.WORKER_RUNNING or run.result.get("launch_attempt_id") != attempt:
+            raise StaleRun(str(run_id))
+        return run
+
+    def _record_spawn(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, session_id: str) -> None:
+        with transaction.atomic():
+            current = self._own_attempt(run.id, adapter._require().spec.launch_attempt_id)
+            current.process_group_id = adapter.pgid
+            current.result["session_established"] = session_id
+            current.version += 1
+            current.save(update_fields=["process_group_id", "result", "version", "updated_at"])
         self.workers[run.id] = adapter
-        self._move(
-            run,
-            State.WORKER_RUNNING,
-            worker_session_id=session,
-            result=run.result,
-            process_group_id=adapter.pgid,
-            worker_host=self.host,
-            worker_started_at=timezone.now(),
-            artifact_ref=str(spec.session_dir.parent / "events.jsonl"),
-        )
+        if current.cancel_requested:  # it arrived during the handshake
+            self.cancel_run(run.id)
+
+    def _abandon(self, run_id: uuid.UUID, adapter: ProcessWorkerAdapter) -> bool:
+        """Stop this controller's own launch and nothing else. True when it is gone.
+
+        Processes are matched by launch attempt. The container is named after the run, so it is stopped only while
+        the row still records our attempt; the row lock keeps another controller from launching meanwhile.
+        """
+        self.workers.pop(run_id, None)
+        stopped = True
+        try:
+            if adapter.run is not None:
+                with transaction.atomic():
+                    current = self._own_attempt(run_id, adapter.run.spec.launch_attempt_id)
+                    stopped = self._stop_sandbox(current)
+        except StaleRun:
+            pass  # superseded: whoever moved the run stopped our container first
+        except DatabaseError:
+            stopped = False
+            logger.exception("abandon_sandbox_unknown", extra={"fields": {"run": str(run_id)}})
+        finally:
+            if adapter.run is not None:
+                stopped = adapter.stop_tree() and stopped
+        if not stopped:
+            logger.error("abandon_incomplete", extra={"fields": {"run": str(run_id)}})
+        return stopped
+
+    def shutdown(self) -> None:
+        """Stop every worker this process still drives, before it exits (M05).
+
+        The runs stay WORKER_RUNNING; whoever picks them up after the lease ends resumes the same sessions.
+        """
+        for run_id, adapter in list(self.workers.items()):
+            self._abandon(run_id, adapter)
 
     def verify_sandbox(self, run: DevelopmentRun, spec: RunSpec) -> str | None:
         """None if the worker may start; otherwise why not. Fails closed (R0-012).
@@ -649,19 +850,19 @@ class Controller:
         The controller sweeps what it hands the worker (environment, workspace, session directory); the sandbox's
         own `verify` then checks from inside (sockets, LAN, metadata, the login) and its evidence is kept for R0-010.
         """
+        cred_mode = sandbox.CREDENTIAL_MODES[parse_credential_class(spec.credential_class)]
         if run.sandbox_profile_id == sandbox.UNSANDBOXED and not self.config.allow_unsandboxed:
             return "no_sandbox_profile"
         if run.sandbox_profile_id != sandbox.UNSANDBOXED and run.sandbox_profile_id != self.config.sandbox_profile:
             return "profile_changed"  # the run pinned another revision; re-submit to use this one
         env = {k: os.environ[k] for k in INHERITED_ENV if k in os.environ} | dict(spec.env)
-        if findings := sandbox.credential_sweep(
-            env, [spec.workspace, spec.session_dir], self.config.harness_login, sockets=()
-        ):
+        # `claude-state` too: the worker gets it, while the verification container has an empty one (M06).
+        roots = [spec.workspace, spec.session_dir, spec.session_dir.parent / "claude-state"]
+        if findings := sandbox.credential_sweep(env, roots, self.config.harness_login, sockets=()):
             self._event(run, [(EventType.WORKER_FAILED, "controller", {"credential_sweep": findings[:20]})])
             return "credentials:" + ",".join(findings[:3])
         if not self.config.sandbox_verify:
             return None if self.config.allow_unsandboxed else "no_verify_command"
-        cred_mode = "api" if spec.credential_class == CredentialClass.API else "subscription"
         verify_cmd = [*self.config.sandbox_verify, "--credential-class", cred_mode, str(run.id)]
         try:
             returncode, stdout, _stderr = _run_interruptible(
@@ -703,31 +904,30 @@ class Controller:
             "unreachable:10.77.10.40:8188",
             "egress_denied:example.com",
         }
-        if cred_mode != "api":
+        if cred_mode == "subscription":
             required_checks.add("api_proxy_blocked")
         if not required_checks.issubset(checks):
             return "bad_evidence:missing_checks"
         if not all(isinstance(v, dict) and v.get("ok") is True for v in checks.values()):
             return "bad_evidence:check_failed"
+        if not self.config.sandbox_launcher and not self.config.allow_unsandboxed:
+            return "no_sandbox_launcher"  # a verified sandbox that the worker would not run in
         return None
 
     def monitor_worker(self, run: DevelopmentRun) -> None:
         adapter = self.workers.get(run.id)
         if adapter is None:
-            lease = TaskLease.objects.filter(run=run, released_at__isnull=True).first()
-            if lease is None or lease.expires_at < timezone.now():
-                self.recover_orphaned_run(run.id)  # its controller is gone; never start a duplicate
+            self._recover_if_abandoned(run)
             return
         self._renew(run)
         events = list(adapter.stream_events(wait=0.05))
         self._event(run, [(e.type, e.actor, dict(e.data)) for e in events])
+        self._checkpoint(run, adapter)
         limits = Limits(**run.limits)
         over = self._over_limit(run, adapter, limits)
         status = adapter.get_state()
         if over:
-            self._finish_worker(
-                run, adapter, State.TIMED_OUT if over == "wall_seconds" else State.BUDGET_EXHAUSTED, f"limit:{over}"
-            )
+            self._finish_worker(run, adapter, _limit_state(over), f"limit:{over}")
         elif status == WorkerStatus.FINISHED:
             self._finish_worker(run, adapter, State.VERIFYING, "worker_finished")
         elif status == WorkerStatus.LIMIT_REACHED:
@@ -736,7 +936,21 @@ class Controller:
             self._finish_worker(run, adapter, State.WORKER_FAILED, adapter._require().reason or "failed")
 
     def _prior_totals(self, run: DevelopmentRun) -> dict[str, Any]:
-        """Cumulative worker consumption from earlier attempts/resumes of this run (review B7)."""
+        """Cumulative worker consumption from earlier attempts/resumes of this run (review B7).
+
+        Raises when it cannot be established: a stored value is not a finite non-negative number, or an attempt
+        called the model without reporting tokens or, on paid API credentials, its cost.
+        """
+
+        def value(entry: Mapping[str, Any], key: str, required: bool = False) -> Decimal:
+            raw = (entry.get(key) or {}).get("value")
+            if raw is None and not required:
+                return Decimal(0)
+            amount = Decimal(str(raw))
+            if not amount.is_finite() or amount < 0:
+                raise ValueError(key)
+            return amount
+
         totals: dict[str, Any] = {
             "wall_seconds": Decimal(0),
             "model_calls": 0,
@@ -748,37 +962,100 @@ class Controller:
         for rec in UsageRecord.objects.filter(run=run, actor_class__in=("worker_parent", "worker_child")):
             u = rec.usage or {}
             m = rec.measures or {}
-            totals["model_calls"] += int((u.get("model_calls") or {}).get("value") or 0)
-            totals["tokens"] += int((u.get("input_tokens") or {}).get("value") or 0) + int(
-                (u.get("output_tokens") or {}).get("value") or 0
+            calls = value(u, "model_calls")
+            # A subscription attempt has no marginal cost, and a child's cost is part of the parent's in Claude Code.
+            priced = (
+                rec.actor_class == "worker_parent"
+                and m.get("credential_class") != CredentialClass.OPERATOR_SUBSCRIPTION
             )
-            totals["tool_calls"] += int((u.get("tool_calls") or {}).get("value") or 0)
-            totals["retries"] += int((m.get("retries") or {}).get("value") or 0)
-            if (usd := (u.get("cost_usd") or {}).get("value")) is not None:
-                totals["usd"] += Decimal(str(usd))
-            if (wall := (m.get("wall_seconds") or {}).get("value")) is not None:
-                totals["wall_seconds"] += Decimal(str(wall))
+            totals["model_calls"] += calls
+            totals["tokens"] += value(u, "input_tokens", calls > 0) + value(u, "output_tokens", calls > 0)
+            totals["tool_calls"] += value(u, "tool_calls")
+            totals["retries"] += value(m, "retries")
+            totals["usd"] += value(u, "cost_usd", calls > 0 and priced)
+            totals["wall_seconds"] += value(m, "wall_seconds")
         return totals
 
-    def _over_limit(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, limits: Limits) -> str | None:
-        prior = self._prior_totals(run)
+    def _wall_seconds(self, run: DevelopmentRun) -> Decimal:
         started = run.worker_started_at or timezone.now()
-        elapsed = Decimal(str(max((timezone.now() - started).total_seconds(), 0.0)))
-        if prior["wall_seconds"] + elapsed > Decimal(str(limits.wall_seconds)):
-            return "wall_seconds"
-        usage = adapter._require().usage.values()
-        children = [u for actor, u in adapter._require().usage.items() if actor != "parent"]
-        checks = {
-            "model_calls": prior["model_calls"] + sum(u.model_calls for u in usage) > limits.model_calls,
-            "tokens": prior["tokens"] + sum((u.input_tokens or 0) + (u.output_tokens or 0) for u in usage)
-            > limits.tokens,
-            "children": len(children) > limits.children,
-            "child_depth": any(u.depth > limits.child_depth for u in children),
-            "retries": prior["retries"] + sum(u.retries for u in usage) > limits.retries,
-            "tool_calls": prior["tool_calls"] + sum(u.tool_calls for u in usage) > limits.tool_calls,
-            "usd": prior["usd"] + sum((u.cost_usd or Decimal(0) for u in usage), Decimal(0)) > Decimal(limits.usd),
+        return Decimal(f"{max((timezone.now() - started).total_seconds(), 0.0):.3f}")
+
+    def _over_limit(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter | None, limits: Limits) -> str | None:
+        """The first limit hit over all attempts. Budgets are inclusive (>=); child caps are structural maxes (>)."""
+        try:
+            prior = self._prior_totals(run)
+        except ValueError, ArithmeticError, AttributeError, TypeError:
+            return "usage_unknown"
+        actors = adapter._require().usage if adapter is not None else {}
+        usage = actors.values()
+        children = [u for actor, u in actors.items() if actor != "parent"]
+        reached: dict[str, Any] = {
+            "wall_seconds": prior["wall_seconds"] + (self._wall_seconds(run) if adapter is not None else 0),
+            "model_calls": prior["model_calls"] + sum(u.model_calls for u in usage),
+            "tokens": prior["tokens"] + sum((u.input_tokens or 0) + (u.output_tokens or 0) for u in usage),
+            "children": len(children),
+            "child_depth": max((u.depth for u in children), default=0),
+            "retries": prior["retries"] + sum(u.retries for u in usage),
+            "tool_calls": prior["tool_calls"] + sum(u.tool_calls for u in usage),
+            "usd": prior["usd"] + sum((u.cost_usd or Decimal(0) for u in usage), Decimal(0)),
         }
-        return next((name for name, hit in checks.items() if hit), None)
+        structural = frozenset({"children", "child_depth"})
+        for name, value in reached.items():
+            cap = Decimal(str(getattr(limits, name)))
+            if name in structural:
+                if value > cap:
+                    return name
+            elif value >= cap and (value > 0 or name in BUDGETS):
+                return name
+        return None
+
+    def _usage_snapshot(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter) -> dict[str, Any]:
+        """This attempt's totals so far. Totals, not increments, so storing one again replaces it."""
+        measures = adapter.get_measures()
+        extra = {"credential_class": run.pins.get("credential_class")}
+        return {
+            "attempt": adapter._require().spec.launch_attempt_id,
+            "wall_seconds": Measure(self._wall_seconds(run), Grade.C).to_json(),
+            "actors": {
+                actor: {"usage": u.to_json(), "measures": measures[actor] | extra}
+                for actor, u in adapter.get_usage().items()
+            },
+        }
+
+    def _checkpoint(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter) -> None:
+        """Keep the attempt's usage in the run row while it runs, so a controller crash cannot lose it (M05)."""
+        snapshot, stored = self._usage_snapshot(run, adapter), run.result.get("usage_checkpoint")
+        if stored and stored["actors"] == snapshot["actors"]:
+            age = Decimal(snapshot["wall_seconds"]["value"]) - Decimal(stored["wall_seconds"]["value"])
+            if age < CHECKPOINT_SECONDS:
+                return
+        run.result["usage_checkpoint"] = snapshot
+        if not DevelopmentRun.objects.filter(
+            id=run.id, state=State.WORKER_RUNNING, result__launch_attempt_id=snapshot["attempt"]
+        ).update(result=run.result):
+            raise LeaseLost(str(run.id))
+
+    def _settle_usage(self, run: DevelopmentRun, snapshot: Mapping[str, Any] | None = None) -> None:
+        """Turn an attempt's last totals into usage records, once: the record ID is derived from attempt and actor."""
+        checkpoint = run.result.pop("usage_checkpoint", None)
+        if (snapshot := snapshot or checkpoint) is None:
+            return
+        with transaction.atomic():
+            UsageRecord.objects.bulk_create(
+                [
+                    UsageRecord(
+                        id=uuid.uuid5(run.id, f"{snapshot['attempt']}:{actor}"),
+                        run=run,
+                        actor_class="worker_parent" if actor == "parent" else "worker_child",
+                        actor_ref=f"{run.pins['harness']}:{actor}",
+                        usage=entry["usage"],
+                        measures=entry["measures"]
+                        | ({"wall_seconds": snapshot["wall_seconds"]} if actor == "parent" else {}),
+                    )
+                    for actor, entry in snapshot["actors"].items()
+                ],
+                ignore_conflicts=True,
+            )
 
     def _finish_worker(self, run: DevelopmentRun, adapter: ProcessWorkerAdapter, new: State, reason: str) -> None:
         # Stop the sandbox container FIRST so sudo run-sandbox exits cleanly before reaping (review N3).
@@ -790,27 +1067,12 @@ class Controller:
         over = self._over_limit(run, adapter, Limits(**run.limits))
         if new == State.VERIFYING:
             if over:
-                new, reason = (State.TIMED_OUT if over == "wall_seconds" else State.BUDGET_EXHAUSTED), f"limit:{over}"
+                new, reason = _limit_state(over), f"limit:{over}"
             elif status == WorkerStatus.LIMIT_REACHED:
                 new, reason = State.BUDGET_EXHAUSTED, adapter._require().reason
             elif status != WorkerStatus.FINISHED:
                 new, reason = State.WORKER_FAILED, adapter._require().reason or "failed"
-        usage, measures = adapter.get_usage(), adapter.get_measures()
-        wall = (timezone.now() - run.worker_started_at).total_seconds() if run.worker_started_at else None
-        with transaction.atomic():
-            for actor, u in usage.items():
-                UsageRecord.objects.create(
-                    run=run,
-                    actor_class="worker_parent" if actor == "parent" else "worker_child",
-                    actor_ref=f"{run.pins['harness']}:{actor}",
-                    usage=u.to_json(),
-                    measures=measures[actor]
-                    | (
-                        {"wall_seconds": Measure(Decimal(f"{wall:.3f}"), Grade.C).to_json()}
-                        if actor == "parent" and wall
-                        else {}
-                    ),
-                )
+        self._settle_usage(run, self._usage_snapshot(run, adapter))
         if not stopped:
             logger.error("stop_tree_incomplete", extra={"fields": {"run": str(run.id)}})
             reason = f"{reason[:180]};tree_survived"
@@ -838,11 +1100,10 @@ class Controller:
 
     def execute_gate_policy(self, run: DevelopmentRun) -> None:
         """Re-apply the worker's diff in a clean worktree and run the pinned gates there (E-039, E-030/E-031)."""
-        workspace, _, verify = self._paths(run)
-        diff, files = git.worker_diff(workspace, run.start_commit)
-        touched = sorted(f for f in files if git.matches(f, self._protected(run)))
-        result: dict[str, Any] = {"changed_files": files, "protected_touched": touched, "gates": []}
-        if touched:
+        _, _, verify = self._paths(run)
+        diff, files, touched = self._worker_change(run)
+        result: dict[str, Any] = run.result | {"changed_files": files, "protected_touched": touched, "gates": []}
+        if touched or diff is None:
             self._move(run, State.GATE_FAILED, "protected_path_modified", result=result)
             return
         policy = self.config.gate_policies.get(run.gate_policy_id)
@@ -961,11 +1222,34 @@ class Controller:
         else:
             self._move(run, State.MERGE_CANDIDATE, result=result)
 
+    def _claim_recovery(self, run_id: uuid.UUID) -> DevelopmentRun | None:
+        """Take over an abandoned run's lease before touching its processes, so that only one controller recovers it
+        and none kills a worker the winner has already started again (B02). None: there is nothing to recover."""
+        with transaction.atomic():
+            run = DevelopmentRun.objects.select_for_update().get(id=run_id)
+            if run.state not in (State.LEASED, State.WORKSPACE_READY, State.WORKER_RUNNING):
+                return None
+            now = timezone.now()
+            if TaskLease.objects.filter(run=run, released_at__isnull=True, expires_at__gt=now).exists():
+                return None
+            self._release(run)
+            try:
+                with transaction.atomic():
+                    TaskLease.objects.create(
+                        task_id=run.task_id,
+                        run=run,
+                        holder=self.holder,
+                        expires_at=now + timedelta(seconds=self.config.lease_seconds),
+                    )
+            except IntegrityError:
+                return None  # another run of the task is active; this one waits for it
+        return run
+
     def recover_orphaned_run(self, run_id: uuid.UUID) -> str:
         """Stop whatever the lost controller left running, then requeue so the same session is resumed."""
-        run = DevelopmentRun.objects.get(id=run_id)
-        if run.state not in (State.LEASED, State.WORKSPACE_READY, State.WORKER_RUNNING):
-            return run.state
+        run = self._claim_recovery(run_id)
+        if run is None:
+            return DevelopmentRun.objects.get(id=run_id).state
         if run.worker_host and run.worker_host != self.host:
             self._move(run, State.ORPHANED, f"worker_on:{run.worker_host}")  # cannot reach it; operator decides
             return State.ORPHANED
@@ -975,6 +1259,7 @@ class Controller:
             run.result.pop("teardown_pending", None)
         else:
             run.result["teardown_pending"] = True
+        self._settle_usage(run)
         self._move(
             run,
             State.ORPHANED,
@@ -995,9 +1280,15 @@ class Controller:
         sandbox_stopped = self._stop_sandbox(run)
         adapter = self.workers.get(run.id)
         if adapter is not None:
-            proc_stopped = adapter.stop_tree()
+            # Ours by attempt, then anything of the run: our launch may have been superseded without our noticing.
+            proc_stopped = adapter.stop_tree() and kill_run_processes(str(run.id), None)
         elif (
-            (run.process_group_id is not None or run.result.get("teardown_pending"))
+            # A claimed launch may have a process before its group is recorded.
+            (
+                run.process_group_id is not None
+                or run.result.get("teardown_pending")
+                or run.state == State.WORKER_RUNNING
+            )
             and run.worker_host
             and run.worker_host != self.host
         ):
@@ -1023,6 +1314,7 @@ class Controller:
             return
         self.workers.pop(run.id, None)
         run.result.pop("teardown_pending", None)
+        self._settle_usage(run)
         self._move(run, State.CANCELLED, "cancel_requested", process_group_id=None, result=run.result)
         self._cleanup(run)
 
@@ -1059,6 +1351,8 @@ class Controller:
         base = self.config.work_root / str(run.id)
         workspace, session, _ = self._paths(run)
         redactions = sandbox.scrub_artifacts(session, redact)
+        for name in self._sweep_state(run, before_launch=False):
+            redactions[f"claude-state/removed_unexpected:{name}"] = 1
         claude_state = base / "claude-state"
         if claude_state.is_dir() and not claude_state.is_symlink():
             for k, v in sandbox.scrub_artifacts(claude_state, redact).items():
@@ -1066,7 +1360,9 @@ class Controller:
         diff_sha = None
         if workspace.exists():
             try:
-                diff, _ = git.worker_diff(workspace, run.start_commit)
+                diff = self._worker_change(run)[0]
+                if diff is None:
+                    raise git.GitError("the workspace has a planted .git")
                 diff_sha = hashlib.sha256(diff).hexdigest()
                 # Redact persisted diff artifact before long-term storage (review M6); diff_sha records raw hash.
                 clean_diff, diff_hits = redact(diff.decode("utf-8", errors="replace"))
@@ -1127,8 +1423,15 @@ class Controller:
             if run.id not in self.workers and (lease is None or lease.expires_at < now):
                 self.recover_orphaned_run(run.id)
                 counts["recovered"] += 1
-        busy = {str(i) for i in DevelopmentRun.objects.filter(state__in=LEASED_STATES).values_list("id", flat=True)}
-        for run_id in marked_runs() - busy:
+
+        def busy() -> set[str]:
+            ids = DevelopmentRun.objects.filter(state__in=LEASED_STATES).values_list("id", flat=True)
+            return {str(i) for i in ids}
+
+        # List first, then ask who is busy: a launch is recorded before its process exists, so a run that starts in
+        # between is seen as busy instead of being taken for an orphan.
+        marked = marked_runs()
+        for run_id in marked - busy():
             if kill_run_processes(run_id, None):  # a marked process whose run is finished, gone or unknown
                 counts["processes"] += 1
             else:
@@ -1141,7 +1444,7 @@ class Controller:
                 counts["errors"] += 1
                 logger.warning("sandbox_list_failed", extra={"fields": {"exit_code": listed.returncode}})
             else:
-                for run_id in set(listed.stdout.decode().split()) - busy:
+                for run_id in set(listed.stdout.decode().split()) - busy():
                     if self.config.sandbox_stop:
                         stopped = subprocess.run(  # noqa: S603
                             [*self.config.sandbox_stop, run_id], capture_output=True, timeout=60, check=False

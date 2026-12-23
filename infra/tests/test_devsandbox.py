@@ -26,6 +26,7 @@ DEVSANDBOX = ROOT / "infra" / "devsandbox"
 PROFILE = DEVSANDBOX / "profiles" / "dev-worker.v1.json"
 LAUNCHER = DEVSANDBOX / "run-sandbox"
 SAMPLE_RUN_ID = "11111111-2222-4333-8444-555555555555"
+SUBSCRIPTION = ("--credential-class", "subscription")
 
 
 def _load_module(name: str, path: Path) -> Any:
@@ -77,6 +78,7 @@ class RunSandboxTests(unittest.TestCase):
             proc = self._run(
                 [
                     "worker",
+                    *SUBSCRIPTION,
                     "--dry-run",
                     "--profile",
                     str(PROFILE),
@@ -213,7 +215,16 @@ class RunSandboxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work_root, workspace, session, _ = self._make_run_dirs(tmp)
             v = self._run(
-                ["verify", "--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root), SAMPLE_RUN_ID],
+                [
+                    "verify",
+                    *SUBSCRIPTION,
+                    "--dry-run",
+                    "--profile",
+                    str(PROFILE),
+                    "--work-root",
+                    str(work_root),
+                    SAMPLE_RUN_ID,
+                ],
                 cwd=ROOT,
             )
             self.assertEqual(v.returncode, 0, v.stderr)
@@ -257,25 +268,55 @@ class RunSandboxTests(unittest.TestCase):
 
             cases = [
                 # Non-UUID run ID
-                (["verify", "--dry-run", "--profile", str(PROFILE), "not-a-uuid"], ROOT, None),
+                (["verify", *SUBSCRIPTION, "--dry-run", "--profile", str(PROFILE), "not-a-uuid"], ROOT, None),
                 # Overrides forbidden without --dry-run
                 (["list", "--profile", str(PROFILE)], ROOT, None),
                 (["list", "--work-root", str(work_root)], ROOT, None),
                 # cwd outside work_root/<uuid>/workspace
                 (
-                    ["worker", "--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root), "--", "claude"],
+                    [
+                        "worker",
+                        *SUBSCRIPTION,
+                        "--dry-run",
+                        "--profile",
+                        str(PROFILE),
+                        "--work-root",
+                        str(work_root),
+                        "--",
+                        "claude",
+                    ],
                     verify,
                     None,
                 ),
                 # Symlink escape cwd
                 (
-                    ["worker", "--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root), "--", "claude"],
+                    [
+                        "worker",
+                        *SUBSCRIPTION,
+                        "--dry-run",
+                        "--profile",
+                        str(PROFILE),
+                        "--work-root",
+                        str(work_root),
+                        "--",
+                        "claude",
+                    ],
                     link_ws,
                     None,
                 ),
                 # Run marker mismatch
                 (
-                    ["worker", "--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root), "--", "claude"],
+                    [
+                        "worker",
+                        *SUBSCRIPTION,
+                        "--dry-run",
+                        "--profile",
+                        str(PROFILE),
+                        "--work-root",
+                        str(work_root),
+                        "--",
+                        "claude",
+                    ],
                     workspace,
                     {"PRESENCE_DEVCTL_RUN_ID": "99999999-2222-4333-8444-555555555555"},
                 ),
@@ -283,6 +324,7 @@ class RunSandboxTests(unittest.TestCase):
                 (
                     [
                         "worker",
+                        *SUBSCRIPTION,
                         "--dry-run",
                         "--profile",
                         str(PROFILE),
@@ -335,6 +377,7 @@ class RunSandboxTests(unittest.TestCase):
                 (
                     [
                         "worker",
+                        *SUBSCRIPTION,
                         "--dry-run",
                         "--profile",
                         str(PROFILE),
@@ -353,6 +396,20 @@ class RunSandboxTests(unittest.TestCase):
                 with self.subTest(args=args):
                     proc = self._run(args, cwd=cwd, env=env)
                     self.assertNotEqual(proc.returncode, 0, f"expected refusal for {args}: {proc.stdout}")
+
+    def test_worker_and_verify_refuse_a_missing_or_unknown_credential_class(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root, workspace, _, _ = self._make_run_dirs(tmp)
+            common = ["--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root)]
+            for mode, rest in (("worker", ["--", "claude"]), ("verify", [SAMPLE_RUN_ID])):
+                ok = self._run([mode, *SUBSCRIPTION, *common, *rest], cwd=workspace)
+                self.assertEqual(ok.returncode, 0, ok.stderr)  # only the option decides the cases below
+                for option in ([], ["--credential-class", ""], ["--credential-class", "API"], ["--credential-class"]):
+                    with self.subTest(mode=mode, option=option):
+                        proc = self._run([mode, *option, *common, *rest], cwd=workspace)
+                        self.assertEqual(proc.returncode, 2, proc.stdout)
+                        self.assertIn("--credential-class", proc.stderr)
+                        self.assertEqual(proc.stdout, "")  # no command line was built, so no login was mounted
 
     def test_lease_allocation_reclaims_stale_and_releases_on_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

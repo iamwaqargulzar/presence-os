@@ -85,7 +85,8 @@ class Command(BaseCommand):
                 run = dc.requeue(options["run"], f"operator:{options['operator']}", options["profile"])
                 self.stdout.write(f"{run.id} {run.state}")
             elif action == "run":
-                self.stdout.write(ctl.run_until_settled(options["run"]))
+                # This process is the worker's supervisor, so it stays for as long as the run's own limits allow.
+                self.stdout.write(ctl.run_until_settled(options["run"], timeout=float("inf")))
             elif action == "tick":
                 live = [s for s in State if TRANSITIONS[s]]
                 for run_id in DevelopmentRun.objects.filter(state__in=live).values_list("id", flat=True):
@@ -98,3 +99,5 @@ class Command(BaseCommand):
                 self.stdout.write(json.dumps(dc.run_report(DevelopmentRun.objects.get(id=options["run"])), indent=2))
         except dc.Refused as e:
             raise CommandError(e.reason) from e
+        finally:
+            ctl.shutdown()  # never leave a worker without a driver
