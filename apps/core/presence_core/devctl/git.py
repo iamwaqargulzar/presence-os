@@ -9,7 +9,9 @@ import hashlib
 import os
 import stat
 import subprocess
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from presence_core.devctl.sandbox import SKIP_DIRS
@@ -164,8 +166,14 @@ def remove_worktree(repo: Path, path: Path) -> None:
     run(repo, "worktree", "prune")
 
 
-def _stage(workspace: Path) -> None:
-    run(workspace, "add", "--all")
+@contextmanager
+def _temp_index(workspace: Path) -> Iterator[dict[str, str]]:
+    """Stage the working tree into a private index file so concurrent inspections never race on index.lock."""
+    with tempfile.TemporaryDirectory(prefix="presence-git-idx-") as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        run(workspace, "read-tree", "HEAD", env=env)
+        run(workspace, "add", "--all", env=env)
+        yield env
 
 
 def _nul_paths(raw: bytes) -> list[str]:
@@ -174,15 +182,17 @@ def _nul_paths(raw: bytes) -> list[str]:
 
 
 def changed_files(workspace: Path, base: str = "HEAD") -> list[str]:
-    _stage(workspace)
-    return _nul_paths(run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", base))
+    with _temp_index(workspace) as env:
+        return _nul_paths(run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", base, env=env))
 
 
 def worker_diff(workspace: Path, start_commit: str) -> tuple[bytes, list[str]]:
     """The worker's whole change against the pinned commit, including anything it committed itself."""
-    _stage(workspace)
-    files = _nul_paths(run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", start_commit))
-    return run(workspace, "diff", "--cached", "--binary", "--no-renames", start_commit), files
+    with _temp_index(workspace) as env:
+        files = _nul_paths(
+            run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", start_commit, env=env)
+        )
+        return run(workspace, "diff", "--cached", "--binary", "--no-renames", start_commit, env=env), files
 
 
 def apply(worktree: Path, diff: bytes) -> None:
