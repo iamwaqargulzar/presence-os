@@ -4,12 +4,14 @@ import json
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, patch
 
+from django.contrib.sessions.backends.db import SessionStore
 from django.http import HttpRequest, HttpResponse
 from django.test import Client, RequestFactory, SimpleTestCase
 
-from presence_core.devctl import controller, git, views
+from presence_core.devctl import controller, git, step_up, views
 from presence_core.devctl.models import DevelopmentRun
 from presence_core.devctl.taskgraph import Task, TaskGraph, depends_on, read_task_graph
 from presence_core.identity.models import Person
@@ -194,16 +196,40 @@ R2-010
 
 class OperatorViewTests(SimpleTestCase):
     def setUp(self) -> None:
+        self.audit = self.enterContext(patch.object(step_up, "record_step_up_audit"))
         self.factory = RequestFactory()
         self.run_id = uuid.uuid4()
         self.operator = Person(is_operator=True)
         self.actor = f"operator:{self.operator.pk}"
-        self.payload = {"task_id": "R0-012", "execution_profile_id": "profile", "allowed_paths": ["infra/*"]}
+        self.payload: dict[str, Any] = {
+            "task_id": "R0-012",
+            "execution_profile_id": "profile",
+            "allowed_paths": ["infra/*"],
+        }
 
-    def post(self, body: bytes) -> HttpRequest:
+    def post(self, body: bytes, action: step_up.Action = "submit", **contract: Any) -> HttpRequest:
         request = self.factory.post("/", body, content_type="application/json")
         request.user = self.operator
+        request.session = SessionStore()
+        if action == "submit":
+            contract = contract or self.payload
+            target = f"devctl:task:{contract['task_id']}"
+        else:
+            contract["run_id"] = self.run_id
+            target = f"devctl:run:{self.run_id}"
+        step_up.begin_step_up(
+            request,
+            user_id=self.operator.pk,
+            action=action,
+            target=target,
+            contract_sha256=step_up.action_contract_sha256(action, **contract),
+        )
+        step_up.record_auth_time(None, request, self.operator)
         return request
+
+    def confirmed(self, action: step_up.Action, **fields: Any) -> HttpRequest:
+        confirm = step_up.expected_confirmation(action, run_id=self.run_id, **fields)
+        return self.post(json.dumps({**fields, "confirm": confirm}).encode(), action, **fields)
 
     def assert_error(self, response: HttpResponse, status: int, error: str) -> None:
         self.assertEqual(response.status_code, status)
@@ -219,16 +245,117 @@ class OperatorViewTests(SimpleTestCase):
                 post = self.post(b"{")
                 get = self.factory.get("/")
                 post.user = get.user = user
+                self.assert_error(views.step_up_begin(post), 403, "forbidden")
                 self.assert_error(views.submit(post), 403, "forbidden")
                 self.assert_error(views.detail(get, self.run_id), 403, "forbidden")
                 self.assert_error(views.cancel(post, self.run_id), 403, "forbidden")
                 self.assert_error(views.resume(post, self.run_id), 403, "forbidden")
 
+    def test_step_up_requires_operator_post_and_csrf(self) -> None:
+        url = "/api/dev/runs/step-up"
+        payload = {"action": "submit", **self.payload}
+        anonymous = self.client.post(url, payload, content_type="application/json")
+        self.assertEqual((anonymous.status_code, anonymous.json()), (403, {"error": "forbidden"}))
+        with patch("django.contrib.auth.middleware.get_user", return_value=Person(is_operator=False)):
+            client = self.client.post(url, payload, content_type="application/json")
+            self.assertEqual((client.status_code, client.json()), (403, {"error": "forbidden"}))
+        with patch("django.contrib.auth.middleware.get_user", return_value=self.operator):
+            enforced = Client(enforce_csrf_checks=True)
+            self.assertEqual(enforced.get(url).status_code, 405)
+            denied = enforced.post(url, payload, content_type="application/json")
+            self.assertEqual(denied.status_code, 403)
+            self.assertNotEqual(denied.headers.get("Content-Type"), "application/json")
+        self.audit.assert_not_called()
+
+    def test_step_up_rejects_invalid_contracts_before_audit(self) -> None:
+        submit = {"action": "submit", **self.payload}
+        cancel = {"action": "cancel", "run_id": str(self.run_id)}
+        resume = cancel | {"action": "resume"}
+        invalid: tuple[dict[str, Any], ...] = (
+            self.payload,
+            {"action": []},
+            {"action": "start"},
+            {"action": "submit", "task_id": "t"},
+            {"action": "submit", "execution_profile_id": "p"},
+            submit | {"confirm": "no"},
+            submit | {"run_id": str(self.run_id)},
+            submit | {"allowed_paths": ["../secret"]},
+            submit | {"gate_policy_id": "g" * 101},
+            submit | {"task_id": "t\n"},
+            submit | {"execution_profile_id": None},
+            {"action": "cancel"},
+            cancel | {"run_id": 1},
+            cancel | {"execution_profile_id": "p"},
+            {"action": "resume"},
+            resume | {"run_id": "bad"},
+            resume | {"task_id": "t"},
+            resume | {"execution_profile_id": "p\x00"},
+        )
+        valid = json.dumps(submit).encode()
+        for raw in (
+            b"{",
+            b"[]",
+            b"null",
+            b'{"action":"cancel",' + valid[1:],
+            valid.ljust(views.MAX_BODY_BYTES + 1),
+            *(json.dumps(v).encode() for v in invalid),
+        ):
+            with self.subTest(raw=raw[:200]):
+                request = self.factory.post("/", raw, content_type="application/json")
+                request.user = self.operator
+                request.session = SessionStore()
+                self.assert_error(views.step_up_begin(request), 400, "invalid_request")
+                self.assertNotIn(step_up.STEP_UP_PENDING_SESSION_KEY, request.session)
+        self.audit.assert_not_called()
+
+    def test_step_up_binds_action_and_normalizes_defaults(self) -> None:
+        cases: tuple[tuple[step_up.Action, dict[str, Any]], ...] = (
+            ("submit", self.payload),
+            ("submit", self.payload | {"gate_policy_id": "r0-default"}),
+            ("cancel", {"run_id": self.run_id.hex.upper()}),
+            ("resume", {"run_id": str(self.run_id)}),
+            ("resume", {"run_id": self.run_id.hex, "execution_profile_id": "other"}),
+        )
+        submissions = []
+        for action, fields in cases:
+            with self.subTest(action=action, fields=fields):
+                raw = json.dumps({"action": action, **fields}).encode().ljust(views.MAX_BODY_BYTES)
+                request = self.factory.post("/", raw, content_type="application/json")
+                request.user = self.operator
+                request.session = SessionStore()
+                response = views.step_up_begin(request)
+                self.assertEqual(response.status_code, 200)
+                result = json.loads(response.content)
+                digest = step_up.action_contract_sha256(action, **fields)
+                self.assertEqual(
+                    result,
+                    {
+                        "reauth_url": "/accounts/google/login/",
+                        "confirm": step_up.expected_confirmation(action, **fields),
+                        "contract_sha256": digest,
+                        "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,
+                    },
+                )
+                target = "devctl:task:R0-012" if action == "submit" else f"devctl:run:{self.run_id}"
+                pending = request.session[step_up.STEP_UP_PENDING_SESSION_KEY]
+                self.assertEqual((pending["target"], pending["contract_sha256"]), (target, digest))
+                self.assertNotIn(step_up.STEP_UP_GRANT_SESSION_KEY, request.session)
+                audit = self.audit.call_args.kwargs
+                self.assertEqual(
+                    (audit["target"], audit["decision"], audit["result"]), (target, "step_up_initiated", "success")
+                )
+                self.assertEqual(audit["detail"]["contract_sha256"], digest)
+                self.assertNotIn("confirm", audit["detail"])
+                if action == "submit":
+                    self.assertEqual(audit["detail"]["gate_policy_id"], "r0-default")
+                    submissions.append(result)
+        self.assertEqual(submissions[0], submissions[1])
+
     def test_invalid_json_and_non_objects(self) -> None:
         for body in (b"{", b"\xff", b"null", b"[]", b'"string"', b"1"):
             with self.subTest(body=body):
                 self.assert_error(views.submit(self.post(body)), 400, "invalid_request")
-                self.assert_error(views.resume(self.post(body), self.run_id), 400, "invalid_request")
+                self.assert_error(views.resume(self.post(body, "resume"), self.run_id), 400, "invalid_request")
         self.assert_error(views.submit(self.post(b"")), 400, "invalid_request")
 
     def test_submission_requires_both_ids(self) -> None:
@@ -275,23 +402,28 @@ class OperatorViewTests(SimpleTestCase):
             "invalid_request",
         )
         self.assert_error(
-            views.resume(self.post(b'{"unknown": "x"}'), self.run_id),
+            views.resume(self.post(b'{"unknown": "x"}', "resume"), self.run_id),
             400,
             "invalid_request",
         )
 
     def test_http_methods_and_csrf_enforced(self) -> None:
         # Patch _operator so ONLY CSRF middleware can return 403; @csrf_exempt would instead reach the view (400).
-        with patch.object(views, "_operator", return_value=self.actor):
+        with (
+            patch.object(views, "_operator", return_value=self.actor),
+            patch.object(step_up, "check_step_up_present", return_value=0) as freshness,
+        ):
             enforced = Client(enforce_csrf_checks=True)
             self.assertEqual(enforced.get("/api/dev/runs").status_code, 405)
             csrf_denied = enforced.post("/api/dev/runs", b"{}", content_type="application/json")
             self.assertEqual(csrf_denied.status_code, 403)
             self.assertNotEqual(csrf_denied.headers.get("Content-Type"), "application/json")
             self.assertNotIn(b'"forbidden"', csrf_denied.content)
+            freshness.assert_not_called()
             # Same request without CSRF check reaches the view and fails body validation (400).
             bypassed = Client(enforce_csrf_checks=False).post("/api/dev/runs", b"{}", content_type="application/json")
             self.assertEqual(bypassed.status_code, 400)
+            freshness.assert_called_once()
 
     def test_allowed_paths_accepted_boundaries(self) -> None:
         boundary_payload = self.payload | {"allowed_paths": ["x" * 256] + [f"dir/f{i}.py" for i in range(99)]}
@@ -300,7 +432,7 @@ class OperatorViewTests(SimpleTestCase):
             patch.object(controller, "submit") as submit,
             patch.object(controller, "run_report", return_value={"id": str(self.run_id)}),
         ):
-            response = views.submit(self.post(json.dumps(boundary_payload).encode()))
+            response = views.submit(self.confirmed("submit", **boundary_payload))
             self.assertEqual(response.status_code, 200)
             self.assertEqual(len(submit.call_args.kwargs["allowed_paths"]), 100)
 
@@ -333,7 +465,7 @@ class OperatorViewTests(SimpleTestCase):
             patch.object(controller, "submit") as submit,
             patch.object(controller, "run_report", return_value=report) as run_report,
         ):
-            response = views.submit(self.post(json.dumps(self.payload).encode()))
+            response = views.submit(self.confirmed("submit", **self.payload))
             self.assertEqual(response.status_code, 200)
             self.assertEqual(json.loads(response.content), report)
             submit.assert_called_once_with(
@@ -353,17 +485,20 @@ class OperatorViewTests(SimpleTestCase):
             self.assertEqual(views.detail(get, self.run_id).status_code, 200)
             lookup.assert_called_once_with(id=self.run_id)
             report.assert_called_with(lookup.return_value)
-            self.assertEqual(views.cancel(self.post(b""), self.run_id).status_code, 200)
+            self.assertEqual(
+                views.cancel(self.confirmed("cancel"), self.run_id).status_code,
+                200,
+            )
             cancel.assert_called_once_with(self.run_id, self.actor)
             report.assert_called_with(cancel.return_value)
-            request = self.post(b'{"execution_profile_id":"other"}')
+            request = self.confirmed("resume", execution_profile_id="other")
             self.assertEqual(views.resume(request, self.run_id).status_code, 200)
             requeue.assert_called_once_with(self.run_id, self.actor, "other")
             report.assert_called_with(requeue.return_value)
-            self.assertEqual(views.resume(self.post(b"{}"), self.run_id).status_code, 200)
+            request = self.confirmed("resume")
+            self.assertEqual(views.resume(request, self.run_id).status_code, 200)
             requeue.assert_called_with(self.run_id, self.actor, None)
-            self.assertEqual(views.resume(self.post(b""), self.run_id).status_code, 200)
-            requeue.assert_called_with(self.run_id, self.actor, None)
+            self.assert_error(views.resume(self.post(b"", "resume"), self.run_id), 403, "confirmation_required")
 
     def test_not_found_and_refused(self) -> None:
         get = self.factory.get("/")
@@ -371,4 +506,8 @@ class OperatorViewTests(SimpleTestCase):
         with patch.object(DevelopmentRun.objects, "get", side_effect=DevelopmentRun.DoesNotExist):
             self.assert_error(views.detail(get, self.run_id), 404, "not_found")
         with patch.object(controller, "request_cancel", side_effect=controller.Refused("state:CANCELLED")):
-            self.assert_error(views.cancel(self.post(b""), self.run_id), 409, "state:CANCELLED")
+            self.assert_error(
+                views.cancel(self.confirmed("cancel"), self.run_id),
+                409,
+                "state:CANCELLED",
+            )

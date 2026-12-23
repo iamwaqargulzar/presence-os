@@ -9,10 +9,11 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
 
-from presence_core.devctl import controller
+from presence_core.devctl import controller, step_up
 from presence_core.devctl.models import DevelopmentRun
 
 View = Callable[..., HttpResponse]
@@ -22,19 +23,21 @@ class InvalidRequest(Exception):
     """The request body is malformed or has invalid fields."""
 
 
+MAX_BODY_BYTES = 16384
+MAX_ID_LENGTH = 100
+MAX_CONFIRM_LENGTH = 300
 MAX_ALLOWED_PATHS = 100
 MAX_PATH_LENGTH = 256
-SUBMIT_KEYS = frozenset({"task_id", "execution_profile_id", "gate_policy_id", "allowed_paths"})
-RESUME_KEYS = frozenset({"execution_profile_id"})
+ACTION_FIELDS = {
+    "submit": {"task_id", "execution_profile_id", "gate_policy_id", "allowed_paths"},
+    "cancel": set(),
+    "resume": {"execution_profile_id"},
+}
 
 
-def _clean_str(value: object) -> str:
-    if not isinstance(value, str) or "\x00" in value or not value.strip():
+def _clean_str(value: object, limit: int) -> str:
+    if not isinstance(value, str) or len(value) > limit or not value.isprintable() or not value.strip():
         raise InvalidRequest
-    try:
-        value.encode("utf-8")  # reject lone surrogates that PostgreSQL refuses (review m4)
-    except UnicodeEncodeError as exc:
-        raise InvalidRequest from exc
     return value
 
 
@@ -43,8 +46,8 @@ def _clean_allowed_paths(value: object) -> list[str]:
         raise InvalidRequest
     out: list[str] = []
     for item in value:
-        pattern = _clean_str(item)
-        if len(pattern) > MAX_PATH_LENGTH or pattern.startswith(("/", "\\")):
+        pattern = _clean_str(item, MAX_PATH_LENGTH)
+        if pattern.startswith(("/", "\\")):
             raise InvalidRequest
         parts = pattern.replace("\\", "/").split("/")
         if ".." in parts:
@@ -53,23 +56,82 @@ def _clean_allowed_paths(value: object) -> list[str]:
     return out
 
 
-def _body(request: HttpRequest, *, allowed_keys: frozenset[str], allow_empty: bool = False) -> dict[str, Any]:
-    raw = request.body
-    if allow_empty and not raw.strip():
-        return {}
+def _bounded_body(request: HttpRequest) -> bytes:
     try:
-        body = json.loads(raw)
+        raw = request.body
+    except RequestDataTooBig as exc:
+        raise InvalidRequest from exc
+    if len(raw) > MAX_BODY_BYTES:
+        raise InvalidRequest
+    return raw
+
+
+def _json_object(raw: bytes) -> dict[str, Any]:
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise InvalidRequest
+        return fields
+
+    try:
+        body = json.loads(raw, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError) as exc:
         raise InvalidRequest from exc
-    if not isinstance(body, dict) or not set(body).issubset(allowed_keys):
+    if not isinstance(body, dict):
         raise InvalidRequest
-    for field in ("task_id", "execution_profile_id"):
+    return body
+
+
+def _validate_fields(action: step_up.Action, body: dict[str, Any]) -> None:
+    if not body.keys() <= ACTION_FIELDS[action]:
+        raise InvalidRequest
+    if action == "submit":
+        if not {"task_id", "execution_profile_id"} <= body.keys():
+            raise InvalidRequest
+        body.setdefault("gate_policy_id", step_up.DEFAULT_GATE_POLICY_ID)
+        body["allowed_paths"] = _clean_allowed_paths(body.get("allowed_paths", []))
+    for field in ("task_id", "execution_profile_id", "gate_policy_id"):
         if field in body:
-            _clean_str(body[field])
-    if "gate_policy_id" in body:
-        _clean_str(body["gate_policy_id"])
-    if "allowed_paths" in body:
-        body["allowed_paths"] = _clean_allowed_paths(body["allowed_paths"])
+            _clean_str(body[field], MAX_ID_LENGTH)
+
+
+def _target(action: step_up.Action, body: dict[str, Any], run_id: uuid.UUID | None) -> str:
+    return f"devctl:task:{body['task_id']}" if action == "submit" else f"devctl:run:{run_id}"
+
+
+def _audit_detail(body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "gate_policy_id": body.get("gate_policy_id"),
+        "allowed_paths": body.get("allowed_paths", []),
+        "execution_profile_id": body.get("execution_profile_id"),
+    }
+
+
+def _confirmed_body(
+    request: HttpRequest, operator: str, action: step_up.Action, run_id: uuid.UUID | None = None
+) -> dict[str, Any]:
+    raw = _bounded_body(request)
+    step_up.check_step_up_present(
+        request,
+        actor=operator,
+        user_id=request.user.pk,
+        action=action,
+        target="devctl:submit" if action == "submit" else f"devctl:run:{run_id}",
+    )
+    body = {} if action != "submit" and not raw.strip() else _json_object(raw)
+    confirm = _clean_str(body.pop("confirm"), MAX_CONFIRM_LENGTH) if "confirm" in body else None
+    _validate_fields(action, body)
+    step_up.verify_and_consume_step_up(
+        request,
+        actor=operator,
+        user_id=request.user.pk,
+        action=action,
+        target=_target(action, body, run_id),
+        contract_sha256=step_up.action_contract_sha256(action, run_id=run_id, **body),
+        expected_confirm=step_up.expected_confirmation(action, run_id=run_id, **body),
+        provided_confirm=confirm,
+        audit_detail=_audit_detail(body),
+    )
     return body
 
 
@@ -93,6 +155,8 @@ def operator_only(view: Callable[..., dict[str, Any]]) -> View:
             return JsonResponse({"error": "forbidden"}, status=403)
         try:
             return JsonResponse(view(request, operator, *args, **kwargs))
+        except step_up.StepUpError as e:
+            return JsonResponse({"error": e.code}, status=403)
         except InvalidRequest:
             return JsonResponse({"error": "invalid_request"}, status=400)
         except controller.Refused as e:
@@ -105,17 +169,52 @@ def operator_only(view: Callable[..., dict[str, Any]]) -> View:
 
 @require_POST
 @operator_only
-def submit(request: HttpRequest, operator: str) -> dict[str, Any]:
-    body = _body(request, allowed_keys=SUBMIT_KEYS)
-    if "task_id" not in body or "execution_profile_id" not in body:
+def step_up_begin(request: HttpRequest, operator: str) -> dict[str, Any]:
+    body = _json_object(_bounded_body(request))
+    action = body.pop("action", None)
+    if action not in ("submit", "cancel", "resume"):
         raise InvalidRequest
+    run_id = None
+    if action != "submit":
+        raw_id = _clean_str(body.pop("run_id", None), MAX_ID_LENGTH)
+        try:
+            run_id = uuid.UUID(raw_id)
+        except ValueError as exc:
+            raise InvalidRequest from exc
+    _validate_fields(action, body)
+    target = _target(action, body, run_id)
+    contract_sha256 = step_up.action_contract_sha256(action, run_id=run_id, **body)
+    expected_confirm = step_up.expected_confirmation(action, run_id=run_id, **body)
+    step_up.begin_step_up(
+        request, user_id=request.user.pk, action=action, target=target, contract_sha256=contract_sha256
+    )
+    step_up.record_step_up_audit(
+        actor=operator,
+        action=action,
+        result="success",
+        target=target,
+        decision="step_up_initiated",
+        detail={**_audit_detail(body), "contract_sha256": contract_sha256},
+    )
+    return {
+        "reauth_url": "/accounts/google/login/",
+        "confirm": expected_confirm,
+        "contract_sha256": contract_sha256,
+        "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,
+    }
+
+
+@require_POST
+@operator_only
+def submit(request: HttpRequest, operator: str) -> dict[str, Any]:
+    body = _confirmed_body(request, operator, "submit")
     run = controller.submit(
         controller.Config.from_settings(),
         task_id=body["task_id"],
         execution_profile_id=body["execution_profile_id"],
-        gate_policy_id=body.get("gate_policy_id", "r0-default"),
+        gate_policy_id=body["gate_policy_id"],
         started_by=operator,
-        allowed_paths=body.get("allowed_paths", []),
+        allowed_paths=body["allowed_paths"],
     )
     return controller.run_report(run)
 
@@ -129,11 +228,12 @@ def detail(request: HttpRequest, operator: str, run_id: uuid.UUID) -> dict[str, 
 @require_POST
 @operator_only
 def cancel(request: HttpRequest, operator: str, run_id: uuid.UUID) -> dict[str, Any]:
+    _confirmed_body(request, operator, "cancel", run_id)
     return controller.run_report(controller.request_cancel(run_id, operator))
 
 
 @require_http_methods(["POST"])
 @operator_only
 def resume(request: HttpRequest, operator: str, run_id: uuid.UUID) -> dict[str, Any]:
-    body = _body(request, allowed_keys=RESUME_KEYS, allow_empty=True)
+    body = _confirmed_body(request, operator, "resume", run_id)
     return controller.run_report(controller.requeue(run_id, operator, body.get("execution_profile_id")))
