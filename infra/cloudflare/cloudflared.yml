@@ -1,5 +1,5 @@
-# cloudflared ingress (locally managed tunnel). Every hostname goes to Caddy, which routes by host
-# and answers 404 for anything unknown; DNS decides which hostnames reach the tunnel at all.
+# cloudflared ingress (locally managed tunnel). Only the hostnames named here reach Caddy, which
+# routes by host; cloudflared answers 404 for every other hostname, whatever DNS points at the tunnel.
 # The console rule makes cloudflared itself reject requests without a valid Cloudflare Access token, so a
 # deleted or misconfigured Access application fails closed instead of exposing the console.
 ingress:
@@ -10,4 +10,6 @@ ingress:
         required: true
         teamName: REPLACE-team          # Zero Trust team name (the <team>.cloudflareaccess.com prefix)
         audTag: [REPLACE-aud-tag]       # Application Audience (AUD) tag of the console Access application
-  - service: http://127.0.0.1:8080
+  - hostname: edge-test.iamwaqargulzar.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404

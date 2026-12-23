@@ -19,19 +19,35 @@ TENANT_A = UUID("00000000-0000-4000-8000-00000000000a")
 TENANT_B = UUID("00000000-0000-4000-8000-00000000000b")
 
 # Owner-role use belongs only in migrations and test helpers; setting the tenant only in tenancy.py (review F1, F2).
-_MIGRATOR_USE = re.compile(r"""using\s*[(=]\s*["']migrator["']|connections\s*\[\s*["']migrator["']\s*\]""")
-_TENANT_SET = re.compile(r"\bSET\s+(?:SESSION\s+|LOCAL\s+)?presence\.|set_config\s*\(", re.IGNORECASE)
+_MIGRATOR_USE = re.compile(
+    r"""(?:using|db_manager)\s*[(=]\s*["']migrator["']"""
+    r"""|connections\s*(?:\.\s*databases\s*)?\[\s*["']migrator["']\s*\]"""
+)
+_TENANT_SET = re.compile(
+    r"\bSET\s+(?:SESSION\s+|LOCAL\s+)?(?:presence\.|ROLE\b(?!\s*=))"  # not `UPDATE ... SET role = ...`, a column
+    r"|\bSET\b[^;]{0,120}\bTENANT_SETTING\b"  # f-string, %, + or .format() with the constant
+    r"|set_config\s*\(",
+    re.IGNORECASE,
+)
 _TEST_FILES = {"tests.py", "rls_testing.py"}
+_SKIPPED_DIRS = {"migrations", "node_modules"}
+# Commands the owner runs at a terminal may use the migrator alias; like all other code they may not set the tenant.
+_OWNER_COMMANDS = ("/presence_core/management/commands/devctl.py",)
+_APPS = Path(__file__).resolve().parents[2]
 
 
-def forbidden_db_access(root: Path) -> list[str]:
-    """Python files under `root` that use the migrator alias or set the tenant setting outside the allowed places."""
+def forbidden_db_access(root: Path = _APPS) -> list[str]:
+    """Python files under `root` (default: all of apps/) that use the migrator alias, switch role or set the tenant
+    setting outside the allowed places."""
     hits = []
     for path in sorted(root.rglob("*.py")):
-        if path.name in _TEST_FILES or path.name.startswith("test_") or "migrations" in path.parts:
+        if path.name in _TEST_FILES or path.name.startswith("test_") or _SKIPPED_DIRS & set(path.parts):
             continue
         text = path.read_text(encoding="utf-8")
-        if _MIGRATOR_USE.search(text) or (path.name != "tenancy.py" and _TENANT_SET.search(text)):
+        owner_command = path.as_posix().endswith(_OWNER_COMMANDS)
+        if (not owner_command and _MIGRATOR_USE.search(text)) or (
+            path.name != "tenancy.py" and _TENANT_SET.search(text)
+        ):
             hits.append(str(path.relative_to(root)))
     return hits
 

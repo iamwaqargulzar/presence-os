@@ -1,7 +1,5 @@
 import { type NextRequest, NextResponse } from "next/server";
 
-// Incoming IDs are untrusted: accept only short plain tokens so they cannot forge log lines.
-const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 // W3C Trace Context (version-traceid-parentid-flags); all-zero IDs are invalid.
 const TRACEPARENT = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
 
@@ -18,9 +16,9 @@ function incomingTraceId(traceparent: string): string | undefined {
 }
 
 export function proxy(request: NextRequest) {
-  const incoming = request.headers.get("x-request-id") ?? "";
-  const requestId = SAFE_ID.test(incoming) ? incoming : crypto.randomUUID().replaceAll("-", "");
-  // This is the public edge: never continue a caller's trace, or an outsider could join another tenant's trace.
+  // This is the public edge: never keep a caller's request ID, which would let it choose the ID in audit records,
+  // and never continue its trace, or an outsider could join another tenant's trace.
+  const requestId = crypto.randomUUID().replaceAll("-", "");
   // The caller's trace ID is kept only as a logged link (OpenTelemetry advice for untrusted boundaries).
   const linked = incomingTraceId(request.headers.get("traceparent") ?? "");
   const trace = hex(16);
@@ -48,4 +46,5 @@ export function proxy(request: NextRequest) {
   return response;
 }
 
-export const config = { matcher: "/((?!_next/static|_next/image|favicon.ico).*)" };
+// Anchored, so that only these exact paths skip the proxy and a look-alike such as /favicon.icoX does not.
+export const config = { matcher: "/((?!_next/static/|_next/image$|favicon\\.ico$).*)" };

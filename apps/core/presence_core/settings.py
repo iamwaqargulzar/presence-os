@@ -4,9 +4,16 @@ import os
 from pathlib import Path
 from typing import Any
 
+from django.core.exceptions import ImproperlyConfigured
+
 SECRET_KEY = os.environ["PRESENCE_SECRET_KEY"]
 DEBUG = os.environ.get("PRESENCE_DEBUG") == "1"
 ALLOWED_HOSTS = os.environ.get("PRESENCE_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",")
+if DEBUG and set(ALLOWED_HOSTS) - {"127.0.0.1", "localhost"}:
+    raise ImproperlyConfigured("PRESENCE_DEBUG may only be enabled for localhost/127.0.0.1")
+# TLS ends at Cloudflare; Caddy sets this header on every console request, replacing any value the client sent.
+SECURE_PROXY_SSL_HEADER = None if DEBUG else ("HTTP_X_FORWARDED_PROTO", "https")
+X_FRAME_OPTIONS = "DENY"
 
 ROOT_URLCONF = "presence_core.urls"
 INSTALLED_APPS = [
@@ -26,6 +33,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "presence_core.observability.RequestIdMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -42,12 +50,17 @@ TEMPLATES = [
 ]
 # Two roles (R0-003, docs/security/database-tenancy-rls.md): the runtime role serves requests under
 # row-level security and owns nothing; the migration role owns the schema and only runs migrations.
-_DB = {
+_DB: dict[str, Any] = {
     "ENGINE": "django.db.backends.postgresql",
     "NAME": os.environ.get("PRESENCE_DB_NAME", "presence_dev"),
     "HOST": os.environ.get("PRESENCE_DB_HOST", "127.0.0.1"),
     "PORT": os.environ.get("PRESENCE_DB_PORT", "15432"),
 }
+# A database on another host must prove its identity; its CA comes from libpq's PGSSLROOTCERT or ~/.postgresql/root.crt.
+_REMOTE_DB = _DB["HOST"] not in ("", "127.0.0.1", "localhost", "::1")
+_SSLMODE = os.environ.get("PRESENCE_DB_SSLMODE") or ("verify-full" if _REMOTE_DB and not DEBUG else "")
+if _SSLMODE:
+    _DB["OPTIONS"] = {"sslmode": _SSLMODE}
 DATABASES: dict[str, Any] = {
     "default": {
         **_DB,
@@ -74,6 +87,10 @@ DATABASE_ROUTERS = ["presence_core.tenancy.MigrateWithMigratorOnly"]
 AUTH_USER_MODEL = "presence_identity.Person"
 AUTHENTICATION_BACKENDS = ["presence_core.identity.backends.GoogleOnlyBackend"]
 SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = not DEBUG
+# __Host- stops a sibling subdomain from planting these cookies. It needs Secure, Path=/ and no Domain (Django's
+# defaults for the last two), so it cannot be used over plain HTTP in development.
+SESSION_COOKIE_NAME = "sessionid" if DEBUG else "__Host-sessionid"
+CSRF_COOKIE_NAME = "csrftoken" if DEBUG else "__Host-csrftoken"
 SESSION_COOKIE_AGE = 60 * 60 * 12
 LOGIN_REDIRECT_URL = "/"
 SOCIALACCOUNT_ONLY = True  # removes allauth's signup, password and email-management views

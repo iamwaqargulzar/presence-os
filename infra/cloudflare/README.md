@@ -2,7 +2,7 @@
 
 Cloudflare Tunnel is the default ingress (ADR-0006); the static-IP path is in `docs/runbooks/tunnel-to-static-origin.md`. Platform DNS, tenant domains and custom hostnames come in R1/R3.
 
-`cloudflared.yml` sends every tunnel hostname to Caddy on the Edge VM; Caddy decides what each hostname serves.
+`cloudflared.yml` sends the hostnames it names to Caddy on the Edge VM, which decides what each one serves, and answers 404 for any other. A new hostname needs a rule there as well as a DNS route.
 
 ## Set up (operator, once)
 
