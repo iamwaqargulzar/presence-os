@@ -12,13 +12,18 @@ import logging
 import os
 import re
 import socket
+import stat
 import struct
+import time
 import zipfile
 import zlib
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
+
+from django.utils import timezone
 
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.fetch_broker import EXTERNAL_UNTRUSTED
@@ -31,6 +36,9 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # ADR-0033
 MAX_ARCHIVE_ENTRIES = 1000
 MAX_EXPANDED_BYTES = 100 * 1024 * 1024
 MAX_EXPANSION_RATIO = 100
+MAX_EXTRACTED_TEXT_BYTES = 20 * 1024 * 1024
+MAX_CLAMD_REPLY_BYTES = 4096
+_ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
 # Supported types in R0, by detected type: the extensions and declared MIME types that must agree with it.
 SUPPORTED = {
     "text/plain": ({".txt", ".md", ".csv"}, {"text/plain", "text/markdown", "text/csv"}),
@@ -42,6 +50,14 @@ _KEY = re.compile(r"^[0-9a-f-]{36}/[0-9a-f-]{36}(\.text)?$")
 
 class FileNotAvailable(Exception):
     """The file does not exist for this tenant, or has not reached AVAILABLE."""
+
+
+class FileIntegrityError(FileNotAvailable):
+    pass
+
+
+class _ExtractedTextTooLarge(Exception):
+    pass
 
 
 class ScannerUnavailable(Exception):
@@ -72,20 +88,40 @@ class LocalObjectStore:
         self.root = root
 
     def _path(self, key: str) -> Path:
-        if not _KEY.match(key):
+        if not _KEY.fullmatch(key):
             raise ValueError("invalid object key")
         return self.root / key
 
     def put(self, key: str, data: bytes) -> None:
         path = self._path(key)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        # O_EXCL: an object is written once and never replaced.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as out:
-            out.write(data)
+        tmp = path.with_name(f".{path.name}.{uuid4().hex}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                if out.write(data) != len(data):
+                    raise OSError("incomplete object write")
+                out.flush()
+                os.fsync(fd)
+            os.link(tmp, path)  # Publish only complete objects, without replacing an existing one.
+            dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(tmp)
 
     def get(self, key: str) -> bytes:
-        return self._path(key).read_bytes()
+        fd = os.open(self._path(key), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("object is not a regular file")
+            with os.fdopen(fd, "rb", closefd=False) as src:
+                return src.read()
+        finally:
+            os.close(fd)
 
 
 class ClamdScanner:
@@ -96,29 +132,72 @@ class ClamdScanner:
         self.address = (host, port)
         self.timeout = timeout
 
-    def _command(self, command: bytes, payload: bytes = b"") -> str:
+    def _command(self, command: bytes, payload: bytes = b"", *, deadline: float) -> str:
+        def remaining() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise ScannerUnavailable("clamd timeout")
+            return seconds
+
+        def connect() -> socket.socket:
+            # Configure clamd by IP to avoid blocking DNS resolution.
+            remaining()
+            last_error = OSError("no clamd addresses")
+            for family, kind, proto, _, address in socket.getaddrinfo(*self.address, type=socket.SOCK_STREAM):
+                remaining()
+                sock = None
+                try:
+                    sock = socket.socket(family, kind, proto)
+                    sock.settimeout(remaining())
+                    sock.connect(address)
+                    return sock
+                except (OSError, ScannerUnavailable) as exc:
+                    if sock is not None:
+                        sock.close()
+                    if isinstance(exc, ScannerUnavailable):
+                        raise
+                    last_error = exc
+            raise last_error
+
         try:
-            with socket.create_connection(self.address, timeout=self.timeout) as sock:
+            with connect() as sock:
+                sock.settimeout(remaining())
                 sock.sendall(b"z" + command + b"\0")
                 for start in range(0, len(payload), 65536):
                     chunk = payload[start : start + 65536]
+                    sock.settimeout(remaining())
                     sock.sendall(struct.pack(">I", len(chunk)) + chunk)
                 if command == b"INSTREAM":
+                    sock.settimeout(remaining())
                     sock.sendall(struct.pack(">I", 0))
-                reply = b""
-                while not reply.endswith(b"\0") and (part := sock.recv(4096)):
+                reply = bytearray()
+                while len(reply) < MAX_CLAMD_REPLY_BYTES:
+                    sock.settimeout(remaining())
+                    part = sock.recv(MAX_CLAMD_REPLY_BYTES - len(reply))
+                    if not part:
+                        break
                     reply += part
+                    if b"\0" in part:
+                        remaining()
+                        if len(reply) <= MAX_CLAMD_REPLY_BYTES and reply.find(b"\0") == len(reply) - 1:
+                            return reply[:-1].decode("utf-8", "replace")
+                        break
+        except TimeoutError:
+            raise ScannerUnavailable("clamd timeout") from None
         except OSError:
             raise ScannerUnavailable("clamd unreachable") from None
-        return reply.rstrip(b"\0").decode("utf-8", "replace")
+        raise ScannerUnavailable("clamd error")
 
     def scan(self, data: bytes) -> tuple[str | None, str]:
-        version = self._command(b"VERSION")
-        reply = self._command(b"INSTREAM", data)
-        if reply.endswith(" OK"):
+        deadline = time.monotonic() + self.timeout
+        version = self._command(b"VERSION", deadline=deadline)
+        if not version.startswith("ClamAV "):
+            raise ScannerUnavailable("clamd version invalid")
+        reply = self._command(b"INSTREAM", data, deadline=deadline)
+        if reply == "stream: OK":
             return None, version
-        if reply.endswith(" FOUND"):
-            return reply.removeprefix("stream: ").removesuffix(" FOUND"), version
+        if reply.startswith("stream: ") and reply.endswith(" FOUND"):
+            return reply.removeprefix("stream: ").removesuffix(" FOUND").strip() or "unnamed", version
         raise ScannerUnavailable("clamd error")  # the reply may echo input; it is not logged
 
 
@@ -135,14 +214,18 @@ def _key(file: FileObject, suffix: str = "") -> str:
     return f"{file.tenant_id}/{file.id}{suffix}"
 
 
-def _transition(file: FileObject, to: FileState, actor: str, **fields: str) -> None:
+def _transition(file: FileObject, to: FileState, actor: str, *, malware: str | None = None, **fields: str) -> None:
     """Move `file` one step, only from the state it was read in (concurrent processing cannot skip a step)."""
     previous = file.state
     with tenant_context(file.tenant_id):
-        moved = FileObject.objects.filter(pk=file.pk, state=previous).update(state=to, **fields)
+        moved = FileObject.objects.filter(pk=file.pk, state=previous).update(
+            state=to, updated_at=timezone.now(), **fields
+        )
         if not moved:
             raise RuntimeError("file changed state concurrently")
         detail = {"from": previous, "to": str(to), **fields}
+        if malware is not None:
+            detail["malware"] = malware
         append_audit(
             AuditEvent(
                 action="file.state",
@@ -169,6 +252,16 @@ def submit(tenant_id: UUID, name: str, declared_type: str, data: bytes, store: O
             size=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
         )
+        append_audit(
+            AuditEvent(
+                action="file.uploaded",
+                result="success",
+                actor=actor,
+                tenant_id=tenant_id,
+                target=f"file:{file.pk}",
+                detail={"size": len(data), "sha256": file.sha256},
+            )
+        )
     if len(data) > MAX_UPLOAD_BYTES:
         _transition(file, FileState.REJECTED, actor, rejection_reason="too_large")  # the bytes are never stored
         return file.pk
@@ -177,21 +270,26 @@ def submit(tenant_id: UUID, name: str, declared_type: str, data: bytes, store: O
     return file.pk
 
 
+def _plain_text(data: bytes | bytearray) -> str | None:
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def detect_type(data: bytes) -> str | None:
     """Type from content, never from the name. None: not a supported type."""
     if data.startswith(_ZIP_MAGIC):
         return "application/zip"
-    if b"\0" in data:
-        return None
-    try:
-        data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-    return "text/plain"
+    return "text/plain" if _plain_text(data) is not None else None
 
 
 def _check_archive(data: bytes) -> str | None:
     """Rejection reason for a zip that is unsafe to expand, or None. Counts real bytes, not the declared sizes."""
+    if data.count(b"PK\x01\x02") > MAX_ARCHIVE_ENTRIES:
+        return "archive_entries"
     limit = min(MAX_EXPANDED_BYTES, MAX_EXPANSION_RATIO * len(data))
     expanded = 0
     try:
@@ -199,9 +297,17 @@ def _check_archive(data: bytes) -> str | None:
             entries = archive.infolist()
             if len(entries) > MAX_ARCHIVE_ENTRIES:
                 return "archive_entries"
+            if sum(e.compress_size for e in entries) > len(data):
+                return "archive_corrupt"
+            if len({e.header_offset for e in entries}) != len(entries):
+                return "archive_corrupt"
             for entry in entries:
+                if entry.compress_type not in _ZIP_METHODS:
+                    return "archive_method"
                 if entry.flag_bits & 0x1:
                     return "archive_encrypted"
+                # ZipExtFile otherwise stops at the untrusted declared size, even with more data to expand.
+                entry.file_size = 1 << 62
                 with archive.open(entry) as member:
                     first = True
                     while chunk := member.read(65536):
@@ -211,7 +317,7 @@ def _check_archive(data: bytes) -> str | None:
                         expanded += len(chunk)
                         if expanded > limit:
                             return "archive_expansion"
-    except zipfile.BadZipFile, NotImplementedError, EOFError, ValueError, zlib.error:
+    except zipfile.BadZipFile, NotImplementedError, EOFError, ValueError, OverflowError, zlib.error:
         return "archive_corrupt"
     return None
 
@@ -220,16 +326,30 @@ def _extract_text(detected: str, data: bytes) -> str:
     """shortcut: parses in-process with the standard library (text and zip only); risky formats get a sandboxed
     parser (ADR-0016) when they are added."""
     if detected == "text/plain":
+        if len(data) > MAX_EXTRACTED_TEXT_BYTES:
+            raise _ExtractedTextTooLarge
         return data.decode("utf-8")
-    parts = []
+    remaining = MAX_EXTRACTED_TEXT_BYTES
+    parts: list[str] = []
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for entry in archive.infolist():
-            content = archive.read(entry)
-            if (
-                detect_type(content) == "text/plain"
-                and Path(entry.filename).suffix.lower() in SUPPORTED["text/plain"][0]
-            ):
-                parts.append(content.decode("utf-8"))
+            if entry.compress_type not in _ZIP_METHODS:
+                raise ValueError("unsupported archive method")
+            if Path(entry.filename).suffix.lower() not in SUPPORTED["text/plain"][0]:
+                continue
+            entry.file_size = 1 << 62
+            budget = remaining - (1 if parts else 0)  # Include the joining newline.
+            if budget < 0:
+                raise _ExtractedTextTooLarge
+            content = bytearray()
+            with archive.open(entry) as member:
+                while chunk := member.read(min(65536, budget - len(content) + 1)):
+                    content.extend(chunk)
+                    if len(content) > budget:
+                        raise _ExtractedTextTooLarge
+            if (text := _plain_text(content)) is not None:
+                parts.append(text)
+                remaining = budget - len(content)
     return "\n".join(parts)
 
 
@@ -262,15 +382,24 @@ def process(tenant_id: UUID, file_id: UUID, store: ObjectStore, scanner: Scanner
         _transition(file, FileState.LIMITS_CHECKED, actor)
     if file.state == FileState.LIMITS_CHECKED:
         signature, version = scanner.scan(data)
-        if signature:
-            _transition(file, FileState.REJECTED, actor, rejection_reason="malware", scan_version=version[:200])
-            logger.warning("file_malware", extra={"fields": {"file_id": str(file.pk), "signature": signature[:200]}})
+        if signature is not None:
+            _transition(
+                file,
+                FileState.REJECTED,
+                actor,
+                rejection_reason="malware",
+                scan_version=version[:200],
+                malware=signature[:200],
+            )
+            logger.warning("file_malware", extra={"fields": {"file_id": str(file.pk), "malware": signature[:200]}})
             return FileState.REJECTED
         _transition(file, FileState.SCANNED, actor, scan_version=version[:200])
     if file.state == FileState.SCANNED:
         try:
             text = _extract_text(file.detected_type, data)
-        except UnicodeDecodeError, zipfile.BadZipFile:
+        except _ExtractedTextTooLarge:
+            return reject("extracted_text_too_large")
+        except UnicodeDecodeError, zipfile.BadZipFile, EOFError, zlib.error, ValueError, OverflowError:
             return reject("parse_failed")
         try:
             store.put(_key(file, ".text"), text.encode("utf-8"))
@@ -298,4 +427,7 @@ def read_original(tenant_id: UUID, file_id: UUID, store: ObjectStore) -> tuple[b
     """The original bytes and the detected type. Anything serving them sets Content-Disposition: attachment and
     X-Content-Type-Options: nosniff, so an upload is never rendered as a page or run as a script."""
     file = _available(tenant_id, file_id)
-    return store.get(_key(file)), file.detected_type
+    data = store.get(_key(file))
+    if hashlib.sha256(data).hexdigest() != file.sha256:
+        raise FileIntegrityError(str(file_id))
+    return data, file.detected_type

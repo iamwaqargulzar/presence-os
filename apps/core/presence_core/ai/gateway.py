@@ -18,7 +18,7 @@ from uuid import UUID
 from django.conf import settings
 from django.utils.module_loading import import_string
 
-from presence_core.observability import correlate
+from presence_core.observability import correlate, correlation
 
 if TYPE_CHECKING:
     from presence_core.ai.models import ExecutionProfile
@@ -106,6 +106,11 @@ class Measure:
     grade: Grade
 
     def __post_init__(self) -> None:
+        if self.value is not None and not (
+            (type(self.value) is int and self.value >= 0)
+            or (isinstance(self.value, Decimal) and self.value.is_finite() and not self.value.is_signed())
+        ):
+            raise ValueError("measure value must be a finite non-negative int or Decimal")
         # Unavailable is stored as unavailable, never as zero.
         if (self.value is None) != (self.grade is Grade.X):
             raise ValueError("a value is unavailable (None) exactly when its grade is X")
@@ -163,12 +168,11 @@ class RunContext:
     approval_id: UUID | None = None  # a recorded operator approval (models.RunApproval) for this task_id
 
 
-# Answers "does ctx.approval_id name a recorded, unexpired approval for ctx.task_id?". Only a database lookup
-# (registry.approval_recorded) can say yes; the default says no, so a subscription profile never resolves.
-ApprovalCheck = Callable[[RunContext], bool]
+# Only a database lookup can confirm approval for this task and execution profile.
+ApprovalCheck = Callable[[RunContext, str], bool]
 
 
-def no_recorded_approvals(ctx: RunContext) -> bool:
+def no_recorded_approvals(ctx: RunContext, profile_id: str) -> bool:
     return False
 
 
@@ -196,20 +200,36 @@ def denial_reasons(
 
     `allowed_providers` is the tenant's provider policy. It may be None only for a platform run (no tenant_id).
     """
-    model = profile.model
     reasons = []
+    active_tenant = correlation().get("tenant_id")
+    if active_tenant and (ctx.tenant_id is None or active_tenant != str(ctx.tenant_id)):
+        reasons.append("tenant_context_mismatch")
+    try:
+        mode = RoutingMode(mode)
+    except ValueError:
+        reasons.append("routing_mode")
+        return reasons
+    model = profile.model
     if profile.status not in set(statuses) & EVALUABLE:  # RETIRED and REJECTED are never callable
         reasons.append(f"status:{profile.status}")
+    if profile.harness.status not in EVALUABLE:
+        reasons.append(f"harness_status:{profile.harness.status}")
+    if profile.harness.version in ("", "unpinned"):
+        reasons.append("harness_unpinned")
     if profile.credential_class == CredentialClass.OPERATOR_SUBSCRIPTION and not (
-        ctx.approval_id is not None and ctx.task_id is not None and approval_recorded(ctx)
+        ctx.approval_id is not None and ctx.task_id is not None and approval_recorded(ctx, profile.id)
     ):
         reasons.append("credential_class")  # E-061: only a recorded operator approval, never a claimed actor
-    if model.locality == "local" and (mode is RoutingMode.CLOUD_ONLY or not local_available):
+    if mode in LOCAL_MODES and not local_available:
+        reasons.append("local_inference_unavailable")
+    if mode == RoutingMode.LOCAL_ONLY and model.locality != "local":
+        reasons.append("locality")
+    if model.locality == "local" and (mode == RoutingMode.CLOUD_ONLY or not local_available):
         reasons.append("locality")
     if allowed_providers is None:
         if ctx.tenant_id is not None:
             reasons.append("provider_policy_missing")  # a tenant run without its policy fails closed
-    elif model.provider not in allowed_providers:
+    elif isinstance(allowed_providers, str | bytes) or model.provider not in allowed_providers:
         reasons.append("provider_policy")
     if operation not in model.capabilities or not set(features) <= set(model.features):
         reasons.append("capability")  # E-006
@@ -237,6 +257,10 @@ def resolve(
     allowed_providers: Collection[str] | None = None,
 ) -> ExecutionProfile:
     """The first profile configured for `task_class` that passes every filter. Raises ResolutionDenied."""
+    try:
+        mode = RoutingMode(mode)
+    except ValueError:
+        raise ResolutionDenied("invalid_routing_mode") from None
     if mode in LOCAL_MODES and not local_available:
         raise ResolutionDenied("local_inference_unavailable")  # E-062: the run pauses with this reason
     profile_ids = registry.routes.get(task_class)
@@ -287,6 +311,12 @@ class Adapter(Protocol):
     def invoke(self, call: AdapterCall) -> AdapterResult: ...
 
 
+class GatewayAdapterError(Exception):
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(f"adapter failed: {error_type}")
+
+
 @dataclass(frozen=True, kw_only=True)
 class GatewayResult:
     output: Any
@@ -320,18 +350,24 @@ class Gateway:
         max_output_tokens: int,
         timeout_seconds: float,
         features: Iterable[str] = (),
+        mode: RoutingMode = DEFAULT_ROUTING_MODE,
+        local_available: bool = False,
         statuses: Collection[Status] = ROUTABLE,
         allowed_providers: Collection[str] | None = None,  # the tenant's provider policy; None only without a tenant
     ) -> GatewayResult:
         model = profile.model
         fields_ = {"operation": operation.value, "execution_profile_id": profile.id, "provider": model.provider}
         fields_["model"] = model.provider_model_id
-        with correlate(task_id=ctx.task_id, tenant_id=ctx.tenant_id):
+        # Keep the caller's tenant visible to the policy checks and denial log.
+        outer_tenant = correlation().get("tenant_id")
+        with correlate(task_id=ctx.task_id, tenant_id=outer_tenant or ctx.tenant_id):
             reasons = denial_reasons(
                 profile,
                 ctx,
                 operation=operation,
                 features=tuple(features),
+                mode=mode,
+                local_available=local_available,
                 statuses=statuses,
                 allowed_providers=allowed_providers,
                 approval_recorded=self.approval_recorded,
@@ -344,6 +380,7 @@ class Gateway:
                 raise ResolutionDenied(*reasons)
             assert adapter is not None  # noqa: S101 (narrowing for mypy; checked above)
             started = time.monotonic()
+            error_type = None
             try:
                 result = adapter.invoke(
                     AdapterCall(
@@ -356,14 +393,18 @@ class Gateway:
                         credential_ref=profile.credential_ref or None,
                     )
                 )
-            except Exception:
-                latency = int((time.monotonic() - started) * 1000)
-                logger.error("gateway_call", extra={"fields": {**fields_, "outcome": "error", "latency_ms": latency}})
-                raise
+                # Keep measure names in values because the log redactor blanks keys containing "token".
+                usage_log = [{"measure": name, **m} for name, m in result.usage.to_json().items()]
+            except Exception as exc:
+                error_type = type(exc).__name__
             latency = int((time.monotonic() - started) * 1000)
-            # Usage numbers only; prompts and outputs may hold tenant data and are never logged. Measure names go
-            # in values, not keys: the log redactor blanks any key containing "token".
-            usage_log = [{"measure": name, **m} for name, m in result.usage.to_json().items()]
+            if error_type is not None:
+                logger.error(
+                    "gateway_call",
+                    extra={"fields": {**fields_, "outcome": "error", "error_type": error_type, "latency_ms": latency}},
+                )
+                # Raise outside the handler so __context__ cannot retain the upstream exception.
+                raise GatewayAdapterError(error_type) from None
             logger.info(
                 "gateway_call",
                 extra={"fields": {**fields_, "outcome": "success", "latency_ms": latency, "usage": usage_log}},
