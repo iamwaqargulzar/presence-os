@@ -2,6 +2,8 @@
 
 import ast
 import asyncio
+import errno
+import fcntl
 import io
 import json
 import logging
@@ -10,7 +12,9 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,7 +72,7 @@ class ArtifactDirMixin(unittest.TestCase):
 class ActivityTests(ArtifactDirMixin):
     def test_same_idempotency_key_gives_one_effect(self) -> None:
         env = ActivityEnvironment()
-        inp = EffectInput(CTX, f"reference/{TENANT_A}/req-1/apply", ArtifactRef("ab" * 32, 1))
+        inp = EffectInput(CTX, f"reference/{TENANT_A}/req-1/apply", activities.put_artifact(CTX, b"draft"))
         first = env.run(activities.apply_effect, inp)
         second = env.run(activities.apply_effect, inp)
         self.assertTrue(first.first_time)
@@ -116,35 +120,13 @@ class ActivityTests(ArtifactDirMixin):
                     env.run(activities.prepare_draft, inp)
                 self.assertEqual((err.exception.type, err.exception.non_retryable), ("BadCheckpoint", True))
 
-    def test_blob_path_refuses_traversal_without_artifact_ref(self) -> None:
-        for bad in (f"../{TENANT_B}/{SHA}", f"/{SHA}", "..", "", SHA.upper(), SHA + "\n", None):
-            with self.subTest(bad), self.assertRaises(ValueError):
-                activities._blob_path(CTX, bad)  # type: ignore[arg-type]
-
     def test_read_refuses_a_forged_reference(self) -> None:
         other = activities.put_artifact(CTX_B, b"tenant b only")
-        forged = ArtifactRef(SHA, 1)
-        object.__setattr__(forged, "sha256", f"../{TENANT_B}/{other.sha256}")  # skips __post_init__
-        with self.assertRaises(ValueError):
-            activities.read_artifact(CTX, forged)
-
-    def test_symlink_to_another_tenant_is_refused(self) -> None:
-        other = activities.put_artifact(CTX_B, b"tenant b only")
-        tenant_a, tenant_b = (self.root / "blobs" / str(t) for t in (TENANT_A, TENANT_B))
-        tenant_a.mkdir()
-        link = tenant_a / other.sha256
-        link.symlink_to(tenant_b / other.sha256)
-        with self.assertRaises(ValueError):
-            activities.read_artifact(CTX, other)
-        # A link planted after the path check: the open itself refuses it.
-        with mock.patch.object(activities, "_blob_path", return_value=link), self.assertRaises(OSError):
-            activities.read_artifact(CTX, other)
-        # The whole tenant directory replaced by a link.
-        link.unlink()
-        tenant_a.rmdir()
-        tenant_a.symlink_to(tenant_b)
-        with self.assertRaises(ValueError):
-            activities.read_artifact(CTX, other)
+        for bad in (f"../{TENANT_B}/{other.sha256}", f"/{SHA}", "..", "", SHA.upper(), SHA + "\n", None):
+            forged = ArtifactRef(SHA, other.size)
+            object.__setattr__(forged, "sha256", bad)  # skips __post_init__
+            with self.subTest(bad), self.assertRaises(ValueError):
+                activities.read_artifact(CTX, forged)
 
     def test_activities_heartbeat(self) -> None:
         env = ActivityEnvironment()
@@ -165,17 +147,17 @@ class ActivityTests(ArtifactDirMixin):
 
     def test_cancel_during_the_effect_leaves_a_complete_record(self) -> None:
         env = ActivityEnvironment()
-        real_open = os.open
+        ref = activities.put_artifact(CTX, b"draft")
+        real_link = os.link
 
-        def open_then_cancel(path: Path, flags: int, mode: int) -> int:
-            fd = real_open(path, flags, mode)
+        def link_then_cancel(*args: Any, **kwargs: Any) -> None:
+            real_link(*args, **kwargs)
             env.cancel()
-            return fd
 
-        with mock.patch.object(os, "open", open_then_cancel), self.assertRaises(CancelledError):
-            env.run(activities.apply_effect, EffectInput(CTX, "key", ArtifactRef(SHA, 1)))
+        with mock.patch.object(os, "link", link_then_cancel), self.assertRaises(CancelledError):
+            env.run(activities.apply_effect, EffectInput(CTX, "key", ref))
         (record,) = (p for p in (self.root / "effects").rglob("*") if p.is_file())
-        self.assertEqual(record.read_text(), SHA)
+        self.assertEqual(record.read_text(), f"{ref.sha256}\n")
 
     def test_revalidate_refuses_unknown_actions(self) -> None:
         activities.revalidate(CTX, "reference.apply")
@@ -185,10 +167,252 @@ class ActivityTests(ArtifactDirMixin):
 
     def test_tenants_do_not_share_effect_records(self) -> None:
         env = ActivityEnvironment()
-        ref = ArtifactRef("ab" * 32, 1)
+        ref = activities.put_artifact(CTX, b"same")
+        activities.put_artifact(CTX_B, b"same")
         a = env.run(activities.apply_effect, EffectInput(CTX, "same-key", ref))
         b = env.run(activities.apply_effect, EffectInput(CTX_B, "same-key", ref))
         self.assertTrue(a.first_time and b.first_time)
+
+
+@contextmanager
+def failing(step: str) -> Iterator[None]:
+    """Makes one step of writing a file fail the way a full disk does. Reads keep working."""
+    full = OSError(errno.ENOSPC, "disk full")
+    real_fdopen, real_close = os.fdopen, os.close
+
+    def partial_write(fd: int, mode: str, **kwargs: Any) -> Any:
+        if mode != "wb":
+            return real_fdopen(fd, mode, **kwargs)
+        os.write(fd, b"par")
+        raise full
+
+    def close(fd: int) -> None:
+        writing = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY
+        real_close(fd)
+        if writing:
+            raise full
+
+    fakes: dict[str, Any] = {"fdopen": partial_write, "close": close}
+    with mock.patch.object(os, step, fakes.get(step) or mock.Mock(side_effect=full)):
+        yield
+
+
+class StorageTests(ArtifactDirMixin):
+    """Tenant storage under tampering and disk errors (PR #23 review, B1 to B4 and B6)."""
+
+    DRAFT = b"draft"
+    REF = activities._ref(DRAFT)
+
+    def prepare(self) -> ArtifactRef:
+        return ActivityEnvironment().run(activities.prepare_draft, PrepareInput(CTX, "req-1"))
+
+    def apply(self, ref: ArtifactRef = REF) -> bool:
+        return ActivityEnvironment().run(activities.apply_effect, EffectInput(CTX, "key", ref)).first_time
+
+    def files(self, kind: str) -> list[Path]:
+        return [p for p in (self.root / kind).rglob("*") if p.is_file()]
+
+    def assert_permanent(self, error_type: str, call: Callable[[], object]) -> None:
+        with self.assertRaises(ApplicationError) as err:
+            call()
+        self.assertEqual((err.exception.type, err.exception.non_retryable), (error_type, True))
+
+    def assert_refused(self, kind: str) -> None:
+        if kind == "blobs":
+            with self.assertRaises(ValueError):
+                activities.read_artifact(CTX, self.REF)
+            self.assert_permanent("BadArtifact", self.apply)
+        elif kind == "checkpoints":
+            self.assert_permanent("BadCheckpoint", self.prepare)
+        else:
+            self.assert_permanent("BadEffect", self.apply)
+
+    def each_stored_file(self) -> Iterator[tuple[str, Path]]:
+        """Yields each kind with its valid stored file, in a fresh artifact root."""
+        names = {
+            "blobs": self.REF.sha256,
+            "checkpoints": activities._key_name("test/req-1"),  # "test" is ActivityEnvironment's workflow ID
+            "effects": activities._key_name("key"),
+        }
+        base = self.root
+        for kind, name in names.items():
+            self.root = Path(tempfile.mkdtemp(dir=base))
+            with self.subTest(kind), mock.patch.dict("os.environ", {"PRESENCE_ARTIFACT_DIR": str(self.root)}):
+                activities.put_artifact(CTX, self.DRAFT)
+                self.prepare()
+                self.apply()
+                path = self.root / kind / str(TENANT_A) / name
+                self.assertTrue(path.is_file())
+                yield kind, path
+
+    def test_symlinks_are_refused_even_with_valid_content_behind_them(self) -> None:
+        for level in range(4):  # the file, the tenant directory, the kind directory, the root
+            for kind, path in self.each_stored_file():
+                target = (path, *path.parents)[level]
+                moved = self.root.parent / f"moved-{level}-{kind}"
+                target.rename(moved)
+                target.symlink_to(moved)
+                if level < 3:
+                    self.assert_refused(kind)
+                else:
+                    with self.assertRaises(ValueError):
+                        activities.read_artifact(CTX, self.REF)
+
+    def test_non_regular_files_are_refused(self) -> None:
+        make: Callable[[Path], None]
+        for make in (os.mkfifo, os.mkdir):
+            for kind, path in self.each_stored_file():
+                path.unlink()
+                make(path)
+                self.assert_refused(kind)
+
+    def test_directory_swap_does_not_redirect_an_open_tenant_directory(self) -> None:
+        for kind in ("blobs", "checkpoints", "effects"):
+            with self.subTest(kind):
+                with activities._tenant_dir(kind, CTX_B):
+                    pass
+                tenant_a, tenant_b = (self.root / kind / str(t) for t in (TENANT_A, TENANT_B))
+                moved = self.root / f"moved-{kind}"
+                with activities._tenant_dir(kind, CTX) as fd:
+                    tenant_a.rename(moved)
+                    tenant_a.symlink_to(tenant_b)
+                    activities._write_atomic(fd, "replaced", b"a")
+                    self.assertTrue(activities._publish_once(fd, "linked", b"a"))
+                    self.assertEqual(activities._read_at(fd, "replaced", max_bytes=16), b"a")
+                self.assertEqual(list(tenant_b.iterdir()), [])
+                self.assertEqual({p.name for p in moved.iterdir()}, {"replaced", "linked"})
+
+    def test_tenant_dir_closes_all_descriptors_even_if_first_close_fails(self) -> None:
+        open_fds = len(os.listdir("/dev/fd"))
+        real_close = os.close
+        failed_once = False
+
+        def flaky_close(fd: int) -> None:
+            nonlocal failed_once
+            real_close(fd)
+            if not failed_once:
+                failed_once = True
+                raise OSError(errno.EIO, "close failed")
+
+        with mock.patch.object(os, "close", side_effect=flaky_close), self.assertRaises(OSError):
+            with activities._tenant_dir("blobs", CTX):
+                pass
+        self.assertTrue(failed_once)
+        self.assertEqual(len(os.listdir("/dev/fd")), open_fds)
+
+    def test_oversized_corrupt_records_are_refused_without_reading_all_bytes(self) -> None:
+        huge = 1 << 30  # 1 GiB sparse file; takes no disk blocks
+        activities.put_artifact(CTX, self.DRAFT)
+        self.prepare()
+        self.apply()
+        (effect,) = self.files("effects")
+        os.truncate(effect, huge)
+        self.assert_permanent("BadEffect", self.apply)
+        (checkpoint,) = self.files("checkpoints")
+        os.truncate(checkpoint, huge)
+        self.assert_permanent("BadCheckpoint", self.prepare)
+        blob = self.root / "blobs" / str(TENANT_A) / self.REF.sha256
+        os.truncate(blob, huge)
+        with self.assertRaises(ValueError):
+            activities.read_artifact(CTX, self.REF)
+        with self.assertRaises(ValueError):
+            activities.read_artifact(CTX, ArtifactRef(self.REF.sha256, huge))
+
+    def test_temp_file_substitution_before_replace_is_detected(self) -> None:
+        real_replace = os.replace
+
+        def swap_before_replace(
+            src: str, dst: str, *, src_dir_fd: int | None = None, dst_dir_fd: int | None = None
+        ) -> None:
+            self.assertIsNotNone(src_dir_fd)
+            # Keep the original inode linked elsewhere so st_nlink stays >= 1; inode comparison must still catch it.
+            os.link(src, ".kept", src_dir_fd=src_dir_fd, dst_dir_fd=src_dir_fd, follow_symlinks=False)
+            os.unlink(src, dir_fd=src_dir_fd)
+            evil = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=src_dir_fd)
+            try:
+                os.write(evil, b"forged")
+            finally:
+                os.close(evil)
+            real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with activities._tenant_dir("blobs", CTX) as fd:
+            with mock.patch.object(os, "replace", side_effect=swap_before_replace):
+                with self.assertRaisesRegex(ValueError, "substituted"):
+                    activities._write_atomic(fd, "target", b"real")
+
+    def test_failed_effect_write_leaves_nothing_and_the_retry_is_the_first(self) -> None:
+        activities.put_artifact(CTX, self.DRAFT)
+        open_fds = len(os.listdir("/dev/fd"))
+        for step in ("fdopen", "fsync", "close", "link"):
+            with self.subTest(step):
+                with failing(step), self.assertRaises(OSError):
+                    self.apply()
+                self.assertEqual(self.files("effects"), [])
+                self.assertEqual(len(os.listdir("/dev/fd")), open_fds)
+        self.assertTrue(self.apply())
+        self.assertFalse(self.apply())
+        self.assertEqual(len(self.files("effects")), 1)  # no temporary file either
+
+    def test_failed_atomic_write_leaves_no_temporary_file(self) -> None:
+        open_fds = len(os.listdir("/dev/fd"))
+        for step in ("fdopen", "fsync", "close", "replace"):
+            with self.subTest(step):
+                with failing(step), self.assertRaises(OSError):
+                    activities.put_artifact(CTX, self.DRAFT)
+                self.assertEqual(self.files("blobs"), [])
+                self.assertEqual(len(os.listdir("/dev/fd")), open_fds)
+
+    def test_bad_effect_record_is_never_reported_as_applied(self) -> None:
+        activities.put_artifact(CTX, self.DRAFT)
+        self.apply()
+        (record,) = self.files("effects")
+        for bad in ("", self.REF.sha256[:10], f"{SHA}\n"):
+            with self.subTest(bad):
+                record.write_text(bad)
+                self.assert_permanent("BadEffect", self.apply)
+        record.write_text(self.REF.sha256)  # the format before the final newline was added
+        self.assertFalse(self.apply())
+
+    def test_concurrent_effects_have_one_first(self) -> None:
+        activities.put_artifact(CTX, self.DRAFT)
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(lambda _: self.apply(), range(32)))
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(len(self.files("effects")), 1)
+
+    def test_changed_or_missing_blob_is_refused(self) -> None:
+        activities.put_artifact(CTX, self.DRAFT)
+        (blob,) = self.files("blobs")
+        for bad in (b"drafT", b"draft plus", b""):
+            with self.subTest(bad):
+                blob.write_bytes(bad)
+                self.assert_refused("blobs")
+        blob.write_bytes(self.DRAFT)
+        wrong_size = ArtifactRef(self.REF.sha256, self.REF.size + 1)
+        with self.assertRaises(ValueError):
+            activities.read_artifact(CTX, wrong_size)
+        self.assert_permanent("BadArtifact", lambda: self.apply(wrong_size))
+        blob.unlink()
+        with self.assertRaises(FileNotFoundError):
+            activities.read_artifact(CTX, self.REF)
+        self.assert_permanent("BadArtifact", self.apply)
+        self.assertEqual(self.files("effects"), [])
+
+    def test_checkpoint_with_a_changed_blob_fails_without_retry(self) -> None:
+        self.prepare()
+        (blob,) = self.files("blobs")
+        blob.write_bytes(b"x" * blob.stat().st_size)
+        self.assert_permanent("BadCheckpoint", self.prepare)
+
+    def test_checkpoint_with_a_missing_blob_is_rebuilt_only_if_it_matches(self) -> None:
+        ref = self.prepare()
+        (blob,) = self.files("blobs")
+        blob.unlink()
+        with mock.patch.object(activities, "build_draft", return_value=b"something else"):
+            self.assert_permanent("BadCheckpoint", self.prepare)
+        self.assertEqual(self.files("blobs"), [])
+        self.assertEqual(self.prepare(), ref)
+        self.assertEqual(len(activities.read_artifact(CTX, ref)), ref.size)
 
 
 def format_line(msg: str, fields: object = None, exc: Exception | None = None) -> str:
@@ -242,6 +466,101 @@ class LoggingTests(unittest.TestCase):
         ids = {k: "id-1" for k in ("workflow_id", "run_id", "trace_id", "tenant_id", "profile_id", "activity")}
         self.assertEqual(redact(ids), ids)
 
+    def test_quoted_and_custom_scheme_secrets_are_redacted_in_text(self) -> None:
+        # Every secret part contains "zq", so any left over shows up.
+        for text in (
+            '{"Authorization":"Custom zq-value"}',
+            "Authorization: Token zq1",
+            'Authorization: Digest username="zq1", response="zq2"',
+            '{"password":"zq1 zq2"}',
+            'password="zq1,zq2"',
+            "{'password': 'zq1 zq2'}",
+            r'{"password":"zq1\"zq2 zq3"}',
+            r'"{\"password\":\"zq1 zq2\"}"',
+            r'"{\"password\":\"zq1\\\"zq2 zq3\"}"',
+            'password="zq1 never closed zq2',
+            "{b'password': b'zq1 zq2'}",
+            "{'password': ['zq1 zq2', 'zq3']}",
+            "PRESENCE_SECRET_KEY=zq1",
+            "signing_key: zq1",
+            "aws_access_key='zq1 zq2'",
+            "encryption-key=zq1",
+            "hvs." + "zq1zq2zq3",
+            "GOCSPX-" + "zq1zq2zq3",
+            "redis://:zq1@cache/0",
+            "postgres://zq1:zq2@zq3@db/app",
+        ):
+            with self.subTest(text):
+                self.assertNotIn("zq", format_line(text, {"note": text, "raw": text.encode()}, ValueError(text)))
+        self.assertEqual(redact('{"password":"a b","kept":"yes"}'), f'{{"{REDACTED},"kept":"yes"}}')
+
+    def test_containers_are_redacted_before_they_become_text(self) -> None:
+        secrets: tuple[object, ...] = (
+            {b"password": b"zq1 zq2"},
+            {"Authorization": "Custom zq1"},
+            {"signing_key": ["zq1", {"a": "zq2"}]},
+            ("password", "zq1 zq2"),
+            [(b"authorization", b"Custom zq1")],
+            {("api_key", "zq1 zq2")},
+        )
+        for value in secrets:
+            with self.subTest(repr(value)):
+                line = format_line("m", {"value": value})
+                self.assertNotIn("zq", line)
+                record = logging.LogRecord("n", logging.INFO, "f", 1, "n=%d v=%s", (1, value), None)
+                self.assertNotIn("zq", JsonFormatter().format(record))
+                self.assertNotIn("zq", format_line(value))  # type: ignore[arg-type]
+        self.assertEqual(redact([("activity", "x"), b"text"]), [["activity", "x"], "text"])
+
+    def test_interpolated_secrets_and_exception_containers_are_redacted(self) -> None:
+        rec = logging.LogRecord("n", logging.INFO, "f", 1, "password=%s user=%s", ("zq1 zq2,zq3", "alice"), None)
+        line = JsonFormatter().format(rec)
+        self.assertNotIn("zq", line)
+        self.assertIn("alice", line)
+
+        rec_map = logging.LogRecord(
+            "n", logging.INFO, "f", 1, "password=%(p)s user=%(u)s", {"p": "zq1 zq2", "u": "bob"}, None
+        )
+        line_map = JsonFormatter().format(rec_map)
+        self.assertNotIn("zq", line_map)
+        self.assertIn("bob", line_map)
+
+        rec_single_dict = logging.LogRecord("n", logging.INFO, "f", 1, "payload=%s", ({"password": "zq1 zq2"},), None)
+        self.assertNotIn("zq", JsonFormatter().format(rec_single_dict))
+
+        exc = ValueError([("Authorization", "Custom zq1 zq2")])
+        self.assertNotIn("zq", format_line("failed", exc=exc))
+        _, end = self.scope_lines(exc)
+        self.assertNotIn("zq", json.dumps(end))
+
+        unquoted_exc = ValueError("password=zq1 zq2,zq3")
+        self.assertNotIn("zq", format_line("failed", exc=unquoted_exc))
+        _, end2 = self.scope_lines(unquoted_exc)
+        self.assertNotIn("zq", json.dumps(end2))
+        self.assertEqual(redact("password=zq1 zq2,zq3 user=alice"), f"{REDACTED} user=alice")
+
+    def test_numbers_json_cannot_hold_become_text(self) -> None:
+        def refuse(constant: str) -> None:
+            self.fail(f"{constant} is not JSON")
+
+        inf = float("inf")
+        line = format_line("m", {"nan": float("nan"), "list": [inf, -inf], "ok": 1.5})
+        entry = json.loads(line, parse_constant=refuse)
+        self.assertEqual((entry["nan"], entry["list"], entry["ok"]), ("nan", ["inf", "-inf"], 1.5))
+
+    def test_logging_problems_never_hide_the_original_error(self) -> None:
+        class BrokenError(Exception):
+            def __str__(self) -> str:
+                raise RuntimeError("broken __str__")
+
+        _, end = self.scope_lines(BrokenError())
+        self.assertEqual((end["error_type"], end["error"]), ("BrokenError", "<unprintable BrokenError>"))
+        self.assertIn("<unprintable BrokenError>", format_line("m", exc=BrokenError()))
+        record = logging.LogRecord("n", logging.INFO, "f", 1, "m %s", (BrokenError(),), None)
+        self.assertEqual(json.loads(JsonFormatter().format(record))["msg"], "m %s <unprintable arguments>")
+        with mock.patch.object(activities.logger, "warning", side_effect=RuntimeError("logging is down")):
+            self.scope_lines(ValueError("original"))  # asserts that this same error comes out
+
     def test_nesting_is_bounded(self) -> None:
         loop: list[object] = []
         loop.append(loop)
@@ -257,7 +576,18 @@ class LoggingTests(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(entry["ts"]).utcoffset(), timedelta(0))
 
     def test_redaction_does_not_backtrack(self) -> None:
-        for unit in ("eyJ", "eyJaaaa.", "a.", "token ", "://a:"):
+        for unit in (
+            "eyJ",
+            "eyJaaaa.",
+            "a.",
+            "token ",
+            "://a:",
+            'token="',
+            "token=\\",
+            "token=[",
+            "a\\",
+            "authorization ",
+        ):
             with self.subTest(unit):
                 started = time.perf_counter()
                 redact(unit * (100 * 1024 // len(unit)))

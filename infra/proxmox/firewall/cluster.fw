@@ -12,7 +12,8 @@ policy_out: ACCEPT
 [IPSET inference] # private inference host (optional; may be powered off)
 192.0.2.50 # REPLACE: inference host LAN address
 
-# IPv6 entries, in order: unspecified, loopback, NAT64 (would reach private IPv4), unique-local, link-local, multicast.
+# IPv6 entries, in order: unspecified, loopback, IPv4-mapped, NAT64 and local-use NAT64 (would reach private IPv4),
+# discard-only, documentation, unique-local, link-local, multicast.
 [IPSET private] # not on the public Internet: IPv4 special ranges and the IPv6 ranges named above
 0.0.0.0/8
 10.0.0.0/8
@@ -25,7 +26,11 @@ policy_out: ACCEPT
 240.0.0.0/4
 ::/128
 ::1/128
+::ffff:0:0/96
 64:ff9b::/96
+64:ff9b:1::/48
+100::/64
+2001:db8::/32
 fc00::/7
 fe80::/10
 ff00::/8
