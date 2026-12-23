@@ -27,11 +27,16 @@ class PresenceCoreConfig(AppConfig):
     name = "presence_core"
 
     def ready(self) -> None:
+        from allauth.socialaccount.signals import pre_social_login
         from django.conf import settings
+        from django.contrib.auth.signals import user_logged_in
 
+        from presence_core.devctl.step_up import preserve_pending_intent, record_auth_time
         from presence_core.tenancy import reset_tenant_setting
 
         check_no_runtime_migrator(settings.DATABASES, sys.argv)
+        pre_social_login.connect(preserve_pending_intent, dispatch_uid="presence_preserve_step_up_intent")
+        user_logged_in.connect(record_auth_time, dispatch_uid="presence_record_auth_time")
         request_started.connect(reset_tenant_setting, dispatch_uid="presence_reset_tenant_setting")
         from presence_core.ai.registry import sync_registry
 
