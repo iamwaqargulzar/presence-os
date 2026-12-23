@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-Current as of 2026-12-22.
+Current as of 2026-12-23.
 
 Accepted decisions in this directory are authoritative unless superseded by a later accepted ADR.
 
@@ -63,3 +63,4 @@ Titles and statuses are read from each file; the file controls if they differ. "
 
 - ADR-0032 originally specified a private repository. ADR-0035 (decision 5) records that the owner made it public on 2026-11-25.
 - ADR-0041 to ADR-0044 (development sandbox accounts, API-key proxy, harness login risk, in-house egress proxy) are **Proposed** in PR #14 (R0-012). Their files are not on `main` until that pull request merges; add their rows then.
+- ADR-0045 (identity transactional audit ledger, `session_epoch`, and scoped invitation revocation, amending ADR-0039) is **Proposed** in PR #15 (`338913d`). Its file is not on `main` until PR #15 merges; add its row then.

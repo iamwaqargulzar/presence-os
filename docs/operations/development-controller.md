@@ -2,7 +2,7 @@
 
 > R0-011, 2026-12-02. Decision: [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md). Code: `apps/core/presence_core/devctl/`.
 
-Runbook checked on 2026-12-22. [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md) remains Proposed.
+Runbook checked on 2026-12-23. [ADR-0040](../adrs/ADR-0040-in-repo-development-controller.md) remains Proposed.
 
 Before a real run, verify Worker VM isolation using the [pre-audit checklist](../../evidence/R0/R0-010/pre-audit-2026-12-22.md#5-owner-decisions-and-hardwarelive-drills-required-to-close-r0-010). The development controller checks one task contract and can produce a candidate branch. It runs on the Worker VM only, spends no LLM tokens itself, and never merges: the candidate becomes a pull request that the owner reviews.
 
@@ -26,7 +26,7 @@ All commands are `uv run python apps/core/manage.py devctl <action>`.
 | `cancel <run> --operator <you>` | Asks the controller to stop the run. The controller driving it kills the whole process tree, releases the lease and removes the worktrees. |
 | `requeue <run> --operator <you> [--profile <other>]` | Puts a BUDGET_EXHAUSTED, BLOCKED or ORPHANED run back in READY. The same profile resumes the same session; another profile starts a fresh session in the same workspace. |
 
-The [HTTP endpoints](../../apps/core/presence_core/devctl/views.py) under `/api/dev/runs` check `request.user.is_operator` for submission, inspection, cancellation and resume. R0-004 supplies the signed-in user. PR #16 (open on 2026-12-22) explicitly requires an authenticated, active operator and validates request fields. Approval is terminal-only.
+The [HTTP endpoints](../../apps/core/presence_core/devctl/views.py) under `/api/dev/runs` check `request.user.is_operator` for submission, inspection, cancellation and resume. R0-004 supplies the signed-in user. PR #16 explicitly requires an authenticated, active operator and validates request fields; PR #21 adds single-use step-up (`POST /api/dev/runs/step-up` → Google sign-in cookie rotation → contract-bound `confirm` with `SELECT FOR UPDATE` tombstone consumption, bounded by `PRESENCE_STEP_UP_MAX_AGE_SECONDS`, default 120 s / max 300 s) and a controller-signed Worker VM dispatch gate (`PRESENCE_DEVCTL_SIGNING_KEY`, >= 32 bytes, never `SECRET_KEY`, to be wired into `launch_worker` after PR #14 merges). PR #20 adds overlapping-path and per-schema migration lane serialization (E-028, E-029). Approval remains terminal-only.
 
 ## States
 `PLANNED → READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
