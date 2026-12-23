@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,7 +16,15 @@ from pathlib import Path
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
-from presence_worker.contracts import ArtifactRef, EffectInput, EffectResult, PrepareInput, TenantContext
+from presence_worker.contracts import (
+    SHA256_HEX,
+    ArtifactRef,
+    EffectInput,
+    EffectResult,
+    PrepareInput,
+    TenantContext,
+)
+from presence_worker.observability import redact
 
 logger = logging.getLogger("presence.worker")
 # shortcut: a fixed allowlist of known-harmless actions; the Action Broker (R1-003) replaces it with real checks.
@@ -42,7 +51,15 @@ def _write_atomic(path: Path, data: bytes) -> None:
 
 
 def _blob_path(ctx: TenantContext, ref_sha256: str) -> Path:
-    return _root() / "blobs" / str(ctx.tenant_id) / ref_sha256
+    """Checks the digest again, so a caller that bypasses ArtifactRef still cannot leave the tenant's directory."""
+    if not isinstance(ref_sha256, str) or not SHA256_HEX.fullmatch(ref_sha256):
+        raise ValueError("artifact reference is not a sha256 digest")
+    blobs = _root() / "blobs"
+    path = blobs / str(ctx.tenant_id) / ref_sha256
+    # Any symlink below blobs/ (the tenant directory or the blob itself) resolves somewhere else and is refused.
+    if path.resolve() != blobs.resolve() / str(ctx.tenant_id) / ref_sha256:
+        raise ValueError("artifact path leaves the tenant's directory")
+    return path
 
 
 def put_artifact(ctx: TenantContext, data: bytes) -> ArtifactRef:
@@ -56,7 +73,9 @@ def put_artifact(ctx: TenantContext, data: bytes) -> ArtifactRef:
 
 def read_artifact(ctx: TenantContext, ref: ArtifactRef) -> bytes:
     """Reads only the given tenant's blobs, so a reference taken from another tenant finds nothing."""
-    return _blob_path(ctx, ref.sha256).read_bytes()
+    # O_NOFOLLOW: a symlink planted after the check in _blob_path is refused too.
+    with os.fdopen(os.open(_blob_path(ctx, ref.sha256), os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+        return f.read()
 
 
 @contextmanager
@@ -74,8 +93,17 @@ def tenant_scope(ctx: TenantContext) -> Iterator[None]:
         "profile_id": ctx.profile_id,
         "trace_id": ctx.trace_id,
     }
-    logger.info("activity start %s", json.dumps(fields), extra={"fields": fields})
-    yield
+    logger.info("activity_start", extra={"fields": fields})
+    started = time.monotonic()
+    try:
+        yield
+    except Exception as err:  # includes Temporal's CancelledError
+        duration_ms = round((time.monotonic() - started) * 1000)
+        failure = {"duration_ms": duration_ms, "error_type": type(err).__name__, "error": redact(str(err))}
+        logger.warning("activity_failed", extra={"fields": {**fields, **failure}})
+        raise
+    duration_ms = round((time.monotonic() - started) * 1000)
+    logger.info("activity_complete", extra={"fields": {**fields, "duration_ms": duration_ms}})
 
 
 def revalidate(ctx: TenantContext, action: str) -> None:
@@ -97,11 +125,16 @@ def prepare_draft(inp: PrepareInput) -> ArtifactRef:
         if marker.exists():  # an earlier attempt finished the work; do not recompute it
             try:
                 return ArtifactRef(**json.loads(marker.read_text()))
-            except (ValueError, TypeError) as err:  # retrying cannot repair a bad record
+            except (ValueError, TypeError, KeyError) as err:  # retrying cannot repair a bad record
                 raise ApplicationError(
                     "checkpoint record is unreadable", type="BadCheckpoint", non_retryable=True
                 ) from err
-        ref = put_artifact(inp.ctx, build_draft(inp.request_key))
+        # Heartbeats report liveness and let a cancel reach this thread. A stage that can run longer than the
+        # workflow's heartbeat_timeout must also heartbeat while it works.
+        draft = build_draft(inp.request_key)
+        activity.heartbeat("draft built")
+        ref = put_artifact(inp.ctx, draft)
+        activity.heartbeat("draft stored")
         _write_atomic(marker, json.dumps({"sha256": ref.sha256, "size": ref.size}).encode())
         return ref
 
@@ -110,12 +143,16 @@ def prepare_draft(inp: PrepareInput) -> ArtifactRef:
 def apply_effect(inp: EffectInput) -> EffectResult:
     with tenant_scope(inp.ctx):
         revalidate(inp.ctx, "reference.apply")
+        activity.heartbeat("authorized")
         path = _key_path("effects", inp.ctx, inp.idempotency_key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:  # creating the record is the effect; O_EXCL makes a second attempt with the same key a no-op
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return EffectResult(inp.idempotency_key, first_time=False)
-        with os.fdopen(fd, "w") as f:
-            f.write(inp.draft.sha256)
+        # A cancel is raised inside this thread; the shield keeps it from landing between create and write.
+        with activity.shield_thread_cancel_exception():
+            try:  # creating the record is the effect; O_EXCL makes a second attempt with the same key a no-op
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return EffectResult(inp.idempotency_key, first_time=False)
+            with os.fdopen(fd, "w") as f:
+                f.write(inp.draft.sha256)
+        activity.heartbeat("effect recorded")
         return EffectResult(inp.idempotency_key, first_time=True)

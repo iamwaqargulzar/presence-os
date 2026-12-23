@@ -57,7 +57,12 @@ class FirewallTests(unittest.TestCase):
                 "169.254.0.0/16",
                 "224.0.0.0/4",
                 "240.0.0.0/4",
+                "::/128",
+                "::1/128",
+                "64:ff9b::/96",
                 "fc00::/7",
+                "fe80::/10",
+                "ff00::/8",
             },
         )
         for rule in rules:
@@ -95,6 +100,13 @@ class FirewallTests(unittest.TestCase):
     def test_worker_reaches_nothing_private(self):
         outs = [r for r in parse_fw(FW / "140.fw")[2] if r.startswith("OUT")]
         self.assertEqual(outs[0], "OUT DROP -dest +private")
+
+    def test_worker_drops_non_public_ipv6_before_general_egress(self):
+        private = parse_fw(FW / "cluster.fw")[1]["private"]
+        for net in ("fe80::/10", "::1/128", "::/128", "ff00::/8", "64:ff9b::/96"):
+            self.assertIn(net, private)
+        outs = [r for r in parse_fw(FW / "140.fw")[2] if r.startswith("OUT")]
+        self.assertLess(outs.index("OUT DROP -dest +private"), outs.index("OUT ACCEPT"))
 
     def test_only_core_reaches_inference_and_data(self):
         for vmid in VMS:

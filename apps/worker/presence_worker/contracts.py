@@ -6,6 +6,7 @@ from uuid import UUID
 
 # No leading dot, so "." and ".." can never act as a path segment.
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$")
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # use with fullmatch
 
 
 @dataclass(frozen=True)
@@ -28,8 +29,16 @@ class TenantContext:
 
 @dataclass(frozen=True)
 class ArtifactRef:
+    """sha256 becomes a file name, so only a plain digest is accepted (no path traversal into another tenant)."""
+
     sha256: str
     size: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sha256, str) or not SHA256_HEX.fullmatch(self.sha256):
+            raise ValueError("sha256 must be 64 lowercase hex characters")
+        if type(self.size) is not int or self.size < 0:  # type(), because bool is an int
+            raise ValueError("size must be a non-negative integer")
 
 
 @dataclass(frozen=True)
