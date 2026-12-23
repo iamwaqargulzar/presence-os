@@ -256,15 +256,21 @@ class OperatorViewTests(SimpleTestCase):
         payload = {"action": "submit", **self.payload}
         anonymous = self.client.post(url, payload, content_type="application/json")
         self.assertEqual((anonymous.status_code, anonymous.json()), (403, {"error": "forbidden"}))
-        with patch("django.contrib.auth.middleware.get_user", return_value=Person(is_operator=False)):
-            client = self.client.post(url, payload, content_type="application/json")
-            self.assertEqual((client.status_code, client.json()), (403, {"error": "forbidden"}))
-        with patch("django.contrib.auth.middleware.get_user", return_value=self.operator):
-            enforced = Client(enforce_csrf_checks=True)
-            self.assertEqual(enforced.get(url).status_code, 405)
-            denied = enforced.post(url, payload, content_type="application/json")
-            self.assertEqual(denied.status_code, 403)
-            self.assertNotEqual(denied.headers.get("Content-Type"), "application/json")
+        # Bypass ActingContextMiddleware in SimpleTestCase (no DB) so transactional epoch-logout in PR #15
+        # does not intercept the URL-routing and CSRF assertions below.
+        with patch(
+            "presence_core.identity.middleware.ActingContextMiddleware.__call__",
+            lambda mw, req: mw.get_response(req),
+        ):
+            with patch("django.contrib.auth.middleware.get_user", return_value=Person(is_operator=False)):
+                client = self.client.post(url, payload, content_type="application/json")
+                self.assertEqual((client.status_code, client.json()), (403, {"error": "forbidden"}))
+            with patch("django.contrib.auth.middleware.get_user", return_value=self.operator):
+                enforced = Client(enforce_csrf_checks=True)
+                self.assertEqual(enforced.get(url).status_code, 405)
+                denied = enforced.post(url, payload, content_type="application/json")
+                self.assertEqual(denied.status_code, 403)
+                self.assertNotEqual(denied.headers.get("Content-Type"), "application/json")
         self.audit.assert_not_called()
 
     def test_step_up_rejects_invalid_contracts_before_audit(self) -> None:
