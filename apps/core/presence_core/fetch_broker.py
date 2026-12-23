@@ -6,10 +6,10 @@ check and connect (rebinding) cannot reach an internal host. Redirects run the s
 anything it cannot check is denied. The response body is EXTERNAL_UNTRUSTED data, never instructions.
 """
 
-import concurrent.futures
 import http.client
 import ipaddress
 import logging
+import queue
 import re
 import socket
 import ssl
@@ -201,10 +201,107 @@ def check_url(url: str, policy: FetchPolicy) -> _Target:
     return _Target(parts.scheme, host, port, f"{path}?{parts.query}" if parts.query else path, literal)
 
 
-# DNS runs in these threads so the whole-fetch deadline covers it. A lookup cannot be cancelled: one past the
-# deadline keeps its thread until the system resolver gives up (bounded by resolv.conf timeout and attempts).
-# shortcut: 8 hung lookups at once make further fetches wait their turn, until a non-blocking resolver is used.
-_DNS = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fetch-dns")
+@dataclass(eq=False)
+class _DnsJob:
+    resolver: Resolver
+    host: str
+    port: int
+    deadline: float
+    done: threading.Event = field(default_factory=threading.Event)
+    abandoned: threading.Event = field(default_factory=threading.Event)
+    result: list[IPAddress] = field(default_factory=list)
+    error: BaseException | None = None
+
+
+class _BoundedDnsPool:
+    """Runs lookups in a few threads so the whole-fetch deadline covers them.
+
+    A lookup cannot be cancelled: one past the deadline keeps its thread until the system resolver gives up (bounded
+    by resolv.conf timeout and attempts). A fetch takes a slot before it queues a lookup, and only the worker gives
+    it back, so running and queued lookups together never exceed `max_workers`.
+    shortcut: while every slot hangs, further fetches wait and then time out, until a non-blocking resolver is used.
+    """
+
+    def __init__(self, max_workers: int = 8) -> None:
+        self._max_workers = max_workers
+        self._slots = threading.BoundedSemaphore(max_workers)
+        self._queue: queue.Queue[_DnsJob] = queue.Queue(maxsize=max_workers)
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._closed = False
+
+    def resolve(self, resolver: Resolver, host: str, port: int, deadline: float) -> list[IPAddress]:
+        if time.monotonic() >= deadline:
+            raise FetchError("timeout")
+        if self._closed:  # not after a wait for a slot that a hung lookup may never give back
+            raise FetchError("dns_unavailable")
+        self._ensure_started()  # before a job is admitted, so a queued job always has a worker
+        if not self._slots.acquire(timeout=max(deadline - time.monotonic(), 0)):
+            raise FetchError("timeout")
+        job = _DnsJob(resolver, host, port, deadline)
+        try:
+            with self._lock:  # shutdown() may have run during the wait for a slot
+                if self._closed:
+                    raise queue.ShutDown
+                self._queue.put_nowait(job)
+        except queue.Full, queue.ShutDown:
+            self._slots.release()
+            raise FetchError("dns_unavailable") from None
+        job.done.wait(max(deadline - time.monotonic(), 0))
+        if not job.done.is_set() or time.monotonic() >= deadline:  # the deadline wins over a late answer or error
+            job.abandoned.set()
+            raise FetchError("timeout")
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Refuse new and queued lookups; each thread ends after the lookup it is running."""
+        with self._lock:
+            self._closed = True
+            try:
+                while True:  # an immediate shutdown drops queued jobs, so tell their callers first
+                    job = self._queue.get_nowait()
+                    job.error = FetchError("dns_unavailable")
+                    job.done.set()
+                    self._slots.release()
+            except queue.Empty, queue.ShutDown:
+                self._queue.shutdown(immediate=True)
+        if wait:
+            for thread in self._threads:
+                thread.join()
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise FetchError("dns_unavailable")
+            self._threads = [t for t in self._threads if t.is_alive()]  # none survive a fork
+            while len(self._threads) < self._max_workers:
+                thread = threading.Thread(target=self._work, name=f"fetch-dns-{len(self._threads)}", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError, OSError:
+                    raise FetchError("dns_unavailable") from None
+                self._threads.append(thread)
+
+    def _work(self) -> None:
+        while True:
+            try:
+                job = self._queue.get()
+            except queue.ShutDown:
+                return
+            try:
+                if not job.abandoned.is_set() and time.monotonic() < job.deadline:
+                    job.result = list(job.resolver(job.host, job.port))
+            except BaseException as error:  # raised again in the caller; the worker lives on
+                job.error = error
+            finally:
+                job.done.set()
+                self._slots.release()
+            del job  # an idle worker must not keep the last answer or traceback alive
+
+
+_DNS = _BoundedDnsPool()
 
 
 def system_resolver(host: str, port: int) -> list[IPAddress]:
@@ -318,11 +415,7 @@ def _fetch(
 
 
 def _resolve(resolver: Resolver, target: _Target, deadline: float) -> list[IPAddress]:
-    future = _DNS.submit(lambda: list(resolver(target.host, target.port)))
-    try:
-        return future.result(timeout=max(deadline - time.monotonic(), 0))
-    except concurrent.futures.TimeoutError:
-        raise FetchError("timeout") from None
+    return _DNS.resolve(resolver, target.host, target.port, deadline)
 
 
 def _request(

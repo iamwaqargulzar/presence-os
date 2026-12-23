@@ -6,14 +6,17 @@ SecretValue capability that will not print, log, format or serialize its value; 
 point of use. Every create and resolve is audited with caller and purpose, never the value. It fails closed.
 """
 
+import http.client
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Literal, NoReturn, Protocol
 from uuid import UUID
 
 from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
 
 from presence_core.audit import AuditEvent, append_audit
 from presence_core.models import SecretReference
@@ -46,16 +49,28 @@ class SecretStore(Protocol):
     def read(self, path: str, version: int) -> str: ...
 
 
+@sensitive_variables()
+def _non_empty(value: object) -> str:
+    if isinstance(value, str) and value:
+        return value
+    del value  # with DEBUG on, Django's error report shows every local that is still set
+    raise ValueError("secret value must be a non-empty string")  # never says what it was given
+
+
 class SecretValue:
     """A resolved secret. str(), repr(), format(), pickling and JSON all refuse to show the value."""
 
     __slots__ = ("_value",)
 
+    @sensitive_variables()
     def __init__(self, value: str) -> None:
-        object.__setattr__(self, "_value", value)
+        try:
+            object.__setattr__(self, "_value", _non_empty(value))
+        finally:
+            value = ""
 
     def reveal(self) -> str:
-        return str(object.__getattribute__(self, "_value"))
+        return _non_empty(object.__getattribute__(self, "_value"))
 
     def __repr__(self) -> str:
         return _HIDDEN
@@ -72,43 +87,117 @@ class SecretValue:
         raise TypeError("SecretValue cannot be serialized")
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """OpenBao is one configured address: a redirect could carry a secret or the token to another host."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, *args: Any, **kwargs: Any) -> NoReturn:
+        try:
+            fp.close()
+        except OSError:
+            pass
+        raise SecretUnavailable("openbao redirect refused")
+
+
 class OpenBaoKV:
     """OpenBao KV version 2 over its HTTP API, on the internal network only (never through the Fetch Broker,
     which denies private addresses by design). The token is the runtime's own, scoped by an OpenBao policy to
-    the `presence` mount."""
+    the `presence` mount.
+
+    Bare `sensitive_variables()` hides every local, also in the urllib and json frames below these methods, but only
+    with DEBUG off. The `finally` blocks clear the locals, so a report made with DEBUG on has nothing to show."""
 
     name = "openbao"
 
+    @sensitive_variables()
     def __init__(self, address: str, token: str, mount: str = "presence", timeout: float = 5.0) -> None:
-        self.address = address.rstrip("/")
-        self.token = token
+        parts: Any = None
+        try:
+            try:
+                parts = urllib.parse.urlsplit(address)
+                valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0
+            except ValueError:  # its message quotes the address
+                valid = False
+            if not valid or "@" in parts.netloc or "?" in address or "#" in address:
+                raise ValueError("invalid openbao address")
+            self._origin = f"{parts.scheme}://{parts.netloc}"
+            self.address = self._origin + parts.path.rstrip("/")
+            self._token = SecretValue(token)
+        finally:
+            address = token = ""
+            parts = None
         self.mount = mount
         self.timeout = timeout
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never via an HTTP proxy
-
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        request = urllib.request.Request(  # noqa: S310 (the address is the configured OpenBao URL)
-            f"{self.address}/v1/{self.mount}/data/{path}",
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"X-Vault-Token": self.token, "Content-Type": "application/json"},
-            method=method,
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),  # never via an HTTP proxy
+            _NoRedirectHandler(),
         )
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                result: dict[str, Any] = json.load(response)
-                return result
-        except urllib.error.HTTPError as error:
-            raise SecretUnavailable(f"openbao returned HTTP {error.code}") from None  # body may echo input
-        except OSError, ValueError:
-            raise SecretUnavailable("openbao unreachable") from None
 
+    def __repr__(self) -> str:
+        return f"OpenBaoKV(address={self._origin!r}, mount={self.mount!r})"
+
+    @sensitive_variables()
+    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        # `from None` everywhere: the original error's message or frames can hold the token, the input or the reply.
+        request: Any = None
+        response: Any = None
+        parsed: Any = None
+        try:
+            request = urllib.request.Request(  # noqa: S310 (the address is the configured OpenBao URL)
+                f"{self.address}/v1/{self.mount}/data/{path}",
+                data=json.dumps(body).encode() if body is not None else None,
+                headers={"Content-Type": "application/json"},
+                method=method,
+            )
+            request.add_unredirected_header("X-Vault-Token", self._token.reveal())
+            with self._opener.open(request, timeout=self.timeout) as response:
+                parsed = json.load(response)
+            if not isinstance(parsed, dict):
+                raise SecretUnavailable("openbao invalid response")
+            return parsed
+        except urllib.error.HTTPError as error:
+            try:
+                error.close()
+            except OSError:
+                pass
+            raise SecretUnavailable(f"openbao returned HTTP {error.code}") from None
+        except SecretUnavailable as error:  # a refused redirect: urllib's frames hold the reply's reason and Location
+            raise SecretUnavailable(str(error)) from None
+        except http.client.HTTPException, OSError, ValueError:
+            raise SecretUnavailable("openbao unreachable") from None
+        finally:
+            body = request = response = parsed = None
+
+    @sensitive_variables()
     def write(self, path: str, value: str) -> int:
         # cas=0: OpenBao refuses the write if the path exists, so two racing creates cannot both succeed (L3).
-        body = {"options": {"cas": 0}, "data": {"value": value}}
-        return int(self._call("POST", path, body)["data"]["version"])
+        body: Any = {"options": {"cas": 0}, "data": {"value": value}}
+        data: Any = None
+        version: Any = None
+        try:
+            data = self._call("POST", path, body).get("data")
+            version = data.get("version") if isinstance(data, dict) else None
+            if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+                raise SecretUnavailable("openbao invalid response")
+            return version
+        finally:
+            value = ""
+            body = data = version = None
 
+    @sensitive_variables()
     def read(self, path: str, version: int) -> str:
-        return str(self._call("GET", f"{path}?version={version}")["data"]["data"]["value"])
+        outer: Any = None
+        inner: Any = None
+        raw_value: Any = None
+        try:
+            outer = self._call("GET", f"{path}?version={version}").get("data")
+            inner = outer.get("data") if isinstance(outer, dict) else None
+            raw_value = inner.get("value") if isinstance(inner, dict) else None
+            # Empty is refused here too: SecretValue would raise ValueError, which resolve() does not audit.
+            if not isinstance(raw_value, str) or not raw_value:
+                raise SecretUnavailable("openbao invalid response")
+            return raw_value
+        finally:
+            outer = inner = raw_value = None
 
 
 def secret_path(tenant_id: UUID, property_key: str, environment: str, name: str) -> str:
@@ -136,11 +225,11 @@ def _audit(
     )
 
 
-def create(
+def _create(
     tenant_id: UUID,
     *,
     name: str,
-    value: str,
+    value: SecretValue,
     environment: str,
     actor: str,
     store: SecretStore,
@@ -154,13 +243,40 @@ def create(
         if SecretReference.objects.filter(**namespace).exists():
             raise ValueError("a secret with this name already exists here")
     path = secret_path(tenant_id, property_key, environment, name)
-    version = store.write(path, value)
+    version = store.write(path, value.reveal())
     with tenant_context(tenant_id):
         reference = SecretReference.objects.create(
             tenant_id=tenant_id, backend=store.name, path=path, version=version, created_by=actor, **namespace
         )
         _audit(tenant_id, "secret.create", "success", actor, reference.pk, environment=environment)
     return reference
+
+
+@sensitive_variables("value")
+def create(
+    tenant_id: UUID,
+    *,
+    name: str,
+    value: str | SecretValue,
+    environment: str,
+    actor: str,
+    store: SecretStore,
+    property_key: str = "",
+) -> SecretReference:
+    """`_create`, with the value sealed first, so that no error below can report it."""
+    try:
+        sealed = SecretValue(value.reveal() if isinstance(value, SecretValue) else value)
+    finally:
+        value = ""
+    return _create(
+        tenant_id,
+        name=name,
+        value=sealed,
+        environment=environment,
+        actor=actor,
+        store=store,
+        property_key=property_key,
+    )
 
 
 def resolve(tenant_id: UUID, reference_id: UUID, *, caller: str, purpose: str, store: SecretStore) -> SecretValue:

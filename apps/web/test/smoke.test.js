@@ -1,59 +1,46 @@
 // Starts the built app and checks the placeholder page, request-ID header and edge trace start. Run `pnpm build` first.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { after, before, test } from "node:test";
+import { boundedFetch, startNextServer, stopServer } from "./smoke_server.mjs";
 
-// Override with PRESENCE_SMOKE_PORT when parallel worktrees run the smoke test at once.
-const PORT = Number(process.env.PRESENCE_SMOKE_PORT ?? 3199);
 let server;
 
+// Uses a free port unless PRESENCE_SMOKE_PORT names one, which must then be unused.
 before(async () => {
-  server = spawn(
-    "pnpm",
-    ["exec", "next", "start", "--hostname", "127.0.0.1", "--port", `${PORT}`],
-    {
-      stdio: "ignore",
-    },
-  );
-  for (let i = 0; i < 50; i++) {
-    try {
-      await fetch(`http://127.0.0.1:${PORT}/`);
-      return;
-    } catch {
-      await new Promise((r) => setTimeout(r, 200));
-    }
-  }
-  throw new Error("web app did not start");
+  server = await startNextServer({ requestedPort: process.env.PRESENCE_SMOKE_PORT });
 });
 
-after(() => server.kill());
+after(() => server && stopServer(server));
 
-test("placeholder page responds with a request ID", async () => {
-  const res = await fetch(`http://127.0.0.1:${PORT}/`);
+/** GETs the page and always reads the whole body, so no assertion can leave a response open. */
+async function get(headers = {}) {
+  const res = await boundedFetch(server.url, { headers });
+  return { status: res.status, headers: res.headers, body: await res.text() };
+}
+
+test("placeholder page responds with a request ID", { timeout: 10_000 }, async () => {
+  const res = await get();
   assert.equal(res.status, 200);
-  assert.match(await res.text(), /Presence OS/);
+  assert.match(res.body, /Presence OS/);
   assert.match(res.headers.get("x-request-id") ?? "", /^[0-9a-f]{32}$/);
 });
 
-test("unsafe incoming request ID is replaced", async () => {
-  const res = await fetch(`http://127.0.0.1:${PORT}/`, {
-    headers: { "x-request-id": "bad id {}" },
-  });
+test("unsafe incoming request ID is replaced", { timeout: 10_000 }, async () => {
+  const res = await get({ "x-request-id": "bad id {}" });
   assert.match(res.headers.get("x-request-id") ?? "", /^[0-9a-f]{32}$/);
 });
 
-test("the public edge starts its own trace and never continues an incoming one", async () => {
+test("the public edge starts its own trace and never continues an incoming one", {
+  timeout: 10_000,
+}, async () => {
   const trace = "4bf92f3577b34da6a3ce929d0e0e4736";
   for (const incoming of [
     `00-${trace}-00f067aa0ba902b7-01`,
     `00-${"0".repeat(32)}-00f067aa0ba902b7-01`,
     "",
   ]) {
-    const response = await fetch(
-      `http://127.0.0.1:${PORT}/`,
-      incoming ? { headers: { traceparent: incoming } } : {},
-    );
-    const header = response.headers.get("traceparent") ?? "";
+    const res = await get(incoming ? { traceparent: incoming } : {});
+    const header = res.headers.get("traceparent") ?? "";
     assert.match(header, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
     assert.notEqual(header.slice(3, 35), trace);
     assert.notEqual(header.slice(3, 35), "0".repeat(32));
