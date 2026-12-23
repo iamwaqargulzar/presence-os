@@ -76,10 +76,25 @@ def _load(directory: Path, ref: str) -> dict[str, Any]:
     return data
 
 
+_LIMIT_ERRORS = (
+    AttributeError,
+    KeyError,
+    TypeError,
+    ValueError,
+)  # named: this file must parse on the image's Python 3.12
+
+
 def load_profile(repo: Path, ref: str) -> dict[str, Any]:
     """The profile file at `ref`, checked for the properties a run relies on (schema: sandbox-profile)."""
+    from presence_core.devctl.contracts import Limits  # here only: the worker image has this file without the package
+
     p = _load(repo / PROFILES, ref)
     net = p.get("network") or {}
+    try:
+        # Every limit is written out, as the schema requires: a missing one must not fall back to a default.
+        limits_ok = p["limits"].keys() == Limits.__dataclass_fields__.keys() and bool(Limits(**p["limits"]))
+    except _LIMIT_ERRORS:
+        limits_ok = False
     bad = [
         k
         for k, ok in {
@@ -88,7 +103,7 @@ def load_profile(repo: Path, ref: str) -> dict[str, Any]:
             "docker_socket": p.get("docker_socket") is False,
             "network": net.get("mode") == "egress-proxy" and bool(net.get("allow_hosts")),
             "harness_login_path": str(p.get("harness_login_path", "")).startswith("/"),
-            "limits": isinstance(p.get("limits"), dict),
+            "limits": limits_ok,
         }.items()
         if not ok
     ]
@@ -109,11 +124,21 @@ def load_gate_policy(repo: Path, ref: str) -> GatePolicy:
     )
 
 
-def build_worker_command(launcher: Sequence[str], harness: Sequence[str], credential_class: str) -> list[str]:
+def build_worker_command(
+    launcher: Sequence[str], harness: Sequence[str], credential_class: str, attempt: str = ""
+) -> list[str]:
     """The worker's argv up to the harness's own arguments. Without a launcher the harness runs on the host (tests)."""
     if not launcher:
         return list(harness)
-    return [*launcher, "worker", "--credential-class", CREDENTIAL_MODES[credential_class], "--", *harness]
+    mode = ["--credential-class", CREDENTIAL_MODES[credential_class], *attempt_args(attempt)]
+    return [*launcher, "worker", *mode, "--", *harness]
+
+
+def attempt_args(attempt: str, *, unlabelled: bool = False) -> list[str]:
+    """Names the launch a container belongs to, so that stopping one launch never reaches another (B1)."""
+    if unlabelled:
+        return ["--unlabelled"]
+    return ["--attempt", attempt] if attempt else []
 
 
 def credential_sweep(

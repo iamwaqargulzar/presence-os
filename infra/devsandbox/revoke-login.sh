@@ -51,7 +51,7 @@ NEXT STEPS AFTER REVOCATION:
    sudo -u presence-worker -H claude auth login
    chmod 0600 /home/presence-worker/.claude/.credentials.json
 3. Run the verification check (replace <uuid> with a fresh UUID):
-   /usr/local/libexec/presence/run-sandbox verify <uuid>
+   /usr/local/libexec/presence/run-sandbox verify --credential-class subscription <uuid>
 STEPS
 
 [[ $stop_failed == 0 && $delete_failed == 0 ]]

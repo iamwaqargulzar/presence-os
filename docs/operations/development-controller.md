@@ -10,6 +10,14 @@ The development controller turns one task contract into one verified candidate b
 3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
 4. The Worker VM has no production secrets and no management-LAN access (R0-009). Apply [dev-sandbox.md](../runbooks/dev-sandbox.md) (`infra/devsandbox/install.sh`) so every worker and gate runs inside a verified `runsc` container (`dev-worker@1`, gate policy `r0-default@2`).
 
+## Harness and credential class
+Checked at `submit`, before the launch, in the adapter and again in `run-sandbox`. Any other pair is refused with `harness_credential_mismatch`.
+
+| Harness | `API` | `OPERATOR_SUBSCRIPTION` |
+|---|---|---|
+| Claude Code | yes; `apiKeySource` must be `ANTHROPIC_API_KEY` or `apiKeyHelper` | yes; `apiKeySource` must be `none` |
+| Prime Agent | yes | no |
+
 ## Commands
 All commands are `uv run python apps/core/manage.py devctl <action>`.
 
@@ -29,22 +37,23 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`);
-- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`);
-- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
-- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
-- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost: submit a new run;
+- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`, `invalid_limits`, `harness_credential_mismatch`, `legacy_session_state_invalid`), or git could not read the repository before a workspace existed (`git_inspection_failed`), or another run of the same task may still have a worker (`task_teardown_pending`): requeue or cancel that run on its own host first, then requeue this one;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`), or `git_inspection_failed` before the launch;
+- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, the diff did not apply, the pinned gate policy is gone (`unknown_gate_policy`) or has another revision (`gate_policy_revision_mismatch`), or git could not read the workspace the worker left (`git_inspection_failed`; the log names the run and state, never git's own text);
+- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`), or `git_inspection_failed`;
+- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033; `children` counts the children alive at the same time, not all that ever ran), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost, or a controller that died before the first usage checkpoint: submit a new run;
 - `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
-- `CONFLICT`: the candidate does not merge cleanly into the base;
+- `CONFLICT`: the candidate does not merge cleanly into the base, or `git_inspection_failed` while integrating;
 - `CANCELLED`;
-- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
+- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides. After a requeue the run launches only on the original host, once that host has confirmed the old worker is gone.
 
-`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
+`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). A worker whose teardown nobody has confirmed still counts, so an ORPHANED run holds a place until it is requeued and stopped, or cancelled. `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
 
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, kills anything left with the run's marker and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget.
-- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID`, and leaves the run to whoever holds the lease.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, stops the launch attempt that the run records and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget. During verification, review or integration the next controller on the same host stops the old gate and repeats that step from the workspace. Each verification has a worktree of its own, `verify-<uuid>`; all of them are removed when the run ends.
+- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID` (containers carry the same attempt in their name and label), and leaves the run to whoever holds the lease.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
+- **Run started before 2026-12-23.** Its stored session is kept on the first resume and audited as `devctl.legacy_session_adopted`. Files in `claude-state` that are not session data move to `claude-state-quarantine`. `legacy_session_state_invalid` means the directory is missing or is a link: submit a new run. A launch stored without a mark of how it ended counts as a possibly running worker, and holds a place, until the run is requeued or cancelled on its own host; without stored usage the run then ends with `limit:usage_unknown`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
 

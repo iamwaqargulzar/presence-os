@@ -3,8 +3,11 @@
 Contract: contracts/schemas/development-run.schema.json. Normalised events: docs/ai/prime-worker-adapter.md.
 """
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -123,9 +126,16 @@ class WorkerStatus(StrEnum):
     STOPPED = "STOPPED"
 
 
+MAX_WALL_SECONDS = 365 * 24 * 3600
+MAX_COUNT = 10**8  # far above any real run, and small enough for every later calculation
+
+
 @dataclass(frozen=True, kw_only=True)
 class Limits:
-    """Per-run limits (ADR-0033 section 3). Reaching one, not passing it, ends the run TIMED_OUT or BUDGET_EXHAUSTED."""
+    """Per-run limits (ADR-0033 section 3). Reaching one, not passing it, ends the run TIMED_OUT or BUDGET_EXHAUSTED.
+
+    Values come from profile files and stored rows, so they are checked here: a NaN or a boolean would never be reached.
+    """
 
     wall_seconds: float = 2 * 3600
     model_calls: int = 500
@@ -134,7 +144,24 @@ class Limits:
     children: int = 2
     child_depth: int = 1
     retries: int = 20
-    usd: str = "5"
+    usd: str = "5"  # a plain decimal string; a float cannot hold an amount of money exactly
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if name == "usd":
+                ok = (isinstance(value, Decimal) and value.is_finite() and not value.is_signed()) or (
+                    isinstance(value, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?", value) is not None
+                )
+            elif name == "wall_seconds":
+                ok = (type(value) is int and 1 <= value <= MAX_WALL_SECONDS) or (
+                    type(value) is float and math.isfinite(value) and 1 <= value <= MAX_WALL_SECONDS
+                )
+            else:
+                ok = type(value) is int and 0 <= value <= MAX_COUNT
+            if not ok:
+                raise ValueError(f"invalid limit: {name}")
+        object.__setattr__(self, "usd", f"{Decimal(self.usd):f}")
 
     def to_json(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}

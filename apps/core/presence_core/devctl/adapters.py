@@ -55,6 +55,12 @@ MAX_ACTORS = 256
 MAX_MESSAGE_IDS = 4096
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}")
 _EFFORTS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
+# The credentials each harness may run on. Prime gets a subscription only once it has a login of its own in the sandbox
+# and reports at startup which one it uses: today the only mounted login is Claude Code's.
+HARNESS_CREDENTIALS: Mapping[str, frozenset[CredentialClass]] = {
+    "claude-code-agent-sdk": frozenset({CredentialClass.API, CredentialClass.OPERATOR_SUBSCRIPTION}),
+    "prime-agent": frozenset({CredentialClass.API}),
+}
 # One Claude Code permission rule, `Tool` or `Tool(specifier)`. The list is joined with commas, so a rule holds none.
 _TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,127}(\((?=[^)]*[!-'*-~])[ -'*+\--~]{1,512}\))?")
 
@@ -67,6 +73,11 @@ def parse_credential_class(raw: object) -> CredentialClass:
         except ValueError:
             pass
     raise Refused("invalid_credential_class")
+
+
+def check_harness_credential(harness: str, raw: object) -> None:
+    if parse_credential_class(raw) not in HARNESS_CREDENTIALS.get(harness, frozenset()):
+        raise Refused("harness_credential_mismatch")
 
 
 def check_launch(spec: RunSpec, session_id: str) -> None:
@@ -117,18 +128,21 @@ class ActorUsage:
     compactions: int = 0
     retries: int = 0
     depth: int = 0
+    incomplete: set[str] = field(default_factory=set)  # metrics that at least one model call did not report
 
     def usage(self, cost_grade: Grade) -> Usage:
-        def reported(value: int | None) -> Measure:
-            return UNAVAILABLE if value is None else Measure(value, Grade.B)
+        def reported(name: str, grade: Grade = Grade.B) -> Measure:
+            # A sum with a call missing is not the total, so it is unavailable, not a smaller number (M3).
+            value = None if name in self.incomplete else getattr(self, name)
+            return UNAVAILABLE if value is None else Measure(value, grade)
 
         return Usage(
-            input_tokens=reported(self.input_tokens),
-            output_tokens=reported(self.output_tokens),
-            provider_cache_read_tokens=reported(self.cache_read),
-            provider_cache_write_tokens=reported(self.cache_write),
+            input_tokens=reported("input_tokens"),
+            output_tokens=reported("output_tokens"),
+            provider_cache_read_tokens=reported("cache_read"),
+            provider_cache_write_tokens=reported("cache_write"),
             harness_cache_tokens=UNAVAILABLE,
-            cost_usd=UNAVAILABLE if self.cost_usd is None else Measure(self.cost_usd, cost_grade),
+            cost_usd=reported("cost_usd", cost_grade),
             model_calls=Measure(self.model_calls, Grade.C),
             tool_calls=Measure(self.tool_calls, Grade.C),
         )
@@ -155,6 +169,8 @@ class _Run:
     status: WorkerStatus = WorkerStatus.STARTING
     reason: str = ""
     usage: dict[str, ActorUsage] = field(default_factory=lambda: {"parent": ActorUsage()})
+    active_children: set[str] = field(default_factory=set)
+    peak_children: int = 0  # most children alive at once; `usage` also keeps the finished ones
     seen_message_ids: dict[str, set[str]] = field(default_factory=dict)
     started: dict[str, Any] | None = None  # the handshake message, replayed first as RUN_STARTED
     exited_at: float | None = None  # when the harness was first seen dead with its stdout still open
@@ -239,7 +255,8 @@ class ProcessWorkerAdapter:
         raise NotImplementedError
 
     def check_credential(self, spec: RunSpec, init: Mapping[str, Any]) -> list[str]:
-        return []
+        """What the startup message says about the credential in use that contradicts the run's class."""
+        raise NotImplementedError  # every harness decides this for itself; none inherits "fine"
 
     # Contract -------------------------------------------------------------------------------------------
     def capabilities(self) -> dict[str, Any]:
@@ -321,7 +338,10 @@ class ProcessWorkerAdapter:
         return {actor: u.usage(cost_grade) for actor, u in run.usage.items()}
 
     def get_measures(self) -> dict[str, dict[str, Any]]:
-        return {actor: u.measures() for actor, u in self._require().usage.items()}
+        run = self._require()
+        measures = {actor: u.measures() for actor, u in run.usage.items()}
+        measures["parent"]["peak_concurrent_children"] = Measure(run.peak_children, Grade.C).to_json()
+        return measures
 
     def get_children(self) -> list[str]:
         return [a for a in self._require().usage if a != "parent"]
@@ -559,10 +579,12 @@ def kill_run_processes(
     grace: float = 3.0,
     proc: subprocess.Popen[bytes] | None = None,
     marker: str = RUN_MARKER,
+    exclude_marker: str | None = None,
 ) -> bool:
     """SIGTERM then SIGKILL the run's process group and marked escapees; True once none is left.
 
     With ATTEMPT_MARKER, `run_id` is a launch attempt ID and only that launch is reached.
+    With `exclude_marker=ATTEMPT_MARKER`, legacy unlabelled teardown skips any newer attempt-marked process (B1).
     """
     if pgid is not None and (type(pgid) is not int or pgid <= 1 or pgid == os.getpgrp()):
         pgid = None
@@ -572,7 +594,7 @@ def kill_run_processes(
         owned = proc is not None and proc.pid == pgid and proc.returncode is None
         # After restart or reaping, the number alone proves nothing. Discover by marker first,
         # then verify group membership before signalling the group (an escapee alone cannot vouch for it).
-        targets = _run_pids(run_id, pgid if owned else None, marker)
+        targets = _run_pids(run_id, pgid if owned else None, marker, exclude_marker)
         members: set[int] = set()
         if pgid is not None:
             for target in targets:
@@ -593,16 +615,17 @@ def kill_run_processes(
                 pass
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            if not _run_pids(run_id, pgid, marker) and (proc is None or proc.poll() is not None):
+            if not _run_pids(run_id, pgid, marker, exclude_marker) and (proc is None or proc.poll() is not None):
                 return True
             time.sleep(0.05)
     reaped = proc is None or proc.poll() is not None
-    return reaped and not _run_pids(run_id, pgid, marker)
+    return reaped and not _run_pids(run_id, pgid, marker, exclude_marker)
 
 
-def _run_pids(run_id: str, pgid: int | None, marker: str = RUN_MARKER) -> list[int]:
+def _run_pids(run_id: str, pgid: int | None, marker: str = RUN_MARKER, exclude_marker: str | None = None) -> list[int]:
     """Live (non-zombie) processes of this user in the group or carrying the marker. Linux /proc only."""
     wanted = f"{marker}={run_id}".encode()
+    excluded = f"{exclude_marker}=".encode() if exclude_marker else None
     found = []
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
@@ -613,7 +636,10 @@ def _run_pids(run_id: str, pgid: int | None, marker: str = RUN_MARKER) -> list[i
             stat = (entry / "stat").read_bytes().rsplit(b")", 1)[1].split()
             if stat[0] == b"Z":
                 continue
-            if (pgid is not None and int(stat[2]) == pgid) or wanted in (entry / "environ").read_bytes().split(b"\0"):
+            env = (entry / "environ").read_bytes().split(b"\0")
+            if excluded is not None and any(var.startswith(excluded) for var in env):
+                continue
+            if (pgid is not None and int(stat[2]) == pgid) or wanted in env:
                 found.append(int(entry.name))
         except OSError, IndexError, ValueError:
             continue
@@ -686,11 +712,14 @@ def _fail(run: _Run, reason: str) -> list[Event]:
     return [Event(EventType.WORKER_FAILED, data={"reason": run.reason})]
 
 
-def _actor_usage(run: _Run, actor: str) -> ActorUsage:
+def _actor_usage(run: _Run, actor: str, activate: bool = True) -> ActorUsage:
     if actor not in run.usage:
         if len(run.usage) >= MAX_ACTORS:
             raise _ProtocolError("too_many_actors")
         run.usage[actor] = ActorUsage(depth=1)
+    if activate and actor != "parent":  # a child that still reports is alive, even after an earlier end event
+        run.active_children.add(actor)
+        run.peak_children = max(run.peak_children, len(run.active_children))
     return run.usage[actor]
 
 
@@ -717,11 +746,13 @@ def _cost(value: Any) -> Decimal:
 
 
 def _add_usage(u: ActorUsage, usage: Mapping[str, Any], keys: Mapping[str, str]) -> None:
+    """Add one model call. A metric that this call does not report is incomplete from here on."""
     counts = {attr: value for attr, key in keys.items() if (value := usage.get(key)) is not None}
     if any(type(value) is not int or not 0 <= value <= 10**12 for value in counts.values()):
         raise _ProtocolError("invalid_usage")
     for attr, value in counts.items():
         setattr(u, attr, (getattr(u, attr) or 0) + value)
+    u.incomplete |= keys.keys() - counts.keys()
 
 
 def _startup_string(msg: Mapping[str, Any], key: str) -> str:
@@ -749,6 +780,8 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
 
     harness_id = "claude-code-agent-sdk"
     checked = ("version", "model", "cwd")
+    # As Claude Code documents them. Its third source, a key that /login stored, is not one this controller configures.
+    _API_KEY_SOURCES: ClassVar[frozenset[str]] = frozenset({"ANTHROPIC_API_KEY", "apiKeyHelper"})
     _USAGE: ClassVar[dict[str, str]] = {
         "input_tokens": "input_tokens",
         "output_tokens": "output_tokens",
@@ -812,12 +845,12 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
         }
 
     def check_credential(self, spec: RunSpec, init: Mapping[str, Any]) -> list[str]:
-        # "none" means the operator's claude.ai login; anything else is an API key. Never mix them.
+        # "none" means no API key, so the operator's claude.ai login. Never mix the two, and never guess from a value
+        # that is neither.
         source = init.get("apiKeySource")
-        if not isinstance(source, str) or not source.strip():
-            return ["credential_source"]
-        expected = CredentialClass.OPERATOR_SUBSCRIPTION if source == "none" else CredentialClass.API
-        return [] if spec.credential_class == expected else ["credential_source"]
+        if spec.credential_class == CredentialClass.API:
+            return [] if isinstance(source, str) and source in self._API_KEY_SOURCES else ["credential_source"]
+        return [] if source == "none" else ["credential_source"]
 
     def _normalize(self, msg: Mapping[str, Any], run: _Run) -> list[Event]:
         kind, sub = msg.get("type"), msg.get("subtype")
@@ -846,6 +879,7 @@ class ClaudeCodeWorkerAdapter(ProcessWorkerAdapter):
                         raise _ProtocolError("invalid_tool_result")
                     events.append(Event(EventType.TOOL_FINISHED, actor, {"error": error}))
                     if child in run.usage:
+                        run.active_children.discard(child)
                         events.append(Event(EventType.CHILD_FINISHED, child))
             return events
         if kind == "rate_limit_event":
@@ -982,12 +1016,22 @@ class PrimeWorkerAdapter(ProcessWorkerAdapter):
             "children": msg.get("children"),
         }
 
+    def check_credential(self, spec: RunSpec, init: Mapping[str, Any]) -> list[str]:
+        # The field names are assumed, like the event names: any of them that is present must say "API".
+        evidence = [init[k] for k in ("credential_class", "credential_source", "apiKeySource") if k in init]
+        api = spec.credential_class == CredentialClass.API
+        return [] if api and all(value in ("API", "api") for value in evidence) else ["credential_source"]
+
     def _normalize(self, msg: Mapping[str, Any], run: _Run) -> list[Event]:
         kind = msg.get("type")
         actor = _safe_actor_id(msg["child"]) if msg.get("child") is not None else "parent"
-        u = _actor_usage(run, actor)
+        if kind == "child_end" and actor == "parent":
+            actor = _safe_actor_id(msg.get("id"))  # child_start names the child by `id`
+        u = _actor_usage(run, actor, activate=kind != "child_end")  # a repeated end revives nobody (M7)
         if kind == "ready":
             return [Event(EventType.RUN_STARTED, data={"session": _string(msg.get("session_id"))})]
+        if kind == "child_end":
+            run.active_children.discard(actor)
         if kind in self._SIMPLE:
             return [Event(self._SIMPLE[kind], actor)]
         if kind == "message_end":
@@ -997,7 +1041,9 @@ class PrimeWorkerAdapter(ProcessWorkerAdapter):
             cost = _cost(usage["cost"]) if "cost" in usage else None
             _add_usage(u, usage, self._USAGE)
             u.model_calls += 1
-            if cost is not None:
+            if cost is None:
+                u.incomplete.add("cost_usd")
+            else:
                 u.cost_usd = (u.cost_usd or Decimal(0)) + cost
             return [Event(EventType.MODEL_MESSAGE, actor)]
         if kind == "tool_execution_start":

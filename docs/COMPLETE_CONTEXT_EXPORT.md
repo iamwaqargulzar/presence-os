@@ -324,6 +324,25 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 
 # Changelog
 
+## 2026-12-23 — R0-011/R0-012 third review round on PR #14
+
+- Recovery checks and renews its lease right before a teardown and stops only the launch attempt it claimed, so a controller that was paused cannot stop a replacement.
+- A run is refused with `task_teardown_pending` while another run of the same task may still have a worker. Launches stored by `93bfa67` without a mark of how they ended count as outstanding, with unknown spending if no usage was stored.
+- Each verification runs in a worktree of its own (`verify-<uuid>`), and the lease is checked before the worktree is made, before the gates and before the candidate commit. `run-sandbox gate` accepts that directory: **reinstall the launcher together with the controller.**
+- Usage records without a credential class take the run's, if the harness is still the same. A repeated Prime `child_end` no longer raises the number of children alive at once.
+- Limits: `wall_seconds` is 1 second to 365 days, counts are at most 10^8, and a sandbox profile must write out every limit.
+- `observability`: `pwd` is a secret name; an unquoted value is redacted up to the next `name=`, quote, closing bracket or line end; escaped quotes inside escaped JSON stay in the value; an object whose `str()` fails cannot make `logging` print raw arguments.
+
+## 2026-12-23 — R0-011/R0-012 second review round on PR #14
+
+- Ownership: a spawn, a finished worker and a gate result are recorded only while the controller holds the live lease and the row names its launch attempt. Containers are named and labelled by attempt (`run-sandbox … --attempt`), so a controller that lost its lease stops only its own. A dead controller's verification is taken over on the same host.
+- An unconfirmed worker on another host keeps `teardown_pending`, still counts towards the two-worker cap, and blocks a relaunch until its own host confirms the teardown.
+- Harness and credential class are checked as a pair everywhere, `run-sandbox` included: Prime Agent runs on `API` profiles only (`harness_credential_mismatch`). Claude Code's `apiKeySource` is matched against an exact list. `--credential-class` may be given once.
+- Accounting: a crash before the first usage checkpoint makes the run's spending unknown instead of zero (`limit:usage_unknown`); a metric that one model call left out is grade X; `limit:children` counts children alive at once; limits are validated strictly (`invalid_limits`).
+- Control directories (`.claude`, `.prime`, `.codex`) are protected as entries, so a link in their place is caught. Git failures end the run with `git_inspection_failed`. Gate policy failures are `unknown_gate_policy` or `gate_policy_revision_mismatch` (was `gate_policy_revision_changed`).
+- Sessions stored before this branch are kept once, audited, with unexpected files quarantined.
+- `observability`: redaction covers more secret names, `(key, value)` pairs and messages that fail to format, without backtracking.
+
 ## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
 
 - Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.
@@ -2691,14 +2710,15 @@ Giving `presence-devctl` direct membership in the `docker` group is equivalent t
 1. **Four dedicated Unix accounts plus one shared group (`infra/devsandbox/install.sh`):**
    - `presence-devctl` (UID `21000`, GID `21000` `presence-dev`): owns `/var/lib/presence-devctl/runs` (`0750`), orchestrates Git worktrees, database state, and invokes only the root launcher. Has no `docker` group membership and cannot read proxy keys or worker credentials.
    - `presence-worker` (UID `21001`, GID `21000` `presence-dev`): non-root UID inside worker and verify containers; owns only its harness login file (`/home/presence-worker/.claude/.credentials.json`, mounted read-only on subscription runs).
-   - `presence-gate` (UID `21002`, GID `21000` `presence-dev`): non-root UID inside gate containers; gets a fresh tmpfs `HOME` and only the clean `verify` worktree, never the worker session directory or harness login.
+   - `presence-gate` (UID `21002`, GID `21000` `presence-dev`): non-root UID inside gate containers; gets a fresh tmpfs `HOME` and only the clean verification worktree (`verify-<uuid>`), never the worker session directory or harness login.
    - `presence-proxy` (UID `21003`, own primary group `presence-proxy`, `/usr/sbin/nologin`, not in `presence-dev`): owns `/etc/presence/proxy/keys` (`0700`) and runs the host egress proxy (`ADR-0044`).
    - Numeric UIDs/GIDs (`21000`–`21002`) match between host (`install.sh`) and container (`infra/devsandbox/Dockerfile`) so bind-mounted worktrees preserve exact ownership without world-writable permissions.
 2. **Narrow root launcher (`/usr/local/libexec/presence/run-sandbox`, mode `0755`, owned by `root:root`):**
    - Installed via `infra/devsandbox/install.sh` with a single `sudoers.d` rule granting `presence-devctl` `NOPASSWD: /usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset` and fixed `secure_path`.
    - Runs with `#!/usr/bin/python3 -I` (isolated mode) and fixed `CLIENT_ENV` (`PATH`, `HOME`, `LANG`) so caller environment variables (`DOCKER_HOST`, `PYTHONPATH`) cannot redirect Docker or Python.
-   - Validates every caller argument fail-closed: canonical UUID run IDs, `realpath(cwd)` strictly equal to `<work_root>/<uuid>/(workspace|verify)` with symlink rejection, allow-listed executables (`claude`/`prime-agent` for `worker`, `make`/`python3`/`uv`/`pnpm` for `gate`), session-scoped path rewriting for `--settings` and `--session-dir`, and root-owned profile loading from `/etc/presence/devsandbox/dev-worker.v1.json`.
+   - Validates every caller argument fail-closed: canonical UUID run IDs, `realpath(cwd)` strictly equal to `<work_root>/<uuid>/(workspace|verify|verify-<uuid>)` with symlink rejection, allow-listed executables (`claude`/`prime-agent` for `worker`, `make`/`python3`/`uv`/`pnpm` for `gate`), session-scoped path rewriting for `--settings` and `--session-dir`, and root-owned profile loading from `/etc/presence/devsandbox/dev-worker.v1.json`.
    - Always enforces `--pull=never`, `--runtime=runsc`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--network=presence-sandbox`, resource limits (`vcpus`, `memory_mb`, no swap, `pids`), and zero Docker socket mounts.
+   - Names and labels each container by run and, when the controller passes `--attempt <uuid>`, by launch attempt, so a controller that lost its lease can stop only its own container. Refuses `--credential-class subscription` for any program but `claude`.
 
 ## Alternatives considered
 - **Put `presence-devctl` in the `docker` group:** Rejected (`E-038`); grants unrestricted host root equivalence to the controller process.
@@ -3847,8 +3867,9 @@ Documented here versus what the code assumes. Nothing below has been observed on
 |---|---|---|
 | Launch | `--mode rpc` | `prime-agent --mode rpc --model … --thinking … --session-dir … --no-self-refine --session-id …` (or `--resume …`) |
 | Handshake | version, model, reasoning, session dir, cwd, context files, tools, limits, stale children | first message `{"type":"ready"}` with version, model, thinking, cwd, session_dir, session_id, children; context files, tools and limits are not reported, so they are not checked |
-| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end`, `limit`, `error`, `agent_end`; names are assumed |
-| Usage | per actor | parent and each child separately, grade C (API) or D (subscription) |
+| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end` (the end names the child in `child` or `id`), `limit`, `error`, `agent_end`; names are assumed |
+| Usage | per actor | parent and each child separately; tokens grade B, cost grade C, and grade X for a metric once a usage report lacks a required value. A child's cost is added to the parent's |
+| Credential | API profiles only (`HARNESS_CREDENTIALS`); a credential source reported in the handshake must be `API` |
 | Self-refinement | disabled for pinned profiles | `--no-self-refine` always passed |
 
 Before the first real run: start `prime-agent --mode rpc` once by hand on the Worker VM, compare its first lines with the table, and correct the adapter and this table.
@@ -6951,6 +6972,14 @@ The development controller turns one task contract into one verified candidate b
 3. Set `PRESENCE_DEVCTL_REPO` (the repository the controller works on) and `PRESENCE_DEVCTL_WORK_ROOT` (where run worktrees go; default `/var/lib/presence-devctl/runs`). Gate commands come from `PRESENCE_DEVCTL["gate_policies"]` in settings, never from a worker.
 4. The Worker VM has no production secrets and no management-LAN access (R0-009). Apply [dev-sandbox.md](../runbooks/dev-sandbox.md) (`infra/devsandbox/install.sh`) so every worker and gate runs inside a verified `runsc` container (`dev-worker@1`, gate policy `r0-default@2`).
 
+## Harness and credential class
+Checked at `submit`, before the launch, in the adapter and again in `run-sandbox`. Any other pair is refused with `harness_credential_mismatch`.
+
+| Harness | `API` | `OPERATOR_SUBSCRIPTION` |
+|---|---|---|
+| Claude Code | yes; `apiKeySource` must be `ANTHROPIC_API_KEY` or `apiKeyHelper` | yes; `apiKeySource` must be `none` |
+| Prime Agent | yes | no |
+
 ## Commands
 All commands are `uv run python apps/core/manage.py devctl <action>`.
 
@@ -6970,22 +6999,23 @@ The HTTP endpoints under `/api/dev/runs` answer 403 until R0-004 adds operator s
 
 ## States
 `READY → LEASED → WORKSPACE_READY → WORKER_RUNNING → VERIFYING → REVIEWING → INTEGRATING → MERGE_CANDIDATE`. `STAGING_READY` is reserved for the release step. Other ends, with `state_reason` saying why:
-- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`);
-- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`);
-- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, or the diff did not apply;
-- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`);
-- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost: submit a new run;
+- `BLOCKED`: approval missing or expired, the spec changed after pinning, the sandbox could not be verified, or a stored launch value was refused (`invalid_credential_class`, `credential_class_mismatch`, `invalid_model`, `invalid_reasoning`, `invalid_session_id`, `invalid_allowed_tools`, `invalid_limits`, `harness_credential_mismatch`, `legacy_session_state_invalid`), or git could not read the repository before a workspace existed (`git_inspection_failed`), or another run of the same task may still have a worker (`task_teardown_pending`): requeue or cancel that run on its own host first, then requeue this one;
+- `WORKER_FAILED`: the handshake refused the worker, the worker crashed, or `resume_refused:protected_path_modified` (the workspace touched a protected path such as `.claude/settings.json` before a resume, whether or not git ignores it) or `resume_refused:persistent_state_tampered` (the persistent `claude-state` directory held anything but session data; the entries are removed and named in `result.persistent_state_unexpected`), or `git_inspection_failed` before the launch;
+- `GATE_FAILED`: a gate failed, the change touched a protected path or the spec, the diff did not apply, the pinned gate policy is gone (`unknown_gate_policy`) or has another revision (`gate_policy_revision_mismatch`), or git could not read the workspace the worker left (`git_inspection_failed`; the log names the run and state, never git's own text);
+- `REVIEW_FAILED`: deterministic review found a problem (empty change, path outside `allowed_paths`), or `git_inspection_failed`;
+- `BUDGET_EXHAUSTED`: a model-call, token, tool-call, cost, child, retry or provider usage limit was reached (requeue). Cumulative budgets are inclusive (`>=`) and count all attempts of the run (structural child caps `children` and `child_depth` remain exclusive `>` per ADR-0033; `children` counts the children alive at the same time, not all that ever ran), so a requeue after `limit:usd` stops again without starting a worker. `limit:usage_unknown` means an earlier attempt's spending cannot be read, for example an API attempt that ended before the harness reported its cost, or a controller that died before the first usage checkpoint: submit a new run;
 - `TIMED_OUT`: the wall-time limit or a gate timeout was reached (final; submit again);
-- `CONFLICT`: the candidate does not merge cleanly into the base;
+- `CONFLICT`: the candidate does not merge cleanly into the base, or `git_inspection_failed` while integrating;
 - `CANCELLED`;
-- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides.
+- `ORPHANED`: the worker was on another host or its process tree survived; an operator decides. After a requeue the run launches only on the original host, once that host has confirmed the old worker is gone.
 
-`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
+`WORKSPACE_READY` with `worker_capacity_full` is waiting: two workers already run (ADR-0033). A worker whose teardown nobody has confirmed still counts, so an ORPHANED run holds a place until it is requeued and stopped, or cancelled. `run` returns; start it again when one has finished. If the first `run` process has exited, its lease must expire first (five minutes).
 
 ## Recovery
-- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, kills anything left with the run's marker and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget.
-- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID`, and leaves the run to whoever holds the lease.
+- **Controller crashed.** Its lease expires after five minutes. The next `tick` or `run` takes over the lease, stops the launch attempt that the run records and resumes the same session; no second worker starts. Usage was saved while the worker ran, so the resumed session gets only the remaining budget. During verification, review or integration the next controller on the same host stops the old gate and repeats that step from the workspace. Each verification has a worktree of its own, `verify-<uuid>`; all of them are removed when the run ends.
+- **Controller lost its lease** (paused for longer than five minutes). It stops its own launch, identified by `PRESENCE_DEVCTL_LAUNCH_ATTEMPT_ID` (containers carry the same attempt in their name and label), and leaves the run to whoever holds the lease.
 - **Run stuck in ORPHANED with `tree_survived`.** Find processes with `PRESENCE_DEVCTL_RUN_ID=<run id>` in their environment, stop them, then `requeue`.
+- **Run started before 2026-12-23.** Its stored session is kept on the first resume and audited as `devctl.legacy_session_adopted`. Files in `claude-state` that are not session data move to `claude-state-quarantine`. `legacy_session_state_invalid` means the directory is missing or is a link: submit a new run. A launch stored without a mark of how it ended counts as a possibly running worker, and holds a place, until the run is requeued or cancelled on its own host; without stored usage the run then ends with `limit:usage_unknown`.
 - **Usage limit reached.** The run is BUDGET_EXHAUSTED with `resets_at` in its events. `requeue` after the reset, or reroute with `--profile`.
 - **Gates failed.** The run is GATE_FAILED with the exit codes in `result.gates`; the worker's own success claim is never used.
 
@@ -8457,7 +8487,7 @@ TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
 ```
 
-Repeat with `--credential-class api`. The option has no default: `worker` and `verify` refuse to start without it.
+Repeat with `--credential-class api`. The option has no default and may be given once: `worker` and `verify` refuse to start without it. `worker` accepts `subscription` only for `claude`; `prime-agent` runs on `api` only.
 
 Expected output: JSON with `"ok": true` confirming:
 - `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
@@ -8492,7 +8522,7 @@ Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:
 uv run python apps/core/manage.py devctl cleanup
 ```
 
-This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop` for orphaned containers, removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.
+This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop <run_id>` for orphaned containers (without `--attempt`, `stop` ends every container of the run; with `--attempt <uuid>`, only that launch's), removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.
 
 
 ---

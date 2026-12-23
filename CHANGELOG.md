@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-23 — R0-011/R0-012 third review round on PR #14
+
+- Recovery checks and renews its lease right before a teardown and stops only the launch attempt it claimed, so a controller that was paused cannot stop a replacement.
+- A run is refused with `task_teardown_pending` while another run of the same task may still have a worker. Launches stored by `93bfa67` without a mark of how they ended count as outstanding, with unknown spending if no usage was stored.
+- Each verification runs in a worktree of its own (`verify-<uuid>`), and the lease is checked before the worktree is made, before the gates and before the candidate commit. `run-sandbox gate` accepts that directory: **reinstall the launcher together with the controller.**
+- Usage records without a credential class take the run's, if the harness is still the same. A repeated Prime `child_end` no longer raises the number of children alive at once.
+- Limits: `wall_seconds` is 1 second to 365 days, counts are at most 10^8, and a sandbox profile must write out every limit.
+- `observability`: `pwd` is a secret name; an unquoted value is redacted up to the next `name=`, quote, closing bracket or line end; escaped quotes inside escaped JSON stay in the value; an object whose `str()` fails cannot make `logging` print raw arguments.
+
+## 2026-12-23 — R0-011/R0-012 second review round on PR #14
+
+- Ownership: a spawn, a finished worker and a gate result are recorded only while the controller holds the live lease and the row names its launch attempt. Containers are named and labelled by attempt (`run-sandbox … --attempt`), so a controller that lost its lease stops only its own. A dead controller's verification is taken over on the same host.
+- An unconfirmed worker on another host keeps `teardown_pending`, still counts towards the two-worker cap, and blocks a relaunch until its own host confirms the teardown.
+- Harness and credential class are checked as a pair everywhere, `run-sandbox` included: Prime Agent runs on `API` profiles only (`harness_credential_mismatch`). Claude Code's `apiKeySource` is matched against an exact list. `--credential-class` may be given once.
+- Accounting: a crash before the first usage checkpoint makes the run's spending unknown instead of zero (`limit:usage_unknown`); a metric that one model call left out is grade X; `limit:children` counts children alive at once; limits are validated strictly (`invalid_limits`).
+- Control directories (`.claude`, `.prime`, `.codex`) are protected as entries, so a link in their place is caught. Git failures end the run with `git_inspection_failed`. Gate policy failures are `unknown_gate_policy` or `gate_policy_revision_mismatch` (was `gate_policy_revision_changed`).
+- Sessions stored before this branch are kept once, audited, with unexpected files quarantined.
+- `observability`: redaction covers more secret names, `(key, value)` pairs and messages that fail to format, without backtracking.
+
 ## 2026-12-23 — R0-011 launch ownership, credential routing, budgets and resume checks on PR #14
 
 - Closed audit findings B02, M02, M05 and M06. A launch is claimed under the run's lease before a process exists; lease loss stops only the controller's own launch attempt; two root workers at most run at once.

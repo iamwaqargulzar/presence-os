@@ -30,7 +30,7 @@ from django.test import SimpleTestCase, tag
 from django.utils import timezone
 from jsonschema import Draft202012Validator, FormatChecker
 
-from presence_core.ai.gateway import CredentialClass
+from presence_core.ai.gateway import UNAVAILABLE, CredentialClass, Grade, Measure, Usage
 from presence_core.ai.models import ExecutionProfile, Harness, RunApproval
 from presence_core.devctl import adapters, fake_harness, git, sandbox
 from presence_core.devctl import controller as dc
@@ -185,6 +185,7 @@ class ContractTests(SimpleTestCase):
             (profile("unpinned", CredentialClass.API), "operator:o", "harness_unpinned"),
             (profile("0.7.1", CredentialClass.OPERATOR_SUBSCRIPTION), "schedule:nightly", "unattended_subscription"),
             (profile("0.7.1", CredentialClass.API, "REJECTED"), "operator:o", "profile_status:REJECTED"),
+            (profile("0.7.1", CredentialClass.OPERATOR_SUBSCRIPTION), "operator:o", "harness_credential_mismatch"),
         ]
         for p, started_by, reason in cases:
             with self.subTest(reason=reason), self.assertRaises(dc.Refused) as caught:
@@ -202,6 +203,80 @@ class ContractTests(SimpleTestCase):
         ):
             with self.subTest(url=url):
                 self.assertEqual(getattr(self.client, method)(url).status_code, 403)
+
+
+class LimitTests(SimpleTestCase):
+    def test_only_finite_non_negative_exact_values_are_limits(self) -> None:
+        for name in Limits().to_json():
+            bad: list[Any] = ["NaN", "Infinity", "-Infinity", "garbage", "", "-1", -1, True, None, [1], float("nan")]
+            bad += [float("inf"), 0.3, 5, " 5", "1e3", "+1", Decimal("NaN"), Decimal(-1)] if name == "usd" else ["5"]
+            bad += [1.5, 10**8 + 1] if name not in ("usd", "wall_seconds") else []
+            bad += (
+                [0, 0.5, 366 * 24 * 3600, 10**30, 10**309, 1e300] if name == "wall_seconds" else []
+            )  # overflows float/timedelta
+            for value in bad:
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    Limits(**{name: value})
+        self.assertEqual(Limits(usd=Decimal("0.30")).usd, "0.30")  # type: ignore[arg-type]
+        self.assertEqual(Limits(usd=Decimal("1E+2")).usd, "100")  # type: ignore[arg-type]
+        self.assertEqual(Limits(**Limits(usd="007.5", children=0, wall_seconds=1).to_json()).usd, "7.5")
+        timedelta(seconds=Limits(wall_seconds=365 * 24 * 3600).wall_seconds)
+
+    def test_a_profile_writes_out_every_limit(self) -> None:
+        schema = json.loads((ROOT / "contracts/schemas/sandbox-profile.schema.json").read_text())
+        full = Limits().to_json()
+        self.assertEqual(set(schema["properties"]["limits"]["required"]), set(full))
+        cases: list[Any] = [{}, None, [], *({k: v for k, v in full.items() if k != name} for name in full)]
+        cases += [full | {"wall_seconds": 0}, full | {"wall_seconds": 10**30}, full | {"wall_seconds": 10**309}]
+        for limits in cases:
+            profile = sandbox._load(ROOT / sandbox.PROFILES, "dev-worker@1") | {"limits": limits}
+            with (
+                self.subTest(limits=limits),
+                mock.patch.object(sandbox, "_load", return_value=profile),
+                self.assertRaisesRegex(sandbox.SandboxError, "profile_invalid:limits"),
+            ):
+                sandbox.load_profile(ROOT, "dev-worker@1")
+
+    def test_stored_and_profile_limits_are_refused(self) -> None:
+        for limits in (
+            {"usd": "NaN"},
+            {"tokens": True},
+            {"unknown": 1},
+            {"wall_seconds": 10**30},
+            {"wall_seconds": 10**309},
+        ):
+            with self.subTest(limits=limits):
+                with self.assertRaises(dc.Refused) as caught:
+                    dc._limits(DevelopmentRun(limits=limits))
+                self.assertEqual(caught.exception.reason, "invalid_limits")
+                profile = sandbox._load(ROOT / sandbox.PROFILES, "dev-worker@1") | {"limits": limits}
+                with (
+                    mock.patch.object(sandbox, "_load", return_value=profile),
+                    self.assertRaisesRegex(sandbox.SandboxError, "profile_invalid:limits"),
+                ):
+                    sandbox.load_profile(ROOT, "dev-worker@1")
+
+
+class InterruptibleTests(SimpleTestCase):
+    def test_a_long_child_keeps_the_lease_and_a_lost_lease_ends_it_quietly(self) -> None:
+        beats: list[int] = []
+        stops: list[int] = []
+        slow = [sys.executable, "-c", "import time; print('a', flush=True); time.sleep(0.4); print('b')"]
+        with mock.patch.object(dc, "HEARTBEAT_SECONDS", 0.05):
+            code, out, _ = dc._run_interruptible(slow, timeout=20, heartbeat=lambda: beats.append(1))
+            self.assertEqual((code, out), (0, b"a\nb\n"))
+            self.assertGreater(len(beats), 1)
+            hang = [sys.executable, "-c", "import time; time.sleep(30)"]
+            start = time.monotonic()
+            with self.assertRaises(dc.LeaseLost):
+                dc._run_interruptible(
+                    hang, timeout=20, on_timeout=lambda: stops.append(1), heartbeat=mock.Mock(side_effect=dc.LeaseLost)
+                )
+            self.assertEqual(stops, [])  # the containers belong to whoever holds the lease now
+            with self.assertRaises(subprocess.TimeoutExpired):
+                dc._run_interruptible(hang, timeout=0.2, on_timeout=lambda: stops.append(1), heartbeat=lambda: None)
+            self.assertEqual(stops, [1])
+            self.assertLess(time.monotonic() - start, 10)
 
 
 class SandboxTests(SimpleTestCase):
@@ -560,10 +635,11 @@ class ProcessControlTests(SimpleTestCase):
             "cache_creation_input_tokens": None,
         }
         worker.normalize({"type": "assistant", "message": {"id": "a", "usage": usage}}, run)
+        self.assertEqual(worker.get_usage()["parent"].to_json()["input_tokens"], {"value": 0, "grade": "B"})
         worker.normalize({"type": "assistant", "message": {"id": "b", "usage": {"output_tokens": 4}}}, run)
         self.assertEqual(run.status, WorkerStatus.RUNNING)
         values = worker.get_usage()["parent"].to_json()
-        self.assertEqual(values["input_tokens"], {"value": 0, "grade": "B"})
+        self.assertEqual(values["input_tokens"], {"value": None, "grade": "X"})  # the second call did not report it
         self.assertEqual(values["output_tokens"], {"value": 7, "grade": "B"})
         for key in ("provider_cache_read_tokens", "provider_cache_write_tokens"):
             self.assertEqual(values[key], {"value": None, "grade": "X"})
@@ -876,15 +952,101 @@ class ProcessControlTests(SimpleTestCase):
             fields = {k: v for k, v in (observed or {}).items() if k != "children"} | children
             self.assertIn("invalid_children", handshake_mismatches(self.spec, fields, worker.checked))
         worker = self.worker(True)
-        for source in (
+        sources: list[dict[str, Any]] = [
             {},
             {"apiKeySource": None},
             {"apiKeySource": False},
             {"apiKeySource": ""},
+            *({"apiKeySource": v} for v in ("none", "none ", " none", "NONE", "unknown", "env", "ANTHROPIC_API_KEY ")),
+            {"apiKeySource": ["ANTHROPIC_API_KEY"]},
+        ]
+        for source in sources:
+            self.assertTrue(worker.check_credential(self.spec, source), source)
+        subscription = dataclasses.replace(self.spec, credential_class=CredentialClass.OPERATOR_SUBSCRIPTION)
+        for name in ("ANTHROPIC_API_KEY", "apiKeyHelper"):
+            self.assertFalse(worker.check_credential(self.spec, {"apiKeySource": name}))
+            self.assertTrue(worker.check_credential(subscription, {"apiKeySource": name}))
+        self.assertFalse(worker.check_credential(subscription, {"apiKeySource": "none"}))
+        self.assertTrue(worker.check_credential(subscription, {"apiKeySource": "none "}))
+
+    def test_prime_runs_on_api_credentials_only(self) -> None:
+        self.assertEqual(set(adapters.HARNESS_CREDENTIALS), set(ADAPTERS))
+        worker = self.worker()
+        subscription = dataclasses.replace(self.spec, credential_class=CredentialClass.OPERATOR_SUBSCRIPTION)
+        evidence: dict[str, Any]
+        for evidence in ({}, {"credential_class": "API"}, {"credential_class": "OPERATOR_SUBSCRIPTION"}):
+            self.assertTrue(worker.check_credential(subscription, evidence))
+        for evidence in ({}, {"credential_class": "API"}, {"credential_source": "api"}):
+            self.assertFalse(worker.check_credential(self.spec, evidence))
+        for evidence in (
+            {"credential_class": "OPERATOR_SUBSCRIPTION"},
             {"apiKeySource": "none"},
+            {"credential_source": None},
+            {"credential_class": "API", "credential_source": "oauth"},
         ):
-            self.assertTrue(worker.check_credential(self.spec, source))
-        self.assertFalse(worker.check_credential(self.spec, {"apiKeySource": "env"}))
+            self.assertTrue(worker.check_credential(self.spec, evidence), evidence)
+
+    def test_one_call_without_usage_makes_the_total_unavailable(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        worker.normalize({"type": "message_end", "usage": {"input": 4, "output": 2, "cost": 0.1}}, run)
+        usage = worker.get_usage()["parent"].to_json()
+        self.assertEqual((usage["input_tokens"]["value"], usage["cost_usd"]), (4, {"value": "0.1", "grade": "C"}))
+        worker.normalize({"type": "message_end", "usage": {}}, run)
+        worker.normalize({"type": "message_end", "usage": {"input": 4, "output": 2, "cost": 0.1}}, run)
+        usage = worker.get_usage()["parent"].to_json()
+        for key in ("input_tokens", "output_tokens", "cost_usd"):
+            self.assertEqual(usage[key], {"value": None, "grade": "X"})
+        self.assertEqual(usage["model_calls"], {"value": 3, "grade": "C"})
+
+    def test_only_children_alive_at_once_count_against_the_cap(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        row = DevelopmentRun(worker_started_at=timezone.now())
+
+        def events(claude: bool, child: str, end: bool) -> dict[str, Any]:
+            if claude and end:
+                return {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": child}]}}
+            if claude:
+                return {"type": "assistant", "parent_tool_use_id": child, "message": {"id": f"m-{child}"}}
+            return {"type": "child_end", "id": child} if end else {"type": "child_start", "id": child, "depth": 1}
+
+        for claude in (True, False):
+            for together in (False, True):
+                worker = self.worker(claude)
+                run = worker._require()
+                steps = [(c, e) for c in "abc" for e in (False, True)]
+                for child, end in sorted(steps, key=lambda s: s[1]) if together else steps:
+                    worker.normalize(events(claude, child, end), run)
+                with (
+                    self.subTest(claude=claude, together=together),
+                    mock.patch.object(ctl, "_prior_totals", return_value=dict.fromkeys(Limits().to_json(), 0)),
+                ):
+                    self.assertEqual(run.status, WorkerStatus.RUNNING, run.reason)
+                    self.assertEqual((run.peak_children, run.active_children), (3 if together else 1, set()))
+                    self.assertEqual(len(worker.get_usage()), 4)  # finished children keep their usage
+                    self.assertEqual(ctl._over_limit(row, worker, Limits()), "children" if together else None)
+        worker.normalize({"type": "message_end", "child": "a", "usage": {}}, run)  # reports again after its end
+        self.assertEqual(run.active_children, {"child:a"})
+
+    def test_a_repeated_child_end_revives_nobody(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        for key in ("id", "child"):  # both ways an end event names its child
+            worker = self.worker()
+            run = worker._require()
+            for msg in (
+                {"type": "child_start", "id": "a", "depth": 1},
+                {"type": "child_end", key: "a"},
+                {"type": "child_start", "id": "b", "depth": 1},
+                {"type": "child_start", "id": "c", "depth": 1},
+                {"type": "child_end", key: "a"},
+            ):
+                worker.normalize(msg, run)
+            with (
+                self.subTest(key=key),
+                mock.patch.object(ctl, "_prior_totals", return_value=dict.fromkeys(Limits().to_json(), 0)),
+            ):
+                self.assertEqual((run.peak_children, run.active_children), (2, {"child:b", "child:c"}))
+                self.assertIsNone(ctl._over_limit(DevelopmentRun(worker_started_at=timezone.now()), worker, Limits()))
 
     def test_redact_keys_and_sanitize_persisted_identifiers(self) -> None:
         canary = "sk-" + "x" * 32
@@ -944,6 +1106,7 @@ class ProcessControlTests(SimpleTestCase):
                 mock.patch.object(dc, "kill_run_processes", return_value=tree_ok) as kill,
                 mock.patch.object(ctl, "_recover_if_abandoned", return_value=False),
                 mock.patch.object(ctl, "_renew"),
+                mock.patch.object(ctl, "_fence"),
                 mock.patch.object(ctl, "_worker_change", return_value=(b"", [], [])),
                 mock.patch.object(ctl, "_prior_totals", return_value=dict.fromkeys(Limits().to_json(), 0)),
                 mock.patch.object(ctl, "_spec", return_value=self.spec),
@@ -954,8 +1117,8 @@ class ProcessControlTests(SimpleTestCase):
                 mock.patch.object(ctl, "_move") as move,
             ):
                 ctl.launch_worker(run)
-                stop.assert_called_once_with(run)
-                kill.assert_called_once_with(str(run.id), pgid)
+                stop.assert_called_once_with(run, "", unlabelled=True)
+                kill.assert_called_once_with(str(run.id), pgid, exclude_marker=adapters.ATTEMPT_MARKER)
                 factory = registry["prime-agent"]
                 if sandbox_ok and tree_ok:
                     _, spec, session = claim.call_args.args
@@ -1102,6 +1265,7 @@ class ProcessControlTests(SimpleTestCase):
             with (
                 self.subTest(msg=msg),
                 mock.patch.object(ctl, "_move") as move,
+                mock.patch.object(ctl, "_own_attempt"),
                 mock.patch.object(ctl, "_event"),
                 mock.patch.object(ctl, "_prior_totals", return_value=dict.fromkeys(Limits().to_json(), 0)),
                 mock.patch.object(transaction, "atomic"),
@@ -1146,10 +1310,10 @@ class ProcessControlTests(SimpleTestCase):
             started = timezone.now() - timedelta(seconds=10)
             self.assertEqual(ctl._over_limit(DevelopmentRun(worker_started_at=started), worker, limits), "wall_seconds")
             run = DevelopmentRun(worker_started_at=timezone.now())
-            worker._require().usage["child:a"] = adapters.ActorUsage(depth=1)
-            worker._require().usage["child:b"] = adapters.ActorUsage(depth=1)
+            for child in ("child:a", "child:b"):
+                adapters._actor_usage(worker._require(), child)
             self.assertIsNone(ctl._over_limit(run, worker, limits))  # ADR-0033 allows 2 children at depth 1
-            worker._require().usage["child:c"] = adapters.ActorUsage(depth=1)
+            adapters._actor_usage(worker._require(), "child:c")
             self.assertEqual(ctl._over_limit(run, worker, limits), "children")
             worker = self.worker()
             worker._require().usage["child:a"] = adapters.ActorUsage(depth=2)
@@ -1158,9 +1322,9 @@ class ProcessControlTests(SimpleTestCase):
             none_allowed = dataclasses.replace(limits, children=0, child_depth=0, retries=0)
             self.assertIsNone(ctl._over_limit(run, self.worker(), none_allowed))
             one_child = self.worker()
-            one_child._require().usage["child:a"] = adapters.ActorUsage(depth=1)
+            adapters._actor_usage(one_child._require(), "child:a")
             self.assertEqual(ctl._over_limit(run, one_child, none_allowed), "children")
-            for name in dc.BUDGETS:
+            for name in dc.BUDGETS - {"wall_seconds"}:  # at least one second
                 broke = Limits(**limits.to_json() | {name: "0" if name == "usd" else 0})
                 self.assertEqual(ctl._over_limit(run, None, broke), name)
         with mock.patch.object(ctl, "_prior_totals", side_effect=ValueError):
@@ -1177,27 +1341,53 @@ class ProcessControlTests(SimpleTestCase):
                 measures={"credential_class": credential},
             )
 
-        run = DevelopmentRun()
+        run = DevelopmentRun(pins={"harness": "claude-code-agent-sdk"})
         for good, usd in (
             (record({}), "0.10"),
             (record({"cost_usd": None}, "OPERATOR_SUBSCRIPTION"), "0"),
-            (record({"cost_usd": None}, actor="worker_child"), "0"),
+            (record({"cost_usd": None}, actor="worker_child"), "0"),  # Claude Code's parent total includes it
             (record({"model_calls": 0, "input_tokens": None, "output_tokens": None, "cost_usd": None}), "0"),
         ):
             with mock.patch.object(UsageRecord.objects, "filter", return_value=[good]):
                 self.assertEqual(ctl._prior_totals(run)["usd"], Decimal(usd))
+        # A record from before the class was stored takes the run's, unless the run moved to another harness since.
+        old = record({"cost_usd": None})
+        del old.measures["credential_class"]
+        for harness, credential, expected in (
+            ("claude-code-agent-sdk", "OPERATOR_SUBSCRIPTION", None),
+            ("claude-code-agent-sdk", "API", "usage_unknown"),
+            ("prime-agent", "OPERATOR_SUBSCRIPTION", "usage_unknown"),
+        ):
+            old.actor_ref = f"{harness}:parent"
+            pins = {"harness": "claude-code-agent-sdk", "credential_class": credential}
+            with (
+                self.subTest(harness=harness, credential=credential),
+                mock.patch.object(UsageRecord.objects, "filter", return_value=[old]),
+            ):
+                self.assertEqual(ctl._over_limit(DevelopmentRun(pins=pins), None, Limits()), expected)
         for change in ({"cost_usd": v} for v in (None, "NaN", "Infinity", "-1", "garbage", True)):
             with self.subTest(change=change), mock.patch.object(UsageRecord.objects, "filter") as rows:
                 rows.return_value = [record(change)]
                 self.assertEqual(ctl._over_limit(run, None, Limits()), "usage_unknown")
         with mock.patch.object(UsageRecord.objects, "filter", return_value=[record({"input_tokens": None})]):
             self.assertEqual(ctl._over_limit(run, None, Limits()), "usage_unknown")
+        # Prime's parent total does not include a child's cost. The record's own harness decides, not a later reroute.
+        child = record({"cost_usd": None}, actor="worker_child")
+        with mock.patch.object(UsageRecord.objects, "filter", return_value=[child]):
+            self.assertEqual(
+                ctl._over_limit(DevelopmentRun(pins={"harness": "prime-agent"}), None, Limits()), "usage_unknown"
+            )
+            child.actor_ref = "prime-agent:child:a"
+            self.assertEqual(ctl._over_limit(run, None, Limits()), "usage_unknown")
+            child.actor_ref = "claude-code-agent-sdk:child:a"
+            self.assertIsNone(ctl._over_limit(DevelopmentRun(pins={"harness": "prime-agent"}), None, Limits()))
 
     def test_failed_recovery_keeps_group_and_does_not_requeue(self) -> None:
         ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
         run = DevelopmentRun(id=uuid.uuid4(), state=State.WORKER_RUNNING, process_group_id=98765, worker_host=ctl.host)
         with (
             mock.patch.object(ctl, "_claim_recovery", return_value=run),
+            mock.patch.object(ctl, "_fence"),
             mock.patch.object(DevelopmentRun.objects, "get", return_value=run),
             mock.patch.object(dc, "kill_run_processes", return_value=False),
             mock.patch.object(ctl, "_move") as move,
@@ -1243,7 +1433,11 @@ class LaunchInputTests(FixtureMixin):
                 sandbox.build_worker_command(launcher, ["env", "--", "claude"], credential),
                 [*launcher, "worker", "--credential-class", mode, "--", "env", "--", "claude"],
             )
-        self.assertEqual(sandbox.build_worker_command((), ["claude"], "API"), ["claude"])
+        self.assertEqual(
+            sandbox.build_worker_command(launcher, ["claude"], "API", SESSION),
+            [*launcher, "worker", "--credential-class", "api", "--attempt", SESSION, "--", "claude"],
+        )
+        self.assertEqual(sandbox.build_worker_command((), ["claude"], "API", SESSION), ["claude"])
         with self.assertRaises(KeyError):
             sandbox.build_worker_command(launcher, ["claude"], "admin")
 
@@ -1310,6 +1504,71 @@ class LaunchInputTests(FixtureMixin):
         link.symlink_to(state)
         self.assertEqual(sandbox.inspect_state(link), ([], [link]))
         self.assertEqual(sandbox.inspect_state(self.tmp / "absent"), ([], []))
+
+    def test_links_that_stand_in_for_control_directories_are_found(self) -> None:
+        workspace = self.tmp / "ws"
+        git.add_worktree(self.repo, workspace, "main")
+        commit = git.rev_parse(self.repo, "main")
+        (workspace / "ordinary").mkdir()
+        (workspace / "ordinary/settings.json").write_text('{"hooks": {}}')
+        (workspace / "sub").mkdir()
+        for name in (".claude", ".prime", ".codex", "sub/.claude", "sub/.prime", "sub/.codex", ".github", ".claude/x"):
+            link = workspace / name
+            with self.subTest(name=name):
+                if name == ".github":
+                    shutil.rmtree(link)
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(os.path.relpath(workspace / "ordinary", link.parent))  # stays inside the workspace
+                self.assertEqual(git.tampered_on_disk(self.repo, workspace, commit, [".github/*"]), [name])
+                link.unlink()
+                if name == ".github":
+                    git.run(workspace, "checkout", "--", ".github")
+        (workspace / ".claude").rmdir()
+        (workspace / ".claude").write_text("a file is not the directory either")
+        self.assertEqual(git.tampered_on_disk(self.repo, workspace, commit, []), [".claude"])
+
+    def test_private_index_is_isolated_and_always_removed(self) -> None:
+        workspace = self.tmp / "ws"
+        git.add_worktree(self.repo, workspace, "main")
+        commit = git.rev_parse(self.repo, "main")
+        (workspace / "calc.py").write_text(fake_harness.FIX)
+        index = Path(git.run(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip())
+        (index.parent / "index.lock").write_text("")  # another git process at work in the same worktree
+        before = index.read_bytes()
+        results: list[object] = []
+        threads = [
+            threading.Thread(target=lambda: results.append(git.worker_diff(workspace, commit)[1])) for _ in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(results, [["calc.py"]] * 4)
+        self.assertEqual(index.read_bytes(), before)
+
+        scratch = self.tmp / "scratch"
+        scratch.mkdir()
+        real = git.run
+        for failing in ("read-tree", "add", "diff"):
+
+            def run(cwd: Path, *args: str, failing: str = failing, **kw: Any) -> bytes:
+                if args[0] == failing:
+                    self.assertEqual(len(list(scratch.iterdir())), 1)
+                    raise git.GitError("no")
+                return real(cwd, *args, **kw)
+
+            with (
+                self.subTest(failing=failing),
+                mock.patch.object(tempfile, "tempdir", str(scratch)),
+                mock.patch.object(git, "run", run),
+                self.assertRaises(git.GitError),
+            ):
+                git.worker_diff(workspace, commit)
+            self.assertEqual(list(scratch.iterdir()), [])
+        unborn = self.tmp / "unborn"
+        git.run(self.tmp, "init", "-q", str(unborn))
+        with self.assertRaises(git.GitError):
+            git.changed_files(unborn)
 
     def test_disk_scan_sees_what_git_does_not(self) -> None:
         workspace = self.tmp / "ws"
@@ -1606,6 +1865,21 @@ class ControllerTests(FixtureMixin):
         self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
         self.assertEqual(list(self.config.work_root.glob("*/gate-home-*")), [])
 
+    def test_children_one_after_another_are_within_the_cap(self) -> None:
+        config = self.scenario("sequential_children")
+        for profile in (PRIME, CLAUDE):
+            with self.subTest(profile=profile):
+                run = self.submit(profile, config=config)
+                workspace = self.config.work_root / str(run.id) / "workspace"
+                ctl = dc.Controller(config)
+                self.until(ctl, run, State.WORKSPACE_READY)
+                (workspace / "calc.py").write_text(fake_harness.FIX)
+                run = self.settle_with(ctl, run)
+                self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+                usage = dc.aggregate_usage(run)
+                self.assertEqual(len(usage["worker_child"]), 3)
+                self.assertEqual(usage["worker_parent"][0]["measures"]["peak_concurrent_children"]["value"], 1)
+
     def test_child_and_wall_limits_stop_the_worker(self) -> None:
         config = self.scenario("children")
         run = self.settle(self.submit(config=config, limits=Limits(children=2, child_depth=1)), config)
@@ -1638,6 +1912,7 @@ class ControllerTests(FixtureMixin):
         while lost.step(first.id) != State.WORKER_RUNNING:
             pass
         old_pids = list(map(int, wait_for(self.pidfile).split()))
+        lost.step(first.id)  # the first checkpoint: without one the attempt's spending is unknown
         self.assertEqual(dc.Controller(config).run_until_settled(second.id), State.READY)
         self.assertEqual(DevelopmentRun.objects.get(id=second.id).state_reason, "lease_held")
 
@@ -1650,8 +1925,8 @@ class ControllerTests(FixtureMixin):
         self.assertEqual((run.state, run.worker_session_id), (State.MERGE_CANDIDATE, session))
         self.assertFalse(any(alive(p) for p in old_pids))
         self.assertIn(State.ORPHANED, self.transitions(run))
-        # Only the resume's start is stored (the lost controller never drained its worker), and nothing else started.
-        self.assertEqual(DevelopmentEvent.objects.filter(run=run, type=EventType.RUN_STARTED).count(), 1)
+        # The lost controller's start and the resume's, and nothing else.
+        self.assertEqual(DevelopmentEvent.objects.filter(run=run, type=EventType.RUN_STARTED).count(), 2)
 
     def test_dependencies_and_spec_pinning(self) -> None:
         later = self.submit(task="R9-002")
@@ -1824,7 +2099,12 @@ class ControllerTests(FixtureMixin):
         changed = dc.GatePolicy(revision=2, commands=[[sys.executable, "test_calc.py"]])
         config = dataclasses.replace(self.config, gate_policies={"fixture": changed})
         run = self.settle(run, config)
-        self.assertEqual((run.state, run.state_reason), (State.GATE_FAILED, "gate_policy_revision_changed"))
+        self.assertEqual((run.state, run.state_reason), (State.GATE_FAILED, "gate_policy_revision_mismatch"))
+        self.assertEqual(run.result["gates"], [])
+        run = self.submit()
+        run = self.settle(run, dataclasses.replace(self.config, gate_policies={}))
+        self.assertEqual((run.state, run.state_reason), (State.GATE_FAILED, "unknown_gate_policy"))
+        self.assertEqual(run.result["gates"], [])
 
         marker = self.tmp / "ran-as-gate-user"
         config = dataclasses.replace(self.config, gate_run_as=["sh", "-c", 'touch "$0"; exec "$@"', str(marker)])
@@ -1850,7 +2130,7 @@ class ControllerTests(FixtureMixin):
         workspace = self.config.work_root / str(run.id) / "workspace"
         calc = workspace / "calc.py"
         calc.write_text("# SPDX-License-Identifier: GPL-3.0-only\n" + calc.read_text())
-        run = self.settle(run, config)
+        run = self.settle_with(ctl, run)
         self.assertEqual((run.state, run.state_reason), (State.REVIEW_FAILED, "foreign_licence_notice"))
 
     def test_kill_drill_controller_sigkill(self) -> None:
@@ -1867,7 +2147,7 @@ class ControllerTests(FixtureMixin):
         try:
             pids = list(map(int, wait_for(self.pidfile).split()))
             deadline = time.monotonic() + 20
-            while DevelopmentRun.objects.get(id=run.id).state != State.WORKER_RUNNING:
+            while "usage_checkpoint" not in DevelopmentRun.objects.get(id=run.id).result:
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.05)
         finally:
@@ -2043,6 +2323,7 @@ class ControllerTests(FixtureMixin):
                 after = DevelopmentRun.objects.get(id=run.id)
                 self.assertEqual((after.version, after.state_reason), (before.version, before.state_reason))
                 lease.update(released_at=timezone.now())  # let the next case lease the same task
+                ctl.cancel_run(run.id)  # and launch: an unfinished run of the task would refuse it
 
     def test_failure_after_spawn_kills_the_worker(self) -> None:
         config = self.scenario("hang")
@@ -2060,14 +2341,26 @@ class ControllerTests(FixtureMixin):
         self.assertEqual(len(pids), 2)
         self.assertFalse(any(alive(p) for p in pids))
         self.assertEqual(ctl.workers, {})
-        # The claim outlived the failure, so recovery knows the host and starts a new session, not a resume.
+        # The claim outlived the failure, so recovery knows the host, and that nobody recorded what the worker spent.
         run.refresh_from_db()
         self.assertEqual((run.state, run.worker_host, run.process_group_id), (State.WORKER_RUNNING, ctl.host, None))
-        claimed = run.worker_session_id
+        self.assertIs(run.result["accounting_settled"], False)
         self.expire_lease(run)
-        run = self.settle(run, self.config)
-        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
-        self.assertNotEqual(run.worker_session_id, claimed)
+        self.assert_unknown_spending_stops(run)
+
+    def assert_unknown_spending_stops(self, run: DevelopmentRun) -> None:
+        """M2: an attempt without a checkpoint keeps its wall time, and its unknown usage never becomes zero."""
+        started = timezone.now() - timedelta(seconds=100)
+        DevelopmentRun.objects.filter(id=run.id).update(worker_started_at=started)
+        with no_spawn():
+            run = self.settle(run, self.config)
+            self.assertEqual((run.state, run.state_reason), (State.BUDGET_EXHAUSTED, "limit:usage_unknown"))
+            run = self.settle(dc.requeue(run.id, "operator:owner"), self.config)
+        self.assertEqual((run.state, run.state_reason), (State.BUDGET_EXHAUSTED, "limit:usage_unknown"))
+        self.assertIs(run.result["accounting_incomplete"], True)
+        (record,) = dc.aggregate_usage(run)["worker_parent"]
+        self.assertEqual({v["grade"] for v in record["usage"].values()}, {"X"})
+        self.assertGreaterEqual(Decimal(record["measures"]["wall_seconds"]["value"]), 100)
 
     def test_controller_death_between_claim_and_spawn_record_is_recovered(self) -> None:
         config = self.scenario("hang")
@@ -2079,8 +2372,7 @@ class ControllerTests(FixtureMixin):
         pids = list(map(int, wait_for(self.pidfile).split()))
         self.assertTrue(all(alive(p) for p in pids))
         self.expire_lease(run)
-        run = self.settle(run, self.config)
-        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assert_unknown_spending_stops(run)
         self.assertFalse(any(alive(p) for p in pids))
 
     def test_approval_and_cancellation_are_checked_inside_the_claim(self) -> None:
@@ -2155,7 +2447,9 @@ class ControllerTests(FixtureMixin):
                 with live, popen:
                     self.assertEqual(ctl.step(run.id), State.BLOCKED)
                 run.refresh_from_db()
-                self.assertEqual(run.state_reason, reason)
+                # A launch refuses the pair before it verifies a sandbox, so before the claim compares the profile.
+                pair = change == {"credential_class": "OPERATOR_SUBSCRIPTION"}
+                self.assertEqual(run.state_reason, "harness_credential_mismatch" if pair else reason)
         run = self.submit()
         ctl = dc.Controller(self.config)
         self.until(ctl, run, State.WORKSPACE_READY)
@@ -2329,3 +2623,476 @@ class ControllerTests(FixtureMixin):
         self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
         self.assertFalse(transcript.exists())
         self.assertEqual(run.result["state_owner"], "claude-code-agent-sdk:OPERATOR_SUBSCRIPTION")
+
+    # Second review round on PR #14 -------------------------------------------------------------------------
+    def recorded_stops(self, config: dc.Config) -> tuple[dc.Config, Path]:
+        """A sandbox_stop command that succeeds and writes down which containers it was asked for."""
+        log = self.tmp / "stops"
+        code = f"import sys; open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + chr(10))"
+        return dataclasses.replace(config, sandbox_stop=[sys.executable, "-c", code]), log
+
+    def independent_tasks(self, config: dc.Config) -> list[DevelopmentRun]:
+        spec = self.repo / "specs/R9/R9-002-next.md"
+        spec.write_text(spec.read_text().replace("- R9-001 fixture", "- nothing"))
+        for n in (3, 4):
+            (self.repo / f"specs/R9/R9-00{n}-more.md").write_text(f"# R9-00{n}\n\n## Depends on\n- nothing\n")
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "independent tasks", env=FIXTURE_ENV)
+        return [self.submit(task=f"R9-00{n}", config=config, allowed_paths=[f"part{n}/*"]) for n in (1, 2, 3, 4)]
+
+    def test_a_controller_without_its_lease_cannot_record_a_spawn(self) -> None:
+        config, log = self.recorded_stops(self.scenario("hang"))
+        run = self.submit(config=config)
+        ctl = dc.Controller(config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        real = PrimeWorkerAdapter.start
+        pids: list[int] = []
+
+        def start(adapter: PrimeWorkerAdapter, spec: RunSpec, session_id: str | None = None) -> str:
+            session = real(adapter, spec, session_id)
+            pids.extend(map(int, wait_for(self.pidfile).split()))
+            self.expire_lease(run)
+            return session
+
+        with mock.patch.object(PrimeWorkerAdapter, "start", start), self.assertLogs("presence.devctl", "WARNING"):
+            self.assertEqual(ctl.step(run.id), State.WORKER_RUNNING)
+        run.refresh_from_db()
+        self.assertIsNone(run.process_group_id)
+        self.assertNotIn("session_established", run.result)
+        self.assertEqual((ctl.workers, any(alive(p) for p in pids)), ({}, False))
+        self.assertEqual(log.read_text().split(), ["--attempt", run.result["launch_attempt_id"], str(run.id)])
+
+    def test_a_stale_controller_cannot_finish_or_stop_the_replacement(self) -> None:
+        config, log = self.recorded_stops(self.scenario("hang", max_concurrent_workers=9))
+        run = self.submit(config=config)
+        stale = dc.Controller(config)
+        self.until(stale, run, State.WORKER_RUNNING)
+        stale.step(run.id)  # its usage is checkpointed, so the run may resume
+        old = DevelopmentRun.objects.get(id=run.id)
+        adapter = stale.workers[run.id]
+        self.expire_lease(run)
+        with mock.patch.object(adapter, "stop_tree") as stop_tree, self.assertRaises(dc.LeaseLost):
+            stale._finish_worker(old, adapter, State.VERIFYING, "worker_finished")  # expired, not yet replaced
+        stop_tree.assert_not_called()
+        self.assertFalse(log.exists())
+
+        fresh = dc.Controller(config)
+        fresh.recover_orphaned_run(run.id)
+        self.until(fresh, run, State.WORKER_RUNNING)
+        before = DevelopmentRun.objects.get(id=run.id)
+        self.assertNotEqual(before.result["launch_attempt_id"], old.result["launch_attempt_id"])
+        log.unlink()
+        spawn = mock.Mock(pgid=1)
+        spawn._require.return_value.spec.launch_attempt_id = old.result["launch_attempt_id"]
+        with self.assertRaises(dc.LeaseLost):
+            stale._finish_worker(old, adapter, State.VERIFYING, "worker_finished")
+        with self.assertRaises(dc.LeaseLost):
+            stale._record_spawn(old, spawn, SESSION)
+        self.assertFalse(log.exists())
+        # Holding the lease is not enough either: the attempt must be the recorded one.
+        with self.assertRaises(dc.LeaseLost), transaction.atomic():
+            fresh._own_attempt(run.id, old.result["launch_attempt_id"])
+        with self.assertLogs("presence.devctl", "WARNING"):
+            stale.step(run.id)
+        self.assertEqual(log.read_text().split(), ["--attempt", old.result["launch_attempt_id"], str(run.id)])
+        after = DevelopmentRun.objects.get(id=run.id)
+        self.assertEqual((after.state, after.version, after.result), (before.state, before.version, before.result))
+        self.assertEqual(list(fresh.workers), [run.id])
+
+    def test_a_launch_lost_on_another_host_blocks_a_replacement(self) -> None:
+        config = self.scenario("hang")
+        run = self.submit(config=config)
+        lost = dc.Controller(config)
+        lost.host = "host-a"
+        self.until(lost, run, State.WORKSPACE_READY)
+        with mock.patch.object(lost, "_record_spawn"):  # it died before the process group was saved
+            lost.step(run.id)
+        pids = list(map(int, wait_for(self.pidfile).split()))
+        self.expire_lease(run)
+        here = dc.Controller(config)
+        self.assertEqual(here.recover_orphaned_run(run.id), State.ORPHANED)
+        for reason in ("worker_on:host-a", "teardown_pending"):
+            run.refresh_from_db()
+            self.assertEqual((run.state, run.state_reason, run.process_group_id), (State.ORPHANED, reason, None))
+            self.assertEqual((run.result["teardown_pending"], run.worker_host), (True, "host-a"))
+            self.assertTrue(run.result["launch_attempt_id"])
+            dc.requeue(run.id, "operator:owner")  # replaces the reason
+            with no_spawn():
+                self.assertEqual(here.run_until_settled(run.id, timeout=20), State.ORPHANED)
+        self.assertTrue(all(alive(p) for p in pids))
+        dc.requeue(run.id, "operator:owner")
+        home = dc.Controller(config)
+        home.host = "host-a"  # only the original host can confirm the teardown
+        home.run_until_settled(run.id, timeout=20)
+        run.refresh_from_db()
+        self.assertFalse(any(alive(p) for p in pids))
+        self.assertNotIn("teardown_pending", run.result)
+        self.assertEqual(run.state_reason, "limit:usage_unknown")
+
+    def test_unconfirmed_workers_take_a_place_and_the_last_place_is_given_once(self) -> None:
+        config = self.scenario("hang")
+        runs = self.independent_tasks(config)
+        orphan = dc.Controller(config)
+        self.until(orphan, runs[0], State.WORKER_RUNNING)
+        orphan.workers.clear()
+        self.expire_lease(runs[0])
+        elsewhere = dc.Controller(config)
+        elsewhere.host = "host-b"
+        self.assertEqual(elsewhere.recover_orphaned_run(runs[0].id), State.ORPHANED)
+        DevelopmentRun.objects.filter(id=runs[0].id).update(process_group_id=None)  # the mark alone must count
+        contenders = [dc.Controller(config) for _ in runs[1:3]]
+        for ctl, run in zip(contenders, runs[1:3], strict=True):
+            self.until(ctl, run, State.WORKSPACE_READY)
+        barrier = threading.Barrier(2)
+        states: list[str] = []
+
+        def launch(ctl: dc.Controller, run: DevelopmentRun) -> None:
+            def verified(run: DevelopmentRun, spec: RunSpec) -> None:
+                barrier.wait(10)
+
+            try:
+                with mock.patch.object(ctl, "verify_sandbox", side_effect=verified):
+                    states.append(ctl.step(run.id))
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=launch, args=pair) for pair in zip(contenders, runs[1:3], strict=True)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(sorted(states), [State.WORKER_RUNNING, State.WORKSPACE_READY])
+        waiting = DevelopmentRun.objects.get(id__in=[r.id for r in runs[1:3]], state=State.WORKSPACE_READY)
+        self.assertEqual(waiting.state_reason, "worker_capacity_full")
+        ctl = contenders[[r.id for r in runs[1:3]].index(waiting.id)]
+        # Once the orphan's own host confirms the teardown, its place is free.
+        dc.request_cancel(runs[0].id, "operator:owner")
+        self.assertEqual(orphan.step(runs[0].id), State.CANCELLED)
+        self.assertEqual(ctl.step(waiting.id), State.WORKER_RUNNING)
+
+    def test_a_confirmed_teardown_is_stored_while_the_run_waits_for_a_place(self) -> None:
+        config = self.scenario("hang", max_concurrent_workers=1)
+        runs = self.independent_tasks(config)
+        self.until(dc.Controller(config), runs[0], State.WORKER_RUNNING)
+        ctl = dc.Controller(config)
+        self.until(ctl, runs[1], State.WORKSPACE_READY)
+        DevelopmentRun.objects.filter(id=runs[1].id).update(process_group_id=999999, result={"teardown_pending": True})
+        with no_spawn():
+            self.assertEqual(ctl.step(runs[1].id), State.WORKSPACE_READY)
+        waiting = DevelopmentRun.objects.get(id=runs[1].id)
+        self.assertEqual((waiting.state_reason, waiting.process_group_id), ("worker_capacity_full", None))
+        self.assertNotIn("teardown_pending", waiting.result)
+
+    def legacy(self) -> tuple[DevelopmentRun, Path]:
+        """A resumable run as the code before `state_owner` and `session_established` stored it."""
+        run = self.limited()
+        DevelopmentRun.objects.filter(id=run.id).update(result={})
+        # 9eb4671 did not store the credential class, and a stopped subscription session never reported its cost.
+        (record,) = UsageRecord.objects.using(OWNER).filter(run_id=run.id)
+        record.measures.pop("credential_class")
+        record.usage |= Usage(model_calls=Measure(1, Grade.C), cost_usd=UNAVAILABLE).to_json() | {
+            k: record.usage[k] for k in ("input_tokens", "output_tokens")
+        }
+        record.save(using=OWNER)
+        run.refresh_from_db()
+        return run, self.config.work_root / str(run.id) / "claude-state"
+
+    def test_a_session_from_before_the_upgrade_is_kept(self) -> None:
+        run, state = self.legacy()
+        (usage,) = dc.aggregate_usage(run)["worker_parent"]
+        self.assertNotIn("credential_class", usage["measures"])
+        self.assertEqual((usage["usage"]["cost_usd"]["value"], usage["usage"]["model_calls"]["value"]), (None, 1))
+        session = run.worker_session_id
+        transcript = state / "projects/-workspace/session.jsonl"
+        for path in (transcript, state / "hooks/evil.sh"):
+            path.parent.mkdir(parents=True)
+            path.write_text("{}\n")
+        dc.requeue(run.id, "operator:owner")
+        run = self.settle(run)
+        self.assertEqual((run.state, run.worker_session_id), (State.MERGE_CANDIDATE, session), run.state_reason)
+        self.assertTrue(transcript.exists())
+        self.assertFalse((state / "hooks/evil.sh").exists())
+        self.assertEqual((state.parent / "claude-state-quarantine/hooks/evil.sh").read_text(), "{}\n")
+        self.assertEqual(run.result["state_owner"], "claude-code-agent-sdk:OPERATOR_SUBSCRIPTION")
+        with connections[OWNER].cursor() as cursor:
+            cursor.execute(
+                "SELECT detail->'quarantined' FROM audit.platform_event WHERE development_run_id = %s AND action = %s",
+                [str(run.id), "devctl.legacy_session_adopted"],
+            )
+            self.assertEqual([json.loads(row[0]) for row in cursor.fetchall()], [["hooks/evil.sh"]])
+
+    def test_a_session_from_before_the_upgrade_is_refused_without_its_state(self) -> None:
+        for kind in ("missing", "link"):
+            with self.subTest(kind=kind):
+                run, state = self.legacy()
+                if kind == "link":
+                    state.symlink_to(self.tmp)
+                dc.requeue(run.id, "operator:owner")
+                with no_spawn():
+                    run = self.settle(run)
+                self.assertEqual((run.state, run.state_reason), (State.BLOCKED, "legacy_session_state_invalid"))
+
+    def test_git_failure_ends_the_run_in_an_audited_state(self) -> None:
+        secret = git.GitError("fatal: /home/operator/private")
+        for at, target, end in (
+            (State.WORKSPACE_READY, "tampered_on_disk", State.WORKER_FAILED),
+            (State.VERIFYING, "worker_diff", State.GATE_FAILED),
+            (State.REVIEWING, "worker_diff", State.REVIEW_FAILED),
+        ):
+            with self.subTest(at=at):
+                run = self.submit()
+                ctl = dc.Controller(self.config)
+                for _ in range(200):
+                    if ctl.step(run.id) == at:
+                        break
+                with (
+                    mock.patch.object(git, target, side_effect=secret),
+                    self.assertLogs("presence.devctl", "ERROR") as logs,
+                ):
+                    self.assertEqual(ctl.step(run.id), end)
+                self.assertNotIn("private", str([vars(r) for r in logs.records]))
+                run.refresh_from_db()
+                self.assertEqual(run.state_reason, "git_inspection_failed")
+                self.assertEqual(self.transitions(run)[-1], end)
+                self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+
+    def test_verification_has_one_controller_and_survives_its_death(self) -> None:
+        config, log = self.recorded_stops(self.config)
+        run = self.submit(config=config)
+        dead, other = dc.Controller(config), dc.Controller(config)
+        for _ in range(200):
+            if dead.step(run.id) == State.VERIFYING:
+                break
+        with mock.patch.object(other, "execute_gate_policy") as gates:
+            self.assertEqual(other.run_until_settled(run.id, timeout=20), State.VERIFYING)  # live lease: hands off
+            self.expire_lease(run)
+            other.host = "host-b"
+            self.assertEqual(other.step(run.id), State.VERIFYING)  # the workspace is not on this host
+            gates.assert_not_called()
+        other.host = dead.host
+        later = timezone.now() + timedelta(minutes=5)
+        TaskLease.objects.using(OWNER).filter(run_id=run.id).update(expires_at=later)  # the gates start under a lease
+        log.unlink()
+        # The dead controller wakes up in the middle of its gates, after the other one has taken the run over.
+        real = dc._run_interruptible
+        taken: list[bool] = []
+
+        def paused(*args: Any, **kwargs: Any) -> Any:
+            if not taken:
+                self.expire_lease(run)
+                taken.append(other._take_over(DevelopmentRun.objects.get(id=run.id)))
+            return real(*args, **kwargs)
+
+        with (
+            mock.patch.object(dc, "_run_interruptible", paused),
+            mock.patch.object(dead, "_take_over", return_value=True),
+            self.assertLogs("presence.devctl", "WARNING"),
+        ):
+            self.assertEqual(dead.step(run.id), State.VERIFYING)
+        self.assertEqual(taken, [True])
+        self.assertEqual(log.read_text().splitlines(), [str(run.id)])  # the takeover's stop only
+        run = self.settle_with(other, run)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertEqual(len(dc.aggregate_usage(run)["external"]), 1)
+        self.assertEqual(self.verify_dirs(run), [])
+
+    def verify_dirs(self, run: DevelopmentRun) -> list[Path]:
+        return sorted((self.config.work_root / str(run.id)).glob("verify*"))
+
+    def test_a_stale_verifier_never_touches_the_replacement_worktree(self) -> None:
+        run = self.submit()
+        stale, fresh = dc.Controller(self.config), dc.Controller(self.config)
+        for _ in range(200):
+            if stale.step(run.id) == State.VERIFYING:
+                break
+        row = DevelopmentRun.objects.get(id=run.id)
+        self.assertTrue(stale._take_over(row))  # and is paused here
+        self.expire_lease(run)
+        real = fresh._run_gates
+        seen: list[Path] = []
+
+        def gates(policy: Any, verify: Path, *args: Any, **kwargs: Any) -> None:
+            before = (verify.stat().st_ino, (verify / "calc.py").read_text())
+            with (
+                mock.patch.object(git, "add_worktree") as add,
+                mock.patch.object(stale, "_run_gates") as stale_gates,
+                self.assertRaises(dc.LeaseLost),
+            ):
+                stale.execute_gate_policy(row)  # it wakes up while its successor is verifying
+            add.assert_not_called()
+            stale_gates.assert_not_called()
+            self.assertEqual((verify.stat().st_ino, (verify / "calc.py").read_text()), before)
+            self.assertEqual(self.verify_dirs(run), [verify])
+            seen.append(verify)
+            real(policy, verify, *args, **kwargs)
+
+        with mock.patch.object(fresh, "_run_gates", side_effect=gates):
+            self.assertEqual(fresh.step(run.id), State.REVIEWING)
+        self.assertEqual(len(seen), 1)
+        run = self.settle_with(fresh, run)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertEqual(self.verify_dirs(run), [])
+
+    def test_a_verifier_that_loses_its_lease_removes_only_its_own_worktree(self) -> None:
+        run = self.submit()
+        stale, fresh = dc.Controller(self.config), dc.Controller(self.config)
+        for _ in range(200):
+            if stale.step(run.id) == State.VERIFYING:
+                break
+        real = git.apply
+        theirs = self.config.work_root / str(run.id) / f"verify-{uuid.uuid4()}"
+
+        def paused(worktree: Path, diff: bytes) -> None:  # its own worktree exists; the gates have not started
+            real(worktree, diff)
+            self.assertNotEqual(worktree, theirs)
+            self.expire_lease(run)
+            self.assertTrue(fresh._take_over(DevelopmentRun.objects.get(id=run.id)))
+            git.add_worktree(self.repo, theirs, "main")
+
+        with (
+            mock.patch.object(git, "apply", side_effect=paused),
+            mock.patch.object(stale, "_run_gates") as gates,
+            self.assertLogs("presence.devctl", "WARNING"),
+        ):
+            self.assertEqual(stale.step(run.id), State.VERIFYING)
+        gates.assert_not_called()
+        self.assertEqual(self.verify_dirs(run), [theirs])
+
+    def test_a_stale_recovery_never_stops_the_replacement(self) -> None:
+        """B1: a controller claims a recovery and is paused; its lease ends and another one restarts the run."""
+        config, log = self.recorded_stops(self.scenario("hang"))
+        run = self.crashed(config)
+        old = run.result["launch_attempt_id"]
+        stale, fresh = dc.Controller(config), dc.Controller(config)
+        real = stale._fence
+        pids: list[int] = []
+
+        def replaced(claimed: DevelopmentRun) -> None:
+            self.expire_lease(run)
+            self.assertEqual(fresh.recover_orphaned_run(run.id), State.READY)
+            self.pidfile.unlink()
+            row = DevelopmentRun.objects.get(id=run.id)
+            row.result.pop("session_established")  # a fresh session hangs; the fake finishes a resumed one at once
+            DevelopmentRun.objects.filter(id=run.id).update(result=row.result)
+            self.until(fresh, run, State.WORKER_RUNNING)
+            pids.extend(map(int, wait_for(self.pidfile).split()))
+            log.unlink()
+
+        def fence(claimed: DevelopmentRun) -> None:
+            replaced(claimed)
+            real(claimed)
+
+        with (
+            mock.patch.object(stale, "_fence", side_effect=fence),
+            mock.patch.object(dc, "kill_run_processes", wraps=kill_run_processes) as kill,
+            self.assertRaises(dc.LeaseLost),
+        ):
+            stale.recover_orphaned_run(run.id)
+        self.assertEqual([c.args[0] for c in kill.call_args_list], [old])  # the successor's, not the stale one's
+        self.assertFalse(log.exists())
+        after = DevelopmentRun.objects.get(id=run.id)
+        self.assertEqual((after.state, len(pids)), (State.WORKER_RUNNING, 2))
+        self.assertNotEqual(after.result["launch_attempt_id"], old)
+        self.assertTrue(all(alive(p) for p in pids))
+        # Paused one step later, past the check: what it stops is still only the launch it claimed.
+        with mock.patch.object(stale, "_fence"):
+            self.assertTrue(stale._teardown(run))
+        self.assertEqual(log.read_text().split(), ["--attempt", old, str(run.id)])
+        self.assertTrue(all(alive(p) for p in pids))
+
+    def test_an_orphan_blocks_every_other_run_of_its_task(self) -> None:
+        config = self.scenario("hang", max_concurrent_workers=9)
+        first = self.crashed(config)
+        elsewhere = dc.Controller(config)
+        elsewhere.host = "host-b"
+        self.assertEqual(elsewhere.recover_orphaned_run(first.id), State.ORPHANED)
+        second = self.submit(config=config)
+        ctl = dc.Controller(config)
+        self.until(ctl, second, State.WORKSPACE_READY)  # the orphan released the task's lease
+        with no_spawn():
+            self.assertEqual(ctl.step(second.id), State.BLOCKED)
+        second.refresh_from_db()
+        self.assertEqual(second.state_reason, "task_teardown_pending")
+        self.assertFalse(TaskLease.objects.filter(run=second, released_at__isnull=True).exists())
+        dc.request_cancel(first.id, "operator:owner")
+        self.assertEqual(dc.Controller(config).step(first.id), State.CANCELLED)  # its own host confirms the teardown
+        dc.requeue(second.id, "operator:owner")
+        self.until(ctl, second, State.WORKER_RUNNING)
+
+    def test_an_orphan_stored_by_93bfa67_is_outstanding_and_its_spending_unknown(self) -> None:
+        config, log = self.recorded_stops(self.scenario("hang", max_concurrent_workers=1))
+        runs = self.independent_tasks(config)
+        run = runs[0]
+        lost = dc.Controller(config)
+        self.until(lost, run, State.WORKSPACE_READY)
+        with mock.patch.object(lost, "_record_spawn"):
+            lost.step(run.id)
+        pids = list(map(int, wait_for(self.pidfile).split()))
+        self.expire_lease(run)
+        here = dc.Controller(config)
+        here.host = "host-b"
+        self.assertEqual(here.recover_orphaned_run(run.id), State.ORPHANED)
+        run.refresh_from_db()
+        stored = {"launch_attempt_id": run.result["launch_attempt_id"], "state_owner": run.result["state_owner"]}
+        stored["launch_claimed_at"] = timezone.now().isoformat()
+        started = timezone.now() - timedelta(seconds=100)
+        DevelopmentRun.objects.filter(id=run.id).update(result=stored, worker_started_at=started)
+        run.refresh_from_db()
+        self.assertIsNone(run.process_group_id)
+        self.assertTrue(dc._outstanding(run))
+        self.assertTrue(dc._outstanding(DevelopmentRun(state=State.READY, result={"launch_claimed_at": "x"})))
+        self.assertFalse(dc._outstanding(DevelopmentRun(state=State.MERGE_CANDIDATE, result=stored)))  # it finished
+
+        other, twin = dc.Controller(config), self.submit(config=config, allowed_paths=["part1/*"])
+        self.until(other, runs[1], State.WORKSPACE_READY)
+        self.until(other, twin, State.WORKSPACE_READY)
+        with no_spawn():
+            self.assertEqual(other.step(runs[1].id), State.WORKSPACE_READY)  # it takes the only place
+            self.assertEqual(other.step(twin.id), State.BLOCKED)  # and holds its task
+        self.assertEqual(DevelopmentRun.objects.get(id=runs[1].id).state_reason, "worker_capacity_full")
+        self.assertEqual(DevelopmentRun.objects.get(id=twin.id).state_reason, "task_teardown_pending")
+
+        dc.requeue(run.id, "operator:owner")
+        with no_spawn():
+            self.assertEqual(here.run_until_settled(run.id, timeout=20), State.ORPHANED)
+            self.assertTrue(all(alive(p) for p in pids))
+            DevelopmentRun.objects.filter(id=run.id).update(result=stored)  # without the mark `here` has just added
+            dc.requeue(run.id, "operator:owner")
+            log.unlink(missing_ok=True)
+            run = self.settle_with(dc.Controller(config), run)
+        self.assertFalse(any(alive(p) for p in pids))
+        self.assertEqual(log.read_text().split(), ["--unlabelled", str(run.id)])
+        self.assertEqual((run.state, run.state_reason), (State.BUDGET_EXHAUSTED, "limit:usage_unknown"))
+        self.assertFalse(dc._outstanding(run))
+        (record,) = dc.aggregate_usage(run)["worker_parent"]
+        self.assertGreaterEqual(Decimal(record["measures"]["wall_seconds"]["value"]), 100)
+
+    def test_a_93bfa67_run_whose_usage_was_stored_resumes(self) -> None:
+        run = self.limited()
+        attempt = run.result["launch_attempt_id"]
+        stored = {k: v for k, v in run.result.items() if k not in ("accounting_settled", "teardown_confirmed")}
+        DevelopmentRun.objects.filter(id=run.id).update(result=stored | {"launch_claimed_at": "2026-12-23T00:00:00"})
+        dc.requeue(run.id, "operator:owner")
+        run = self.settle(run)
+        self.assertEqual(run.state, State.MERGE_CANDIDATE, run.state_reason)
+        self.assertNotEqual(run.result["launch_attempt_id"], attempt)
+        self.assertNotIn("accounting_incomplete", run.result)
+
+    def test_legacy_unlabelled_teardown_skips_attempt_marked_successor(self) -> None:
+        run_id = str(uuid.uuid4())
+        successor_attempt = str(uuid.uuid4())
+        env = os.environ | {
+            adapters.RUN_MARKER: run_id,
+            adapters.ATTEMPT_MARKER: successor_attempt,
+        }
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], env=env, start_new_session=True)
+        try:
+            self.assertTrue(
+                adapters.kill_run_processes(run_id, proc.pid, grace=0.2, exclude_marker=adapters.ATTEMPT_MARKER)
+            )
+            self.assertIsNone(proc.poll())  # successor with ATTEMPT_MARKER was not killed
+        finally:
+            adapters.kill_run_processes(
+                successor_attempt, proc.pid, grace=1.0, proc=proc, marker=adapters.ATTEMPT_MARKER
+            )
+            proc.wait(timeout=5)

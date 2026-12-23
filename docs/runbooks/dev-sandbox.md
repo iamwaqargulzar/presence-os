@@ -66,7 +66,7 @@ TEST_RUN_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 sudo -u presence-devctl sudo -n /usr/local/libexec/presence/run-sandbox verify --credential-class subscription "$TEST_RUN_ID"
 ```
 
-Repeat with `--credential-class api`. The option has no default: `worker` and `verify` refuse to start without it.
+Repeat with `--credential-class api`. The option has no default and may be given once: `worker` and `verify` refuse to start without it. `worker` accepts `subscription` only for `claude`; `prime-agent` runs on `api` only.
 
 Expected output: JSON with `"ok": true` confirming:
 - `credential_sweep`: no credential env vars, files (except the single exempted harness login path on subscription runs), or container sockets;
@@ -101,4 +101,4 @@ Run periodic cleanup (or after a Worker VM reboot / crash) as `presence-devctl`:
 uv run python apps/core/manage.py devctl cleanup
 ```
 
-This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop` for orphaned containers, removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.
+This recovers runs with expired leases, kills unmarked/stray run processes, calls `run-sandbox list` / `run-sandbox stop <run_id>` for orphaned containers (without `--attempt`, `stop` ends every container of the run; with `--attempt <uuid>`, only that launch's), removes worktrees of finished runs, and prunes run artifact folders past their 90-day `retain_until` date in `provenance.json`.

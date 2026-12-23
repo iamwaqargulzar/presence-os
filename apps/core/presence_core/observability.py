@@ -18,7 +18,7 @@ CORRELATION_KEYS = ("request_id", "trace_id", "tenant_id", "profile_id", "workfl
 _correlation: ContextVar[Mapping[str, str]] = ContextVar("correlation", default={})  # noqa: B039 (never mutated)
 
 # Incoming IDs are untrusted: accept only short plain tokens so they cannot forge log lines.
-_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_ID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 # W3C Trace Context, the OpenTelemetry default propagator: version-traceid-parentid-flags.
 _TRACEPARENT = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$")
 
@@ -47,9 +47,23 @@ def correlation() -> Mapping[str, str]:
 REDACTED = "[REDACTED]"
 # Keys whose values are never kept, whatever they contain.
 _SENSITIVE_KEY = re.compile(
-    r"pass(word|wd|phrase)?|secret|token|authorization|cookie|api[-_]?key|credential|private[-_]?key|session|otp"
-    r"|signature|refresh",
+    r"pass(word|wd|phrase)?|pwd|secret|token|authorization|cookie|(?:api|private|signing|access|encryption)[-_]?key"
+    r"|credential|session|otp|signature|refresh",
     re.IGNORECASE,
+)
+# The name in a (name, value) pair, such as a header or a command-line option. Paths and sentences are not names.
+_PAIR_NAME = re.compile(r"[\w-]{1,64}")
+# What follows `name=` or `"name":`. Every repeat is possessive (`*+`), so no input makes the match backtrack. A quoted
+# value is taken whole, or to the end of its line when the quote never closes. Inside escaped JSON the quote is `\"`;
+# one with more backslashes belongs to the value. An unquoted value goes on over spaces and `,;&` until the next pair, a
+# quote, a closing bracket or the end of the line; an opening bracket of nested data is not a value.
+_WORD = r"(?:[^\s&;,\"'}\]]|[}\]]++(?![\s&;,\"']|\Z))++"
+_GAP = r"(?:[^\S\r\n]|[&;,])++(?![\w.-]++\s*+[=:])"
+_VALUE = (
+    r"[\\\"']{0,8}+\s*+[=:]{1,2}+>?+\s*+(?:b?(?:"
+    r"(?P<quote>\\{1,8}+[\"'])(?s:(?!(?<!\\)(?P=quote)).)*+(?P=quote)"
+    r"|\"(?:[^\"\\]|\\[\s\S])*+\"|'(?:[^'\\]|\\[\s\S])*+'|[\\\"'][^\r\n]*+)"
+    rf"|(?![{{\[](?:[\s\"'{{\[\]}}\\]|\Z))(?:{_GAP})?+{_WORD}(?:{_GAP}{_WORD})*+)"
 )
 # Values that look like credentials or personal data, wherever they appear in text.
 _SENSITIVE_TEXT = re.compile(
@@ -60,15 +74,25 @@ _SENSITIVE_TEXT = re.compile(
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"  # AWS access key IDs
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"  # the whole block
-    r"|(?i:authorization)[\"']?\s*[=:]\s*[^\r\n\"']+"  # Authorization with any scheme, up to the line end
-    r"|(?i:pass(?:word|wd)?|secret|token|api[-_]?key|session(?:id)?|signature|credential|refresh)"
-    r"[\"']?\s*[=:]\s*[\"']?[^\s&;,\"']+"  # key=value pairs, also JSON-quoted
+    r"|(?i:authorization|cookie)[\\\"']{0,8}+\s*+[=:]\s*+[^\r\n]++"  # headers with any scheme, up to the line end
+    # name=value and "name": "value". `credential_class` and the like name a kind of credential, not a value.
+    r"|(?i:(?:password|passwd|passphrase|pwd|secret|(?:api|private|signing|access|encryption)[-_]?key)[\w-]{0,64}+"
+    r"|credentials?(?!_(?:class|sweep|source)\b)(?:[-_][\w-]{0,64}+)?|token(?:[-_][\w-]{0,64}+)?"
+    r"|pass|session(?:[-_]?id)?|signature|refresh)" + _VALUE + r"|(?m:^[ \t]*+DETAIL:.*$)"  # PostgreSQL prints the row
+    r"|\bhv[sbr]\.[\w-]{8,}|\bGOCSPX-[\w-]{8,}"  # OpenBao/Vault tokens, Google client secrets
     r"|\b1//[0-9A-Za-z_-]{20,}|\bya29\.[0-9A-Za-z_-]+|\b4/0A[0-9A-Za-z_-]{10,}"  # Google refresh/access/auth code
     r"|(?:^|(?<=[?&]))code=[^&\s]+"  # OAuth authorization code in a query string
-    r"|(?<=://)[^/\s:@]+:[^/\s@]+@"  # user:password in a URL or DSN
-    r"|(?i:cookie):\s*[^\r\n]+"  # Cookie / Set-Cookie header lines
+    r"|(?<=://)[^/\s:@]*:[^/\s]+@"  # user:password in a URL or DSN; the user may be empty, the password hold '@'
     r"|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"  # email addresses (personal data)
 )
+
+
+def _text(value: object) -> str:
+    """str() that cannot fail: an error inside a log call makes `logging` print the raw arguments to stderr."""
+    try:
+        return str(value)
+    except Exception:
+        return f"<unprintable {type(value).__name__}>"
 
 
 def _redact_str(value: str) -> tuple[str, int]:
@@ -84,7 +108,7 @@ def redact(value: Any) -> tuple[Any, int]:
         suffixes: dict[str, int] = {}
         hits = 0
         for key, item in value.items():
-            text = key.decode("utf-8", "replace") if isinstance(key, bytes) else str(key)
+            text = key.decode("utf-8", "replace") if isinstance(key, bytes) else _text(key)
             clean_key, n = _redact_str(text)
             hits += n
             if clean_key in out:
@@ -100,11 +124,23 @@ def redact(value: Any) -> tuple[Any, int]:
                 hits += n
         return out, hits
     if isinstance(value, list | tuple):
+        if len(value) == 2 and isinstance(value[0], str | bytes) and value[1] not in (None, "", b""):
+            name = value[0].decode("utf-8", "replace") if isinstance(value[0], bytes) else value[0]
+            if _PAIR_NAME.fullmatch(name) and _SENSITIVE_KEY.search(name):
+                clean_name, n = _redact_str(name)
+                return [clean_name, REDACTED], n + 1
         pairs = [redact(item) for item in value]
         return [item for item, _ in pairs], sum(n for _, n in pairs)
     if value is None or isinstance(value, int | float):  # bool is an int
         return value, 0
-    return redact(str(value))  # bytes, sets, UUIDs, dates and objects: redact their text form
+    return redact(_text(value))  # bytes, sets, UUIDs, dates and objects: redact their text form
+
+
+def _message(record: logging.LogRecord) -> str:
+    try:
+        return record.getMessage()
+    except Exception:  # arguments that do not fit the format: logging would print them raw to stderr
+        return _text(record.msg)
 
 
 class JsonFormatter(logging.Formatter):
@@ -115,7 +151,7 @@ class JsonFormatter(logging.Formatter):
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
-            "msg": record.getMessage(),
+            "msg": _message(record),
             "request_id": None,
             **correlation(),
         }
@@ -143,7 +179,7 @@ class RequestIdMiddleware:
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
         incoming = request.headers.get("X-Request-ID", "")
-        request_id = incoming if _SAFE_ID.match(incoming) else uuid.uuid4().hex
+        request_id = incoming if _SAFE_ID.fullmatch(incoming) else uuid.uuid4().hex
         trace_id = _trace_id(request.headers.get("traceparent", ""))
         start = time.monotonic()
         with correlate(request_id=request_id, trace_id=trace_id):

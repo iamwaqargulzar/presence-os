@@ -20,6 +20,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 DEVSANDBOX = ROOT / "infra" / "devsandbox"
@@ -210,6 +211,33 @@ class RunSandboxTests(unittest.TestCase):
             self.assertNotIn(".credentials.json", joined)
             self.assertNotIn("ANTHROPIC_BASE_URL", joined)
             self.assertNotIn("docker.sock", joined)
+
+    def test_a_gate_runs_in_the_worktree_of_its_own_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root, workspace, _, _ = self._make_run_dirs(tmp)
+            args = ["gate", "--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root), "--", "make"]
+            own = workspace.parent / "verify-22222222-3333-4444-8555-666666666666"
+            own.mkdir()
+            (own / ".git").write_text("gitdir: x")
+            proc = self._run(args, cwd=own)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            argv = json.loads(proc.stdout)["argv"]
+            volumes = [a for a in argv if a.startswith("--volume=")]
+            self.assertEqual(volumes, [f"--volume={own}:/workspace:rw", f"--volume={own}/.git:/workspace/.git:ro"])
+            for name in ("verify-", "verify-x", f"verify-{SAMPLE_RUN_ID}-x", f"workspace-{SAMPLE_RUN_ID}", "session"):
+                other = workspace.parent / name
+                other.mkdir(exist_ok=True)
+                with self.subTest(name=name):
+                    self.assertEqual(self._run(args, cwd=other).returncode, 2)
+            linked = workspace.parent / "verify-33333333-4444-4555-8666-777777777777"
+            linked.symlink_to(workspace)
+            self.assertEqual(self._run(args, cwd=linked).returncode, 2)
+            work = ["worker", *SUBSCRIPTION, *args[1:-1], "claude"]
+            self.assertEqual(self._run(work, cwd=own).returncode, 2)  # a worker never starts in one
+            (own / "made-by-gate").write_text("x")
+            os.chmod(own / "made-by-gate", 0o600)
+            launcher_mod.repair_run_permissions(work_root, SAMPLE_RUN_ID)
+            self.assertEqual(stat.S_IMODE((own / "made-by-gate").stat().st_mode), 0o660)
 
     def test_verify_stop_and_list_dry_runs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -410,6 +438,83 @@ class RunSandboxTests(unittest.TestCase):
                         self.assertEqual(proc.returncode, 2, proc.stdout)
                         self.assertIn("--credential-class", proc.stderr)
                         self.assertEqual(proc.stdout, "")  # no command line was built, so no login was mounted
+
+    def test_credential_class_is_given_once_and_the_login_goes_to_claude_code_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root, workspace, _, _ = self._make_run_dirs(tmp)
+            common = ["--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root)]
+            api = ["--credential-class", "api"]
+            for mode, rest in (("worker", ["--", "claude"]), ("verify", [SAMPLE_RUN_ID])):
+                for twice in ([*api, *SUBSCRIPTION], [*SUBSCRIPTION, *api], [*api, "--credential-class=api"]):
+                    with self.subTest(mode=mode, twice=twice):
+                        proc = self._run([mode, *twice, *common, *rest], cwd=workspace)
+                        self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+                        self.assertIn("more than once", proc.stderr)
+            proc = self._run(["worker", *SUBSCRIPTION, *common, "--", "prime-agent"], cwd=workspace)
+            self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+            self.assertIn("not allowed for prime-agent", proc.stderr)
+            for ok in ([*SUBSCRIPTION, *common, "--", "claude"], [*api, *common, "--", "prime-agent"]):
+                self.assertEqual(self._run(["worker", *ok], cwd=workspace).returncode, 0)
+
+    def test_containers_belong_to_one_launch_attempt(self) -> None:
+        first, second = "aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002"
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root, workspace, _, _ = self._make_run_dirs(tmp)
+            common = ["--dry-run", "--profile", str(PROFILE), "--work-root", str(work_root)]
+            for mode, rest in (("worker", ["--", "claude"]), ("verify", [SAMPLE_RUN_ID])):
+                proc = self._run([mode, *SUBSCRIPTION, *common, "--attempt", first, *rest], cwd=workspace)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(proc.stdout)["argv"]
+                self.assertIn(f"--name=presence-sandbox-{mode}-{SAMPLE_RUN_ID}-aaaaaaaa", argv)
+                self.assertIn(f"--label=presence.sandbox.attempt={first}", argv)
+                self.assertIn(f"--label=presence.sandbox.run_id={SAMPLE_RUN_ID}", argv)
+            for bad in ("x", "", "--force", first.upper()):
+                proc = self._run(["stop", "--dry-run", f"--attempt={bad}", SAMPLE_RUN_ID], cwd=ROOT)
+                self.assertEqual((proc.returncode, proc.stdout), (2, ""), bad)
+            both = self._run(["stop", "--dry-run", "--unlabelled", "--attempt", first, SAMPLE_RUN_ID], cwd=ROOT)
+            self.assertEqual((both.returncode, both.stdout), (2, ""))
+
+            # A Docker with one container per attempt plus a legacy unlabelled container:
+            # stopping one attempt leaves the other alone, and --unlabelled stops only the legacy one (B1).
+            leases = Path(tmp) / "leases"
+            leases.mkdir()
+            alive = {"c0": "", "c1": first, "c2": second}
+
+            def docker_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+                if argv[:2] == ["/usr/bin/docker", "rm"]:
+                    for container in argv[3:]:
+                        del alive[container]
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                self.assertIn(f"--filter=label=presence.sandbox.run_id={SAMPLE_RUN_ID}", argv)
+                if any(a.startswith("--format=") for a in argv):
+                    stdout = "\n".join(f"{c}\t{attempt}" for c, attempt in alive.items()) + ("\n" if alive else "")
+                    return subprocess.CompletedProcess(argv, 0, stdout, "")
+                wanted = [a.rpartition("=")[2] for a in argv if "presence.sandbox.attempt" in a]
+                rows = [c for c, attempt in alive.items() if not wanted or attempt in wanted]
+                return subprocess.CompletedProcess(argv, 0, "\n".join(rows) + ("\n" if rows else ""), "")
+
+            for attempt in ("", first, second):
+                launcher_mod.allocate_lease(
+                    leases,
+                    prefix="10.88.1",
+                    run_id=SAMPLE_RUN_ID,
+                    role="worker",
+                    credential_class="api",
+                    active_fn=set,
+                    trusted=False,
+                    attempt=attempt,
+                )
+            with mock.patch.object(launcher_mod.subprocess, "run", docker_run):
+                launcher_mod.stop(SAMPLE_RUN_ID, first, work_root=work_root, leases_dir=leases)
+                self.assertEqual(alive, {"c0": "", "c2": second})
+                launcher_mod.stop(SAMPLE_RUN_ID, work_root=work_root, leases_dir=leases, unlabelled=True)
+                self.assertEqual(alive, {"c2": second})
+                (kept,) = leases.glob("*.json")
+                lease = json.loads(kept.read_text(encoding="utf-8"))
+                self.assertEqual(lease["attempt"], second)
+                self.assertEqual(lease["container"], f"presence-sandbox-worker-{SAMPLE_RUN_ID}-bbbbbbbb")
+                launcher_mod.stop(SAMPLE_RUN_ID, work_root=work_root, leases_dir=leases)  # explicit cancel: all of it
+                self.assertEqual((alive, list(leases.glob("*.json"))), ({}, []))
 
     def test_lease_allocation_reclaims_stale_and_releases_on_stop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -972,6 +1077,7 @@ class HostArtifactsTests(unittest.TestCase):
         revoke = (DEVSANDBOX / "revoke-login.sh").read_text(encoding="utf-8")
         self.assertIn("runuser -u presence-worker", revoke)
         self.assertIn("/home/presence-worker/.claude/.credentials.json", revoke)
+        self.assertIn("run-sandbox verify --credential-class subscription <uuid>", revoke)
 
     def test_standalone_scripts_parse_on_python_3_12(self) -> None:
         scripts = (

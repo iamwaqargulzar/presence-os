@@ -2,6 +2,8 @@
 
 Every call runs the `git` on PATH without a shell. The worker's own commits and index are ignored: its result
 is the diff of its working tree against the pinned start commit, re-applied in a clean verification worktree.
+`changed_files` and `worker_diff` need a born repository: without a commit there is no HEAD to read and they raise
+GitError. A run's workspace always has one, because it is a worktree of the pinned commit.
 """
 
 import fnmatch
@@ -17,8 +19,13 @@ from pathlib import Path
 from presence_core.devctl.sandbox import SKIP_DIRS
 
 PROTECTED_FILE = ".github/protected-paths"
-# Harness control directories, checked whatever the repository's own list says.
-CONTROL_PATHS = tuple(f"{prefix}{name}/*" for name in (".claude", ".codex", ".prime") for prefix in ("", "*/"))
+# Harness control directories and everything in them, checked whatever the repository's own list says.
+CONTROL_PATHS = tuple(
+    f"{prefix}{name}{suffix}"
+    for name in (".claude", ".codex", ".prime")
+    for prefix in ("", "*/")
+    for suffix in ("", "/*")
+)
 
 
 class GitError(Exception):
@@ -117,9 +124,12 @@ def tampered_on_disk(repo: Path, workspace: Path, commit: str, patterns: Sequenc
 
     Reads the directory tree itself: `git add` skips ignored files such as .claude/settings.local.json, and running
     git in the workspace first would obey a `.git` the worker planted. Deleted files are the diff's job. Also
-    reported: links that leave the workspace, any planted `.git`, and what cannot be read.
+    reported: links that leave the workspace, links that stand in for a protected directory (their target would be
+    read under the protected name), any planted `.git`, and what cannot be read.
     shortcut: dependency and cache directories (SKIP_DIRS) are not searched for protected names or links, because
     installed packages ship both; search them if a harness ever reads its configuration from there.
+    shortcut: a link that `commit` itself holds is accepted without protecting its target; this repository commits
+    none, so protect the target too before committing one at a control path.
     """
     tree: dict[str, tuple[str, str]] = {}
     for item in _nul_paths(run(repo, "ls-tree", "-r", "-z", commit)):
@@ -146,8 +156,11 @@ def tampered_on_disk(repo: Path, workspace: Path, commit: str, patterns: Sequenc
                 info = path.lstat()
                 if stat.S_ISDIR(info.st_mode):
                     continue
-                leaves = stat.S_ISLNK(info.st_mode) and not Path(os.path.realpath(path)).is_relative_to(root)
-                if (leaves or matches(rel, protected)) and not _same_as_commit(path, info, tree.get(rel)):
+                checked = matches(rel, protected)
+                if stat.S_ISLNK(info.st_mode):  # os.walk does not enter it; "dir/" also matches the pattern "dir/*"
+                    leaves = not Path(os.path.realpath(path)).is_relative_to(root)
+                    checked = checked or leaves or matches(f"{rel}/", protected)
+                if checked and not _same_as_commit(path, info, tree.get(rel)):
                     found.append(rel)
             except OSError:
                 found.append(rel)

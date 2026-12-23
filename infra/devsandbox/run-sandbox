@@ -41,10 +41,13 @@ DEV_GID = 21000
 RUN_MARKER = "PRESENCE_DEVCTL_RUN_ID"
 MANAGED_LABEL = "presence.sandbox.managed=true"
 RUN_LABEL = "presence.sandbox.run_id"
+ATTEMPT_LABEL = "presence.sandbox.attempt"
 API_NETWORK = "presence-sandbox-api"
 API_CONNECT_PROXY = "http://10.88.1.1:3128"
 API_PROXY = "http://10.88.1.1:3129"
 WORKER_PROGRAMS = frozenset({"claude", "prime-agent"})
+# The mounted subscription login is Claude Code's own. No other harness may receive it (ADR-0043).
+SUBSCRIPTION_PROGRAMS = frozenset({"claude"})
 GATE_PROGRAMS = frozenset({"make", "python3", "uv", "pnpm"})
 # The docker client gets a fixed environment: DOCKER_HOST or DOCKER_CONFIG from a caller must not redirect it.
 CLIENT_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
@@ -61,14 +64,19 @@ class Refused(Exception):
     """The request is outside what this launcher allows."""
 
 
-def canonical_uuid(value: str) -> str:
+def canonical_uuid(value: str, what: str = "run id") -> str:
     try:
         parsed = str(uuid.UUID(value))
     except ValueError:
         parsed = ""
     if not parsed or parsed != value:
-        raise Refused("run id is not a canonical UUID")
+        raise Refused(f"{what} is not a canonical UUID")
     return parsed
+
+
+def container_name(role: str, run_id: str, attempt: str) -> str:
+    """Two launches of one run never share a name. The full attempt ID is in the label that `stop` matches."""
+    return f"presence-sandbox-{role}-{run_id}" + (f"-{attempt[:8]}" if attempt else "")
 
 
 def load_profile(path: Path, *, trusted: bool) -> dict[str, Any]:
@@ -115,19 +123,27 @@ def load_profile(path: Path, *, trusted: bool) -> dict[str, Any]:
 
 
 def run_from_cwd(work_root: Path, leaf: str) -> tuple[str, Path]:
-    """The run whose `leaf` directory is the current directory: exactly <work_root>/<uuid>/<leaf>, no symlinks."""
+    """(run ID, current directory), which must be exactly <work_root>/<uuid>/<leaf>, no symlinks.
+
+    The controller gives each verification a worktree of its own, so `verify` may also be `verify-<uuid>`.
+    """
     try:
         cwd = Path(os.path.realpath(os.getcwd()))
     except OSError:
         raise Refused("current directory is gone") from None
     base = cwd.parent
-    if cwd.name != leaf or base.parent != work_root:
+    name, _, verification = cwd.name.partition("-")
+    if leaf == "verify" and verification:
+        canonical_uuid(verification, "verification id")
+    else:
+        name = cwd.name
+    if name != leaf or base.parent != work_root:
         raise Refused(f"current directory is not <work_root>/<run id>/{leaf}")
     run_id = canonical_uuid(base.name)
     marker = os.environ.get(RUN_MARKER)
     if marker is not None and marker != run_id:
         raise Refused(f"{RUN_MARKER} names another run")
-    return run_id, base
+    return run_id, cwd
 
 
 def checked_dir(path: Path, *, required: bool) -> bool:
@@ -201,7 +217,9 @@ def without_env_prefix(command: list[str]) -> list[str]:
     return rest
 
 
-def container(profile: dict[str, Any], role: str, run_id: str, user: str, *, model_api: bool) -> list[str]:
+def container(
+    profile: dict[str, Any], role: str, run_id: str, user: str, *, model_api: bool, attempt: str = ""
+) -> list[str]:
     """The hardened `docker run` options every sandbox shares."""
     resources = profile["resources"]
     network = API_NETWORK if model_api else profile["network"]["docker_network"]
@@ -244,9 +262,10 @@ def container(profile: dict[str, Any], role: str, run_id: str, user: str, *, mod
         f"--pids-limit={int(resources['pids'])}",
         f"--user={user}",
         "--workdir=/workspace",
-        f"--name=presence-sandbox-{role}-{run_id}",
+        f"--name={container_name(role, run_id, attempt)}",
         f"--label={MANAGED_LABEL}",
         f"--label={RUN_LABEL}={run_id}",
+        *([f"--label={ATTEMPT_LABEL}={attempt}"] if attempt else []),
         f"--label=presence.sandbox.role={role}",
         "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=1g",
         "--tmpfs=/var/tmp:rw,noexec,nosuid,nodev,size=512m",
@@ -313,10 +332,18 @@ def prepare_shared_tree(root: Path, *, skip_names: frozenset[str] = frozenset())
 
 
 def worker(
-    profile: dict[str, Any], work_root: Path, command: list[str], dry_run: bool, credential_class: str
+    profile: dict[str, Any],
+    work_root: Path,
+    command: list[str],
+    dry_run: bool,
+    credential_class: str,
+    attempt: str = "",
 ) -> tuple[str, list[str]]:
-    run_id, base = run_from_cwd(work_root, "workspace")
+    run_id, workspace = run_from_cwd(work_root, "workspace")
+    base = workspace.parent
     harness, *args = program(command, WORKER_PROGRAMS)
+    if credential_class == "subscription" and harness not in SUBSCRIPTION_PROGRAMS:
+        raise Refused(f"--credential-class subscription is not allowed for {harness}")
     session = base / "session"
     checked_dir(session, required=not dry_run)
     claude_state = base / "claude-state"
@@ -333,7 +360,7 @@ def worker(
     args = map_worker_args(args, base, session)
     use_api_proxy = credential_class == "api"
     user = profile["worker_user"]
-    argv = container(profile, "worker", run_id, user, model_api=use_api_proxy)
+    argv = container(profile, "worker", run_id, user, model_api=use_api_proxy, attempt=attempt)
     argv.append("--interactive")  # the adapters drive the harness over stdin
     # Writable worker HOME + persistent claude-state (writable under gVisor and preserves --resume state, review B3).
     argv += [
@@ -361,18 +388,18 @@ def worker(
 
 
 def gate(profile: dict[str, Any], work_root: Path, command: list[str], dry_run: bool) -> tuple[str, list[str]]:
-    run_id, base = run_from_cwd(work_root, "verify")
+    run_id, tree = run_from_cwd(work_root, "verify")
     command = program(without_env_prefix(command), GATE_PROGRAMS)
     user = profile["gate_user"]
     if not dry_run:
-        prepare_shared_tree(base / "verify", skip_names=frozenset({".git"}))
+        prepare_shared_tree(tree, skip_names=frozenset({".git"}))
     argv = container(profile, "gate", run_id, user, model_api=False)
     # The clean worktree only: never the worker's session directory, never the harness login, never br-presence-api.
     argv += [
         f"--tmpfs=/home/{user}:rw,nosuid,nodev,uid={GATE_UID},gid={DEV_GID},mode=0700,size=2g",
-        f"--volume={base}/verify:/workspace:rw",
+        f"--volume={tree}:/workspace:rw",
     ]
-    git_pointer = base / "verify" / ".git"
+    git_pointer = tree / ".git"
     if git_pointer.exists() and not git_pointer.is_symlink():
         argv.append(f"--volume={git_pointer}:/workspace/.git:ro")
     return run_id, [*argv, profile["image"], *command]
@@ -385,10 +412,11 @@ def verify(
     run_id: str,
     dry_run: bool,
     credential_class: str,
+    attempt: str = "",
 ) -> list[str]:
     use_api_proxy = credential_class == "api"
     user = profile["worker_user"]
-    argv = container(profile, "verify", run_id, user, model_api=use_api_proxy)
+    argv = container(profile, "verify", run_id, user, model_api=use_api_proxy, attempt=attempt)
     argv += [
         f"--tmpfs=/home/{user}:rw,nosuid,nodev,uid={WORKER_UID},gid={DEV_GID},mode=0700,size=256m",
         f"--tmpfs=/home/{user}/.claude:rw,nosuid,nodev,uid={WORKER_UID},gid={DEV_GID},mode=0700,size=64m",
@@ -416,8 +444,25 @@ def verify(
     ]
 
 
-def lookup(run_id: str) -> list[str]:
-    return [DOCKER, "ps", "--all", "--quiet", f"--filter=label={MANAGED_LABEL}", f"--filter=label={RUN_LABEL}={run_id}"]
+def lookup(run_id: str, attempt: str = "", *, unlabelled: bool = False) -> list[str]:
+    """Every container of the run, one launch attempt, or only legacy containers without an attempt label."""
+    labels = [MANAGED_LABEL, f"{RUN_LABEL}={run_id}", *([f"{ATTEMPT_LABEL}={attempt}"] if attempt else [])]
+    if unlabelled:
+        fmt = f'{{{{.ID}}}}\t{{{{.Label "{ATTEMPT_LABEL}"}}}}'
+        return [DOCKER, "ps", "--all", *(f"--filter=label={label}" for label in labels), f"--format={fmt}"]
+    return [DOCKER, "ps", "--all", "--quiet", *(f"--filter=label={label}" for label in labels)]
+
+
+def matching_containers(run_id: str, attempt: str = "", *, unlabelled: bool = False) -> list[str]:
+    rows = query(lookup(run_id, attempt, unlabelled=unlabelled))
+    if not unlabelled:
+        return rows
+    matched: list[str] = []
+    for row in rows:
+        cid, _, label = row.partition("\t")
+        if cid and not label:
+            matched.append(cid)
+    return matched
 
 
 def listing() -> list[str]:
@@ -452,6 +497,7 @@ def allocate_lease(
     active_fn: Callable[[], set[str]],
     now: float | None = None,
     trusted: bool = True,
+    attempt: str = "",
 ) -> str:
     """Assign an unused static container IP and write its proxy lease atomically under lock (review B4/M7/N6)."""
     _check_leases_dir(leases_dir, trusted=trusted)
@@ -468,14 +514,14 @@ def allocate_lease(
                 data = json.loads(path.read_text(encoding="utf-8"))
             except _PROFILE_ERRORS:
                 data = None
-            container_name = data.get("container") if isinstance(data, dict) else None
+            holder = data.get("container") if isinstance(data, dict) else None
             created_at = data.get("created_at") if isinstance(data, dict) else None
             if not isinstance(created_at, int | float):
                 try:
                     created_at = path.stat().st_mtime
                 except OSError:
                     created_at = 0.0
-            if isinstance(container_name, str) and container_name in active:
+            if isinstance(holder, str) and holder in active:
                 in_use.add(path.stem)
             elif ts - float(created_at) <= LEASE_GRACE_SECONDS:
                 in_use.add(path.stem)
@@ -493,7 +539,8 @@ def allocate_lease(
 
         payload = {
             "run_id": run_id,
-            "container": f"presence-sandbox-{role}-{run_id}",
+            "container": container_name(role, run_id, attempt),
+            "attempt": attempt,
             "role": role,
             "credential_class": credential_class,
             "max_api_requests": DEFAULT_MAX_API_REQUESTS,
@@ -509,8 +556,8 @@ def allocate_lease(
         os.close(lock_fd)
 
 
-def release_leases(leases_dir: Path, run_id: str) -> None:
-    """Remove every proxy lease owned by `run_id` after its containers are stopped."""
+def release_leases(leases_dir: Path, run_id: str, attempt: str = "", *, unlabelled: bool = False) -> None:
+    """Remove the proxy leases of `run_id`, one launch attempt, or only legacy unlabelled leases."""
     if not leases_dir.is_dir() or os.path.realpath(leases_dir) != str(leases_dir):
         return
     lock_fd = os.open(leases_dir / ".lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -523,7 +570,12 @@ def release_leases(leases_dir: Path, run_id: str) -> None:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except _PROFILE_ERRORS:
                 continue
-            if isinstance(data, dict) and data.get("run_id") == run_id:
+            if not isinstance(data, dict) or data.get("run_id") != run_id:
+                continue
+            if unlabelled:
+                if not data.get("attempt"):
+                    path.unlink(missing_ok=True)
+            elif not attempt or data.get("attempt") == attempt:
                 path.unlink(missing_ok=True)
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -543,7 +595,7 @@ def query(argv: list[str]) -> list[str]:
     done = subprocess.run(argv, env=CLIENT_ENV, capture_output=True, text=True, timeout=30, check=False)  # noqa: S603
     if done.returncode != 0:
         raise Refused("docker query failed")  # unknown is not the same as none
-    return done.stdout.split()
+    return [line for line in done.stdout.splitlines() if line.strip()]
 
 
 def repair_run_permissions(work_root: Path, run_id: str) -> None:
@@ -551,21 +603,27 @@ def repair_run_permissions(work_root: Path, run_id: str) -> None:
     base = work_root / run_id
     if not base.is_dir() or base.is_symlink() or os.path.realpath(base) != str(base):
         return
-    for name in ("workspace", "session", "verify", "claude-state"):
-        target = base / name
+    for target in (base / "workspace", base / "session", base / "claude-state", *base.glob("verify*")):
         if target.is_dir() and not target.is_symlink():
             prepare_shared_tree(target, skip_names=frozenset({".git"}))
 
 
-def stop(run_id: str, work_root: Path = WORK_ROOT, leases_dir: Path = LEASES_DIR) -> int:
-    ids = query(lookup(run_id))
+def stop(
+    run_id: str,
+    attempt: str = "",
+    work_root: Path = WORK_ROOT,
+    leases_dir: Path = LEASES_DIR,
+    *,
+    unlabelled: bool = False,
+) -> int:
+    ids = matching_containers(run_id, attempt, unlabelled=unlabelled)
     if ids:
         # The result is judged by what is left: a --rm container can disappear on its own while this runs.
         remove = [DOCKER, "rm", "--force", *ids]
         subprocess.run(remove, env=CLIENT_ENV, capture_output=True, timeout=45, check=False)  # noqa: S603
-        if query(lookup(run_id)):
+        if matching_containers(run_id, attempt, unlabelled=unlabelled):
             raise Refused("a container of this run is still present")
-    release_leases(leases_dir, run_id)
+    release_leases(leases_dir, run_id, attempt, unlabelled=unlabelled)
     repair_run_permissions(work_root, run_id)
     return 0
 
@@ -573,6 +631,17 @@ def stop(run_id: str, work_root: Path = WORK_ROOT, leases_dir: Path = LEASES_DIR
 class Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         raise Refused(message)
+
+
+class Once(argparse.Action):
+    """An option that may be given once. argparse would silently keep the last of two contradicting values."""
+
+    def __call__(
+        self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values: Any, option_string: Any = None
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest, values)
 
 
 def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
@@ -589,13 +658,24 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         if mode in ("worker", "verify"):
             sub.add_argument(
                 "--credential-class",
+                action=Once,
                 choices=("subscription", "api"),
                 required=True,  # never guessed: a missing mode must not mount the operator's login
                 help="subscription mounts the harness login (:ro) on br-presence; api uses br-presence-api",
             )
+        if mode in ("worker", "verify", "stop"):
+            sub.add_argument("--attempt", action=Once, help="launch attempt ID; `stop` then reaches only that launch")
+        if mode == "stop":
+            sub.add_argument(
+                "--unlabelled",
+                action="store_true",
+                help="stop only legacy containers and leases that carry no attempt label",
+            )
         if mode in ("verify", "stop"):
             sub.add_argument("run_id")
     args = parser.parse_args(own)
+    if getattr(args, "unlabelled", False) and getattr(args, "attempt", None) is not None:
+        raise Refused("--unlabelled and --attempt cannot be used together")
     if not args.dry_run and (args.profile is not None or args.work_root is not None):
         raise Refused("--profile and --work-root are allowed only with --dry-run")
     if cut < len(argv) and args.mode not in ("worker", "gate"):
@@ -613,9 +693,12 @@ def main(argv: list[str]) -> int:
     if ":" in str(work_root):
         raise Refused("work root contains ':'")
     run_id: str | None = canonical_uuid(args.run_id) if args.mode in ("verify", "stop") else None
+    given = getattr(args, "attempt", None)
+    attempt = "" if given is None else canonical_uuid(given, "attempt id")
+    unlabelled = bool(getattr(args, "unlabelled", False))
     plan: dict[str, Any] = {}
     if args.mode == "stop" and run_id is not None:
-        docker = lookup(run_id)
+        docker = lookup(run_id, attempt, unlabelled=unlabelled)
         plan["then"] = [DOCKER, "rm", "--force", "<container ids>"]
     elif args.mode == "list":
         docker = listing()
@@ -624,16 +707,16 @@ def main(argv: list[str]) -> int:
         if not dry_run:
             ensure_firewall_loaded()
         if args.mode == "worker":
-            run_id, docker = worker(profile, work_root, command, dry_run, args.credential_class)
+            run_id, docker = worker(profile, work_root, command, dry_run, args.credential_class, attempt)
         elif args.mode == "gate":
             run_id, docker = gate(profile, work_root, command, dry_run)
         else:
-            docker = verify(profile, profile_path, work_root, str(run_id), dry_run, args.credential_class)
+            docker = verify(profile, profile_path, work_root, str(run_id), dry_run, args.credential_class, attempt)
     if dry_run:
         print(json.dumps({"mode": args.mode, "run_id": run_id, "argv": docker, **plan}, separators=(",", ":")))
         return 0
     if args.mode == "stop":
-        return stop(str(run_id), work_root=work_root)
+        return stop(str(run_id), attempt, work_root=work_root, unlabelled=unlabelled)
     if args.mode == "list":
         for found in sorted(set(query(docker))):
             print(canonical_uuid(found))
@@ -648,6 +731,7 @@ def main(argv: list[str]) -> int:
         role=args.mode,
         credential_class=lease_class,
         active_fn=active_containers,
+        attempt=attempt,
     )
     docker = with_ip(docker, ip)
     os.execve(DOCKER, docker, CLIENT_ENV)  # noqa: S606 (no shell; replaces this process so signals and stdin pass)
