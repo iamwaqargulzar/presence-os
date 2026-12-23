@@ -30,18 +30,19 @@ MAX_PENDING_STEP_UP_AGE_SECONDS = 120
 MIN_STEP_UP_MAX_AGE_SECONDS = 1
 MAX_STEP_UP_MAX_AGE_SECONDS = 300
 MAX_AUTH_CLOCK_SKEW_SECONDS = 30
+MAX_PENDING_STEP_UPS = 8
 DEFAULT_GATE_POLICY_ID = "r0-default"
-# allauth forwards auth_params to Google. The browser can strip them, so auth_time is checked on return.
-# Revalidate in the first live Google OAuth drill (R0-010) that Google returns auth_time for this claims request.
-STEP_UP_REAUTH_URL = "/accounts/google/login/?" + urlencode(
+OIDC_PROVIDER = "google"
+CHALLENGE_NEXT_PREFIX = "/?step_up_challenge="
+# allauth forwards these to Google. The browser can strip them, so auth_time is checked on return.
+# Google's OIDC documentation lists only none, consent and select_account for `prompt`, and says auth_time emission is
+# configurable. Reauthentication with prompt=login, max_age=0 and an essential auth_time MUST therefore be verified
+# in the live R0-010 OAuth drill. Until then, and if Google ignores them, an absent or stale auth_time fails closed.
+_GOOGLE_STEP_UP_PARAMS = urlencode(
     {
-        "auth_params": urlencode(
-            {
-                "prompt": "login",
-                "max_age": "0",
-                "claims": '{"id_token":{"auth_time":{"essential":true}}}',
-            }
-        )
+        "prompt": "login",
+        "max_age": "0",
+        "claims": '{"id_token":{"auth_time":{"essential":true}}}',
     }
 )
 
@@ -50,7 +51,9 @@ type Action = Literal["submit", "cancel", "resume"]
 
 
 class StepUpError(Exception):
-    def __init__(self, code: Literal["step_up_required", "confirmation_required"]) -> None:
+    def __init__(
+        self, code: Literal["step_up_required", "confirmation_required", "step_up_requires_autocommit"]
+    ) -> None:
         super().__init__(code)
         self.code = code
 
@@ -125,23 +128,48 @@ def expected_confirmation(
     return f"cancel:{canonical}" if action == "cancel" else f"resume:{canonical}:{digest[:12]}"
 
 
+def reauth_url(challenge_id: str) -> str:
+    """Start a Google login for one challenge. allauth keeps `next` in the session under its OAuth state nonce."""
+    query = {"auth_params": _GOOGLE_STEP_UP_PARAMS, "next": CHALLENGE_NEXT_PREFIX + challenge_id}
+    return "/accounts/google/login/?" + urlencode(query)
+
+
+def _intents(value: object) -> dict[str, dict[str, Any]]:
+    return {k: v for k, v in value.items() if isinstance(v, dict)} if isinstance(value, dict) else {}
+
+
+def _fresh_intent(intent: dict[str, Any], current: float) -> bool:
+    created = intent.get("created_at")
+    return (
+        type(created) is int
+        and current - MAX_PENDING_STEP_UP_AGE_SECONDS <= created <= current + MAX_AUTH_CLOCK_SKEW_SECONDS
+    )
+
+
 def begin_step_up(
     request: HttpRequest, *, user_id: Any, action: Action, target: str, contract_sha256: str, now: float | None = None
-) -> dict[str, Any]:
-    pending = {
-        "user_id": str(user_id),
-        "action": action,
-        "target": target,
-        "contract_sha256": contract_sha256,
-        "created_at": int(time.time() if now is None else now),
-    }
+) -> str:
+    """Record a pending intent and return its challenge ID, which one OAuth flow must carry."""
+    current = int(time.time() if now is None else now)
+    pending = _intents(request.session.get(STEP_UP_PENDING_SESSION_KEY))
+    live = [(k, v) for k, v in pending.items() if _fresh_intent(v, current)]
+    challenge_id = secrets.token_urlsafe(18)
     request.session.pop(STEP_UP_GRANT_SESSION_KEY, None)
-    request.session[STEP_UP_PENDING_SESSION_KEY] = pending
-    return pending
+    request.session[STEP_UP_PENDING_SESSION_KEY] = {
+        **dict(live[-(MAX_PENDING_STEP_UPS - 1) :]),
+        challenge_id: {
+            "user_id": str(user_id),
+            "action": action,
+            "target": target,
+            "contract_sha256": contract_sha256,
+            "created_at": current,
+        },
+    }
+    return challenge_id
 
 
 def preserve_pending_intent(sender: Any, request: HttpRequest, sociallogin: Any, **kwargs: Any) -> None:
-    """Allauth logs out an already signed-in user before login. Bridge just this callback's intent.
+    """Allauth logs out an already signed-in user before login. Bridge the pending intents over that logout.
 
     Django's user_logged_in, which record_auth_time receives, does not carry the sociallogin, so bridge that too.
     """
@@ -149,6 +177,15 @@ def preserve_pending_intent(sender: Any, request: HttpRequest, sociallogin: Any,
     pending = request.session.pop(STEP_UP_PENDING_SESSION_KEY, None)
     if pending and request.user.is_authenticated and request.user == sociallogin.user:
         request.__dict__[STEP_UP_PENDING_SESSION_KEY] = pending
+
+
+def _state_challenge(sociallogin: Any) -> str | None:
+    """The challenge bound to this OAuth state. Never read it from the callback's own query string."""
+    state = getattr(sociallogin, "state", None)
+    target = state.get("next") if isinstance(state, Mapping) else None
+    if not isinstance(target, str) or not target.startswith(CHALLENGE_NEXT_PREFIX):
+        return None
+    return target.removeprefix(CHALLENGE_NEXT_PREFIX)
 
 
 def _valid_binding(value: dict[str, Any]) -> bool:
@@ -178,62 +215,70 @@ def _check_oidc_auth_time(auth_time: object, *, created: int, current: int) -> i
 
 
 def record_auth_time(sender: Any, request: HttpRequest | None, user: Any, **kwargs: Any) -> None:
+    """Grant the one intent this Google sign-in was started for. Any other login grants nothing."""
     if request is None or (session := getattr(request, "session", None)) is None:
         return
     current = int(time.time())
     session[AUTH_TIME_SESSION_KEY] = current
-    pending = session.pop(STEP_UP_PENDING_SESSION_KEY, None)
     session.pop(STEP_UP_GRANT_SESSION_KEY, None)
     bridged = request.__dict__.pop(STEP_UP_PENDING_SESSION_KEY, None)
-    sociallogin = kwargs.get("sociallogin") or request.__dict__.pop(SOCIALLOGIN_REQUEST_KEY, None)
-    if pending is None:
-        pending = bridged
-    if not isinstance(pending, dict) or user is None or not _valid_binding(pending):
-        return
-    created = pending.get("created_at")
+    pending = _intents(session.pop(STEP_UP_PENDING_SESSION_KEY, None) or bridged)
+    bridged_login = request.__dict__.pop(SOCIALLOGIN_REQUEST_KEY, None)
+    sociallogin = kwargs.get("sociallogin") or bridged_login
     if getattr(user, "pk", None) is None:
         return
     user_id = str(user.pk)
-    if (
-        not user_id
-        or user_id != pending.get("user_id")
-        or type(created) is not int
-        or not current - MAX_PENDING_STEP_UP_AGE_SECONDS <= created <= current + MAX_AUTH_CLOCK_SKEW_SECONDS
-    ):
+
+    def deny(decision: str, intent: dict[str, Any] | None = None) -> None:
+        known = intent if intent is not None and _valid_binding(intent) else {}
+        record_step_up_audit(
+            actor=f"{'operator' if getattr(user, 'is_operator', False) else 'person'}:{user_id}",
+            action=known.get("action", "unknown"),
+            result="denied",
+            target=known.get("target", "devctl:step-up"),
+            decision=decision,
+            detail={"contract_sha256": known["contract_sha256"]} if known else None,
+            durable=False,  # login may already be inside a transaction, where a durable block raises
+        )
+
+    account = getattr(sociallogin, "account", None)
+    if getattr(account, "provider", None) != OIDC_PROVIDER:
+        for abandoned in pending.values():
+            deny("missing_oidc_evidence", abandoned)
         return
+    challenge = _state_challenge(sociallogin)
+    intent = pending.pop(challenge, None) if challenge is not None else None
+    if pending:  # other tabs' flows are still running
+        session[STEP_UP_PENDING_SESSION_KEY] = pending
+    if intent is None:
+        if challenge is not None or pending:  # an ordinary sign-in is not a refused step-up
+            deny("missing_challenge" if challenge is None else "unknown_challenge")
+        return
+    if not _valid_binding(intent) or intent.get("user_id") != user_id:
+        return deny("invalid_intent", intent)
+    if not _fresh_intent(intent, current):
+        return deny("expired_challenge", intent)
+    extra = getattr(account, "extra_data", None)
+    claim = extra.get("auth_time") if isinstance(extra, Mapping) else None
+    auth_time = _check_oidc_auth_time(claim, created=intent["created_at"], current=current)
+    if isinstance(auth_time, str):
+        return deny(auth_time, intent)
     try:
         age = max_age_seconds()
     except StepUpError:
-        return
-    oidc: dict[str, int] = {}
-    # Only a real provider callback carries a sociallogin; Django's force_login does not.
-    if sociallogin is not None:
-        extra = getattr(getattr(sociallogin, "account", None), "extra_data", None)
-        claim = extra.get("auth_time") if isinstance(extra, Mapping) else None
-        auth_time = _check_oidc_auth_time(claim, created=created, current=current)
-        if isinstance(auth_time, str):
-            record_step_up_audit(
-                actor=f"operator:{user_id}",
-                action=pending["action"],
-                result="denied",
-                target=pending["target"],
-                decision=auth_time,
-                detail={"contract_sha256": pending["contract_sha256"]},
-                durable=False,  # login may already be inside a transaction, where a durable block raises
-            )
-            return
-        oidc["oidc_auth_time"] = auth_time
+        return deny("step_up_misconfigured", intent)
     if hasattr(session, "cycle_key") and getattr(session, "session_key", None):
         session.cycle_key()
     session[STEP_UP_GRANT_SESSION_KEY] = {
         "grant_id": secrets.token_hex(16),
         "user_id": user_id,
-        "action": pending["action"],
-        "target": pending["target"],
-        "contract_sha256": pending["contract_sha256"],
+        "action": intent["action"],
+        "target": intent["target"],
+        "contract_sha256": intent["contract_sha256"],
         "issued_at": current,
         "expires_at": current + age,
-        **oidc,
+        "oidc_provider": OIDC_PROVIDER,
+        "oidc_auth_time": auth_time,
     }
 
 
@@ -271,18 +316,26 @@ def record_step_up_audit(
     durable: bool = True,
 ) -> None:
     """Commits on return, unless durable=False and the caller holds a transaction: then it commits with that."""
+    if durable and not transaction.get_autocommit():
+        raise StepUpError("step_up_requires_autocommit")
     with transaction.atomic(durable=durable):
         append_audit(_event(actor=actor, action=action, result=result, target=target, decision=decision, detail=detail))
 
 
-def _live(grant: dict[str, Any], current: float, max_age: int) -> bool:
-    issued, expires = grant.get("issued_at"), grant.get("expires_at")
+def _usable(grant: dict[str, Any], current: float, max_age: int) -> bool:
+    """Unexpired, and backed by a Google sign-in that was fresh when the grant was issued."""
+    issued, expires, auth_time = grant.get("issued_at"), grant.get("expires_at"), grant.get("oidc_auth_time")
+    oldest_auth = MAX_PENDING_STEP_UP_AGE_SECONDS + MAX_AUTH_CLOCK_SKEW_SECONDS
     return (
         type(issued) is int
         and type(expires) is int
         and 0 < expires - issued <= max_age
         and 0 < issued <= current + MAX_AUTH_CLOCK_SKEW_SECONDS
         and current < expires
+        and grant.get("oidc_provider") == OIDC_PROVIDER
+        and type(auth_time) is int
+        and 0 < auth_time
+        and issued - oldest_auth <= auth_time <= issued + MAX_AUTH_CLOCK_SKEW_SECONDS
     )
 
 
@@ -305,7 +358,7 @@ def check_step_up_present(
         and grant["action"] == action
         and isinstance(grant.get("grant_id"), str)
         and re.fullmatch(r"[0-9a-f]{32}", grant["grant_id"])
-        and _live(grant, time.time() if now is None else now, max_age)
+        and _usable(grant, time.time() if now is None else now, max_age)
     ):
         return grant
     record_step_up_audit(
@@ -333,9 +386,12 @@ def verify_and_consume_step_up(
 ) -> str:
     grant = check_step_up_present(request, actor=actor, user_id=user_id, action=action, target=target, now=now)
     grant_id: str = grant["grant_id"]
-    detail = {**(audit_detail or {}), "contract_sha256": contract_sha256, "grant_id": grant_id}
-    if "oidc_auth_time" in grant:
-        detail["oidc_auth_time"] = grant["oidc_auth_time"]
+    detail = {
+        **(audit_detail or {}),
+        "contract_sha256": contract_sha256,
+        "grant_id": grant_id,
+        "oidc_auth_time": grant["oidc_auth_time"],
+    }
 
     def deny(decision: str, *, confirmation: bool = False) -> Never:
         record_step_up_audit(
@@ -355,12 +411,17 @@ def verify_and_consume_step_up(
     session = request.session
     session_key = getattr(session, "session_key", None)
     if not session_key:
-        session.pop(STEP_UP_GRANT_SESSION_KEY, None)
+        # Audit durably before popping the grant so disabled autocommit fails closed before consumption.
         record_step_up_audit(
             actor=actor, action=action, result="success", target=target, decision="step_up_verified", detail=detail
         )
+        session.pop(STEP_UP_GRANT_SESSION_KEY, None)
         return grant_id
 
+    # durable=True catches an open atomic block, but not autocommit turned off by hand: there it only makes a
+    # savepoint, and the caller's rollback would make the grant usable again.
+    if not transaction.get_autocommit():
+        raise StepUpError("step_up_requires_autocommit")
     failure = None
     with transaction.atomic(durable=True):
         row = Session.objects.select_for_update().filter(session_key=session_key).first()
@@ -374,7 +435,7 @@ def verify_and_consume_step_up(
                 not isinstance(persisted, dict)
                 or not hmac.compare_digest(str(persisted.get("grant_id", "")).encode(), grant_id.encode())
                 or persisted != grant
-                or not _live(persisted, current, max_age_seconds())
+                or not _usable(persisted, current, max_age_seconds())
             ):
                 failure = "grant_already_consumed"
             else:

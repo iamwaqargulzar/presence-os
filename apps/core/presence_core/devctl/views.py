@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
+from django.conf import settings
 from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.views.decorators.http import require_http_methods, require_POST, require_safe
@@ -42,7 +43,7 @@ def _clean_str(value: object, limit: int) -> str:
 
 
 def _clean_allowed_paths(value: object) -> list[str]:
-    if not isinstance(value, list) or len(value) > MAX_ALLOWED_PATHS:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_ALLOWED_PATHS:
         raise InvalidRequest
     out: list[str] = []
     for item in value:
@@ -83,16 +84,19 @@ def _json_object(raw: bytes) -> dict[str, Any]:
 
 
 def _validate_fields(action: step_up.Action, body: dict[str, Any]) -> None:
+    """Shared by step-up and execution, so nobody reauthenticates for a request that execution must refuse."""
     if not body.keys() <= ACTION_FIELDS[action]:
         raise InvalidRequest
     if action == "submit":
         if not {"task_id", "execution_profile_id"} <= body.keys():
             raise InvalidRequest
         body.setdefault("gate_policy_id", step_up.DEFAULT_GATE_POLICY_ID)
-        body["allowed_paths"] = _clean_allowed_paths(body.get("allowed_paths", []))
+        body["allowed_paths"] = _clean_allowed_paths(body.get("allowed_paths"))
     for field in ("task_id", "execution_profile_id", "gate_policy_id"):
         if field in body:
             _clean_str(body[field], MAX_ID_LENGTH)
+    if action == "submit" and body["gate_policy_id"] not in settings.PRESENCE_DEVCTL["gate_policies"]:
+        raise InvalidRequest
 
 
 def _target(action: step_up.Action, body: dict[str, Any], run_id: uuid.UUID | None) -> str:
@@ -185,7 +189,7 @@ def step_up_begin(request: HttpRequest, operator: str) -> dict[str, Any]:
     target = _target(action, body, run_id)
     contract_sha256 = step_up.action_contract_sha256(action, run_id=run_id, **body)
     expected_confirm = step_up.expected_confirmation(action, run_id=run_id, **body)
-    step_up.begin_step_up(
+    challenge_id = step_up.begin_step_up(
         request, user_id=request.user.pk, action=action, target=target, contract_sha256=contract_sha256
     )
     step_up.record_step_up_audit(
@@ -197,7 +201,7 @@ def step_up_begin(request: HttpRequest, operator: str) -> dict[str, Any]:
         detail={**_audit_detail(body), "contract_sha256": contract_sha256},
     )
     return {
-        "reauth_url": step_up.STEP_UP_REAUTH_URL,
+        "reauth_url": step_up.reauth_url(challenge_id),
         "confirm": expected_confirm,
         "contract_sha256": contract_sha256,
         "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,

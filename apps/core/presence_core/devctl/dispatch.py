@@ -1,9 +1,16 @@
-"""Controller-to-worker dispatch (E-093). Verify the original headers and bytes before acting."""
+"""Controller-to-worker dispatch (E-093). Verify the original headers and bytes before acting.
+
+Nothing in production calls this yet. Wiring controller.py:launch_worker to SignedWorkerAdapter, and
+controller.py:execute_gate_policy to require_pinned_gate_policy, is intentionally sequenced after PRs #14 and #20
+merge, so that controller.py stays free of conflicts across PRs #14, #20 and #21. The remote-dispatch part of E-093
+stays open until that integration lands.
+"""
 
 import hashlib
 import heapq
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -18,13 +25,19 @@ from typing import TYPE_CHECKING, Any, Literal, Never, Protocol
 from django.conf import settings
 from django.contrib.sessions.models import Session
 from django.db import DEFAULT_DB_ALIAS, transaction
+from django.db.models import Q
+
+from presence_core.devctl.adapters import ADAPTERS, ProcessWorkerAdapter, kill_run_processes
 
 if TYPE_CHECKING:
+    from presence_core.devctl.contracts import RunSpec
+    from presence_core.devctl.controller import Config, GatePolicy
     from presence_core.devctl.models import DevelopmentRun
 
 DISPATCH_VERSION = "v1"
 DOMAIN_PREFIX = b"presence-devctl-dispatch-v1\n"
 NONCE_DOMAIN_PREFIX = b"presence-dispatch-nonce-v1\n"
+HIGH_WATER_DOMAIN_PREFIX = b"presence-dispatch-high-water-v1\n"
 HEADER_VERSION = "X-Presence-Dispatch-Version"
 HEADER_KEY_ID = "X-Presence-Dispatch-Key-Id"
 HEADER_SIGNATURE = "X-Presence-Dispatch-Signature"
@@ -35,6 +48,8 @@ DEFAULT_DISPATCH_TTL_SECONDS = 60
 MAX_DISPATCH_TTL_SECONDS = 120
 MAX_DISPATCH_CLOCK_SKEW_SECONDS = 15
 DISPATCH_NONCE_PREFIX = "dn:"  # no Django session key or step-up tombstone contains a colon
+DISPATCH_HIGH_WATER_PREFIX = "dh:"
+NEVER_EXPIRES = datetime(9999, 1, 1, tzinfo=UTC)  # clearsessions must not remove the high-water row
 ALLOWED_ACTIONS = frozenset({"start", "cancel", "resume"})
 ALLOWED_DISPATCH_HEADERS = frozenset(
     {
@@ -173,7 +188,15 @@ class SignedDispatch:
 
 
 class ReplayCache(Protocol):
-    def consume(self, key: str, expires_at: int, *, now: int) -> bool: ...
+    def consume(
+        self,
+        key: str,
+        expires_at: int,
+        *,
+        now: int,
+        dispatch_expires_at: int | None = None,
+        now_exact: float | None = None,
+    ) -> bool: ...
 
 
 class MemoryReplayCache:
@@ -186,11 +209,23 @@ class MemoryReplayCache:
         self._live: set[str] = set()
         self._expiry: list[tuple[int, str]] = []
 
-    def consume(self, key: str, expires_at: int, *, now: int) -> bool:
+    def consume(
+        self,
+        key: str,
+        expires_at: int,
+        *,
+        now: int,
+        dispatch_expires_at: int | None = None,
+        now_exact: float | None = None,
+    ) -> bool:
+        effective_expiry = expires_at if dispatch_expires_at is None else min(expires_at, dispatch_expires_at)
+        started = time.monotonic()
         with self._lock:
-            effective_now = max(now, self._high_water_now)
+            elapsed = max(0.0, time.monotonic() - started)
+            exact_now = (float(now) if now_exact is None else now_exact) + elapsed
+            effective_now = max(int(exact_now), self._high_water_now)
             self._high_water_now = effective_now
-            if expires_at <= effective_now:
+            if effective_expiry <= exact_now or effective_expiry <= effective_now:
                 return False
             while self._expiry and self._expiry[0][0] <= effective_now:
                 _, expired = heapq.heappop(self._expiry)
@@ -207,39 +242,98 @@ class MemoryReplayCache:
 class DatabaseReplayCache:
     """Nonces claimed in PostgreSQL, shared by every worker process and kept across restarts.
 
-    Rows live in Django's session table with empty data, so they hold no login. `clearsessions` removes them
-    too, but only once expired.
+    Rows live in Django's session table with non-session numeric data (the retention deadline), so they hold no
+    login and decode as empty dicts. Both nonce rows and the high-water mark use NEVER_EXPIRES as `expire_date`,
+    so Django's `clearsessions` never removes a nonce without advancing the high-water mark: only `_advance()`
+    and `prune_expired()` delete expired nonces, atomically alongside updating the mark.
 
     A session cookie that names a row can flush it, so row keys are HMACs under the dispatch signing key, never
     SECRET_KEY. All verifiers need the same key. Changing it forgets live nonces: stop dispatching first and wait
     MAX_DISPATCH_TTL_SECONDS + MAX_DISPATCH_CLOCK_SKEW_SECONDS.
+
+    One more row holds the high-water mark: the latest time any verifier has seen, which is also the cutoff up to
+    which nonces were pruned. It only moves forward, and anything that expires at or before it is refused, so a
+    clock that steps back cannot revive a pruned nonce. A clock that once ran fast therefore blocks dispatches until
+    real time passes the mark; changing the signing key starts a new one.
     """
 
     def __init__(self, *, signing_key: bytes | str | None = None, using: str = DEFAULT_DB_ALIAS) -> None:
         self._mac_key = resolve_signing_key(signing_key)
         self.using = using
+        self._high_water_key = self._row_key(DISPATCH_HIGH_WATER_PREFIX, HIGH_WATER_DOMAIN_PREFIX)
 
-    def consume(self, key: str, expires_at: int, *, now: int) -> bool:
+    def _row_key(self, prefix: str, message: bytes) -> str:
+        return prefix + hmac.new(self._mac_key, message, hashlib.sha256).hexdigest()[:36]
+
+    def _require_autocommit(self) -> None:
+        # durable=True catches an open atomic block, but not autocommit turned off by hand: there it only makes a
+        # savepoint, and the caller's rollback would make the nonce usable again.
+        if not transaction.get_autocommit(using=self.using):
+            raise DispatchConfigError("replay_cache_requires_autocommit")
+
+    def _advance(self, now: int, *, now_exact: float | None = None) -> tuple[int, float, int]:
+        """Lock the mark, raise it to `now`, prune what expired by then. Returns mark, exact time and rows pruned."""
+        rows = Session.objects.using(self.using)
+        started = time.monotonic()
+        row, _ = rows.select_for_update().get_or_create(
+            session_key=self._high_water_key,
+            defaults={"session_data": str(now), "expire_date": NEVER_EXPIRES},
+        )
+        # Waiting for the lock takes time too. Keep sub-second precision so separate truncations cannot mask expiry.
+        elapsed = max(0.0, time.monotonic() - started)
+        exact_now = (float(now) if now_exact is None else now_exact) + elapsed
+        mark = max(int(exact_now), int(row.session_data))
+        if mark > int(row.session_data):
+            row.session_data = str(mark)
+            row.save(using=self.using, update_fields=["session_data"])
+        cutoff_str = f"{mark:020d}"
+        cutoff_dt = datetime.fromtimestamp(mark, tz=UTC)
+        # Prune both new fixed-width-deadline rows (expire_date=NEVER_EXPIRES) and any legacy rows with expire_date.
+        pruned, _ = (
+            rows.filter(session_key__startswith=DISPATCH_NONCE_PREFIX)
+            .filter(Q(session_data__gt="", session_data__lte=cutoff_str) | Q(expire_date__lte=cutoff_dt))
+            .delete()
+        )
+        return mark, exact_now, pruned
+
+    def consume(
+        self,
+        key: str,
+        expires_at: int,
+        *,
+        now: int,
+        dispatch_expires_at: int | None = None,
+        now_exact: float | None = None,
+    ) -> bool:
         if not isinstance(key, str) or not key or type(expires_at) is not int or type(now) is not int:
             return False
-        if expires_at <= now:
+        if dispatch_expires_at is not None and type(dispatch_expires_at) is not int:
             return False
-        digest = hmac.new(self._mac_key, NONCE_DOMAIN_PREFIX + key.encode("utf-8"), hashlib.sha256).hexdigest()[:36]
-        db_key = f"{DISPATCH_NONCE_PREFIX}{digest}"
-        # durable: refuse to run inside a caller's transaction, whose rollback would make the nonce usable again.
+        if now_exact is not None and (
+            isinstance(now_exact, bool) or not isinstance(now_exact, int | float) or not math.isfinite(now_exact)
+        ):
+            return False
+        effective_expiry = expires_at if dispatch_expires_at is None else min(expires_at, dispatch_expires_at)
+        initial_exact = float(now) if now_exact is None else float(now_exact)
+        if effective_expiry <= initial_exact or effective_expiry <= now:
+            return False
+        self._require_autocommit()
         with transaction.atomic(durable=True, using=self.using):
+            mark, exact_now, _ = self._advance(now, now_exact=initial_exact)
+            # Recheck the actual dispatch expiry (including fractional lock wait) after lock acquisition.
+            if effective_expiry <= exact_now or effective_expiry <= mark:
+                return False
             _, created = Session.objects.using(self.using).get_or_create(
-                session_key=db_key,
-                defaults={"session_data": "", "expire_date": datetime.fromtimestamp(expires_at, tz=UTC)},
+                session_key=self._row_key(DISPATCH_NONCE_PREFIX, NONCE_DOMAIN_PREFIX + key.encode("utf-8")),
+                defaults={"session_data": f"{expires_at:020d}", "expire_date": NEVER_EXPIRES},
             )
         return bool(created)
 
     def prune_expired(self, *, now: int | None = None) -> int:
-        cutoff = datetime.fromtimestamp(int(time.time()) if now is None else now, tz=UTC)
-        expired = Session.objects.using(self.using).filter(
-            session_key__startswith=DISPATCH_NONCE_PREFIX, expire_date__lte=cutoff
-        )
-        return expired.delete()[0]
+        """Prune without a claim. This also moves the high-water mark to `now`."""
+        self._require_autocommit()
+        with transaction.atomic(durable=True, using=self.using):
+            return self._advance(int(time.time()) if now is None else now)[2]
 
 
 def _signature(key: bytes, body: bytes) -> str:
@@ -256,9 +350,9 @@ def compute_run_contract_sha256(
     allowed_tools: Sequence[str],
     network: str,
     limits: Mapping[str, Any],
-    spec_path: str = "",
-    sandbox_profile_id: str = "",
-    worker_session_id: str = "",
+    spec_path: str,
+    sandbox_profile_id: str,
+    worker_session_id: str,
 ) -> str:
     contract = {
         "profile_revision": profile_revision,
@@ -277,6 +371,59 @@ def compute_run_contract_sha256(
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _validate_run_for_action(run: DevelopmentRun, action: Action) -> None:
+    """Refuse to sign or execute a run whose pinned fields are empty or malformed."""
+    if type(run.profile_revision) is not int or run.profile_revision <= 0:
+        raise DispatchRejected("invalid_profile_revision")
+    if not isinstance(run.pins, Mapping) or not run.pins:
+        raise DispatchRejected("invalid_pins")
+    paths = run.allowed_paths
+    if (
+        not isinstance(paths, Sequence)
+        or isinstance(paths, str | bytes)
+        or not paths
+        or any(not isinstance(p, str) or not p.strip() or not p.isprintable() for p in paths)
+    ):
+        raise DispatchRejected("invalid_allowed_paths")
+    path = run.spec_path
+    if (
+        not isinstance(path, str)
+        or not path.isprintable()
+        or path != path.strip()
+        or "\\" in path
+        # An empty part is an empty path, a leading, trailing or double slash.
+        or any(not part.strip() or part in (".", "..") for part in path.split("/"))
+    ):
+        raise DispatchRejected("invalid_spec_path")
+    # R0-012 names sandbox profiles "<id>@<revision>".
+    if not _matches(run.sandbox_profile_id, r"[A-Za-z0-9][A-Za-z0-9._@-]{0,99}"):
+        raise DispatchRejected("invalid_sandbox_profile_id")
+    policy = run.gate_policy_id
+    if not isinstance(policy, str) or not policy.strip() or not policy.isprintable():
+        raise DispatchRejected("invalid_gate_policy_id")
+    if type(run.gate_policy_revision) is not int or run.gate_policy_revision <= 0:
+        raise DispatchRejected("invalid_gate_policy_revision")
+    session = run.worker_session_id
+    if not isinstance(session, str) or not session.isprintable():
+        raise DispatchRejected("invalid_worker_session_id")
+    if action == "start" and session != "":
+        raise DispatchRejected("invalid_worker_session_id")
+    if action == "resume" and not session.strip():
+        raise DispatchRejected("invalid_worker_session_id")
+    if action == "cancel" and session != "" and not session.strip():
+        raise DispatchRejected("invalid_worker_session_id")
+
+
+def require_pinned_gate_policy(run: DevelopmentRun, gate_policies: Mapping[str, GatePolicy]) -> GatePolicy:
+    """The configured gate policy, only if it is still the revision this run was signed and stored with."""
+    policy = gate_policies.get(run.gate_policy_id)
+    if policy is None:
+        raise DispatchRejected("unknown_gate_policy")
+    if type(policy.revision) is not int or policy.revision != run.gate_policy_revision:
+        raise DispatchRejected("gate_policy_revision_mismatch")
+    return policy
+
+
 def _run_digest(run: DevelopmentRun) -> str:
     return compute_run_contract_sha256(
         profile_revision=run.profile_revision,
@@ -287,9 +434,9 @@ def _run_digest(run: DevelopmentRun) -> str:
         allowed_tools=run.allowed_tools,
         network=run.network,
         limits=run.limits,
-        spec_path=getattr(run, "spec_path", ""),
-        sandbox_profile_id=getattr(run, "sandbox_profile_id", ""),
-        worker_session_id=getattr(run, "worker_session_id", ""),
+        spec_path=run.spec_path,
+        sandbox_profile_id=run.sandbox_profile_id,
+        worker_session_id=run.worker_session_id,
     )
 
 
@@ -355,6 +502,7 @@ def dispatch_from_run(
     ttl_seconds: int = DEFAULT_DISPATCH_TTL_SECONDS,
     now: float | None = None,
 ) -> SignedDispatch:
+    _validate_run_for_action(run, action)
     return sign_dispatch(
         action=action,
         run_id=run.id,
@@ -500,15 +648,21 @@ def verify_dispatch(
         raise DispatchRejected("invalid_ttl")
     if ttl > max_ttl_seconds:
         raise DispatchRejected("ttl_exceeded")
-    current = int(time.time() if now is None else now)
-    if request.issued_at > current + max_skew_seconds:
+    exact_now = time.time() if now is None else float(now)
+    current = int(exact_now)
+    if request.issued_at > exact_now + max_skew_seconds:
         raise DispatchRejected("issued_in_future")
-    if current >= request.expires_at:
+    if exact_now >= request.expires_at:
         raise DispatchRejected("expired")
 
-    # Keep the eviction deadline stable across verifiers with different clock tolerances.
+    # Keep the eviction deadline stable across verifiers with different clock tolerances, while still
+    # enforcing the real dispatch expiry (including sub-second lock wait) inside the replay cache.
     if not replay_cache.consume(
-        f"{key_id}:{request.nonce}", expires_at=request.expires_at + MAX_DISPATCH_CLOCK_SKEW_SECONDS, now=current
+        f"{key_id}:{request.nonce}",
+        expires_at=request.expires_at + MAX_DISPATCH_CLOCK_SKEW_SECONDS,
+        now=current,
+        dispatch_expires_at=request.expires_at,
+        now_exact=exact_now,
     ):
         raise DispatchRejected("replayed_nonce")
     return request
@@ -521,7 +675,7 @@ def verify_dispatch_for_run(
     body: bytes,
     replay_cache: ReplayCache,
     expected_audience: str,
-    expected_action: Action | None = None,
+    expected_action: Action,
     signing_key: bytes | str | None = None,
     keyring: Mapping[str, bytes | str] | None = None,
     expected_key_id: str = "default",
@@ -530,6 +684,7 @@ def verify_dispatch_for_run(
     # None disables the optional routing check for generic verification only.
     if run.id is None:
         raise DispatchRejected("run_id_mismatch")
+    _validate_run_for_action(run, expected_action)
     request = verify_dispatch(
         headers=headers,
         body=body,
@@ -562,10 +717,76 @@ class WorkerExecutor(Protocol):
 
 
 @dataclass(frozen=True)
+class SignedProcessExecutor:
+    """Runs verified DevelopmentRuns on the harness process adapters, which take a RunSpec instead of a run.
+
+    Call it only through SignedWorkerAdapter: it checks no signature itself. The lease, the operator approval and the
+    protected-path check of the workspace stay with controller.py:launch_worker; see the module docstring.
+    """
+
+    config: Config
+    # Whoever monitors a worker reads it here and removes it when it ends, as Controller.workers does.
+    workers: dict[uuid.UUID, ProcessWorkerAdapter] = field(default_factory=dict)
+    _guard: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _run_locks: dict[uuid.UUID, threading.Lock] = field(default_factory=dict, init=False, repr=False)
+
+    def _lock_for(self, run_id: uuid.UUID) -> threading.Lock:
+        with self._guard:
+            lock = self._run_locks.get(run_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._run_locks[run_id] = lock
+            return lock
+
+    def _spec(self, run: DevelopmentRun) -> RunSpec:
+        from presence_core.devctl.controller import Controller  # controller.py will import this module
+
+        spec = Controller(self.config)._spec(run)
+        if hashlib.sha256(spec.task_contract.encode()).hexdigest() != run.spec_sha256:
+            raise DispatchRejected("spec_sha256_mismatch")
+        return spec
+
+    def _new_worker(self, run: DevelopmentRun) -> ProcessWorkerAdapter:
+        if run.id in self.workers:
+            raise DispatchRejected("worker_already_running")  # E-027: never a second worker for one run
+        harness = run.pins["harness"]
+        return ADAPTERS[harness](self.config.harness_commands[harness])
+
+    def start(self, run: DevelopmentRun) -> str:
+        with self._lock_for(run.id):
+            worker = self._new_worker(run)
+            session_id = worker.start(self._spec(run))
+            self.workers[run.id] = worker
+            return session_id
+
+    def resume(self, run: DevelopmentRun) -> str:
+        with self._lock_for(run.id):
+            worker = self._new_worker(run)
+            session_id = worker.resume(self._spec(run), run.worker_session_id)
+            self.workers[run.id] = worker
+            return session_id
+
+    def cancel(self, run: DevelopmentRun) -> bool:
+        """True when no process of the run survives, including one that an earlier executor process started."""
+        with self._lock_for(run.id):
+            worker = self.workers.get(run.id)
+            if worker is not None:
+                stopped = worker.stop_tree()
+            else:
+                # Never trust unsigned worker_host/process_group_id fields: match processes solely by the
+                # verified run ID marker in /proc/<pid>/environ.
+                stopped = kill_run_processes(str(run.id), None)
+            if stopped:
+                self.workers.pop(run.id, None)
+            return stopped
+
+
+@dataclass(frozen=True)
 class SignedWorkerAdapter:
     adapter: WorkerExecutor
     expected_audience: str
     replay_cache: ReplayCache
+    gate_policies: Mapping[str, GatePolicy]
     signing_key: bytes | str | None = field(default=None, repr=False)
     keyring: Mapping[str, bytes | str] | None = field(default=None, repr=False)
     expected_key_id: str = "default"
@@ -573,6 +794,8 @@ class SignedWorkerAdapter:
     def _verify(self, run: DevelopmentRun, action: Action, signed_dispatch: SignedDispatch | None) -> None:
         if not isinstance(signed_dispatch, SignedDispatch):
             raise DispatchRejected("signed_dispatch_required")
+        if action != "cancel":  # a changed gate policy must never keep a worker from being stopped
+            require_pinned_gate_policy(run, self.gate_policies)
         verified = verify_dispatch_for_run(
             run,
             headers=signed_dispatch.headers,

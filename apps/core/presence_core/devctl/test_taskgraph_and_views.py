@@ -2,6 +2,7 @@
 
 import json
 import tempfile
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from django.test import Client, RequestFactory, SimpleTestCase
 from presence_core.devctl import controller, git, step_up, views
 from presence_core.devctl.models import DevelopmentRun
 from presence_core.devctl.taskgraph import Task, TaskGraph, depends_on, read_task_graph
+from presence_core.devctl.test_e093_dispatch import google_signin
 from presence_core.identity.models import Person
 
 _GIT_ENV = {
@@ -217,14 +219,15 @@ class OperatorViewTests(SimpleTestCase):
         else:
             contract["run_id"] = self.run_id
             target = f"devctl:run:{self.run_id}"
-        step_up.begin_step_up(
+        challenge = step_up.begin_step_up(
             request,
             user_id=self.operator.pk,
             action=action,
             target=target,
             contract_sha256=step_up.action_contract_sha256(action, **contract),
         )
-        step_up.record_auth_time(None, request, self.operator)
+        signin = google_signin(challenge, auth_time=int(time.time()))
+        step_up.record_auth_time(None, request, self.operator, sociallogin=signin)
         return request
 
     def confirmed(self, action: step_up.Action, **fields: Any) -> HttpRequest:
@@ -286,6 +289,10 @@ class OperatorViewTests(SimpleTestCase):
             submit | {"confirm": "no"},
             submit | {"run_id": str(self.run_id)},
             submit | {"allowed_paths": ["../secret"]},
+            submit | {"allowed_paths": []},
+            submit | {"allowed_paths": [""]},
+            {k: v for k, v in submit.items() if k != "allowed_paths"},
+            submit | {"gate_policy_id": "unknown"},
             submit | {"gate_policy_id": "g" * 101},
             submit | {"task_id": "t\n"},
             submit | {"execution_profile_id": None},
@@ -333,17 +340,17 @@ class OperatorViewTests(SimpleTestCase):
                 self.assertEqual(response.status_code, 200)
                 result = json.loads(response.content)
                 digest = step_up.action_contract_sha256(action, **fields)
+                ((challenge, pending),) = request.session[step_up.STEP_UP_PENDING_SESSION_KEY].items()
                 self.assertEqual(
                     result,
                     {
-                        "reauth_url": step_up.STEP_UP_REAUTH_URL,
+                        "reauth_url": step_up.reauth_url(challenge),
                         "confirm": step_up.expected_confirmation(action, **fields),
                         "contract_sha256": digest,
                         "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,
                     },
                 )
                 target = "devctl:task:R0-012" if action == "submit" else f"devctl:run:{self.run_id}"
-                pending = request.session[step_up.STEP_UP_PENDING_SESSION_KEY]
                 self.assertEqual((pending["target"], pending["contract_sha256"]), (target, digest))
                 self.assertNotIn(step_up.STEP_UP_GRANT_SESSION_KEY, request.session)
                 audit = self.audit.call_args.kwargs
@@ -354,7 +361,7 @@ class OperatorViewTests(SimpleTestCase):
                 self.assertNotIn("confirm", audit["detail"])
                 if action == "submit":
                     self.assertEqual(audit["detail"]["gate_policy_id"], "r0-default")
-                    submissions.append(result)
+                    submissions.append((result["confirm"], result["contract_sha256"]))
         self.assertEqual(submissions[0], submissions[1])
 
     def test_invalid_json_and_non_objects(self) -> None:
@@ -364,8 +371,8 @@ class OperatorViewTests(SimpleTestCase):
                 self.assert_error(views.resume(self.post(body, "resume"), self.run_id), 400, "invalid_request")
         self.assert_error(views.submit(self.post(b"")), 400, "invalid_request")
 
-    def test_submission_requires_both_ids(self) -> None:
-        for field in ("task_id", "execution_profile_id"):
+    def test_submission_requires_ids_and_allowed_paths(self) -> None:
+        for field in ("task_id", "execution_profile_id", "allowed_paths"):
             body = self.payload.copy()
             del body[field]
             with self.subTest(missing=field):
@@ -375,11 +382,12 @@ class OperatorViewTests(SimpleTestCase):
         invalid: dict[str, tuple[object, ...]] = {
             "task_id": ("", "  ", "R0\x00-012", None, 123),
             "execution_profile_id": ("", "\t", "p\x00", None, [], False),
-            "gate_policy_id": ("", "g\x00", None, 1),
+            "gate_policy_id": ("", "g\x00", None, 1, "unknown"),
             "allowed_paths": (
                 "infra/*",
                 None,
                 {},
+                [],
                 ["infra/*", 3],
                 [""],
                 ["  "],
@@ -397,7 +405,7 @@ class OperatorViewTests(SimpleTestCase):
                     self.assert_error(views.submit(self.post(body)), 400, "invalid_request")
         # Lone surrogate encoded via JSON \ud800 is rejected as 400 (review m4).
         self.assert_error(
-            views.submit(self.post(b'{"task_id":"R0-012","execution_profile_id":"\\ud800"}')),
+            views.submit(self.post(b'{"task_id":"R0-012","execution_profile_id":"\\ud800","allowed_paths":["a"]}')),
             400,
             "invalid_request",
         )
