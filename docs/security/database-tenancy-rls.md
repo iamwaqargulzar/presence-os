@@ -18,15 +18,15 @@ Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-ten
 
 - **The runtime never holds the owner's credentials.** Settings add the `migrator` alias when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
 - `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate`, `test` or exactly `manage.py devctl approve`. The [approval command](../../apps/core/presence_core/management/commands/devctl.py) can add the alias itself after a hidden terminal prompt. Leave the variable unset for that command.
-- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers across all of `apps/` (including `apps/worker`, PR #25). It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
 - A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
 - No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
 - Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
-- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
+- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run. In production, run it with `-e PRESENCE_PRODUCTION=1` (any non-`0`/non-empty value fails safe to production, PR #25) to revoke `CREATEDB` and `CONNECT ON DATABASE postgres` from `presence_migrator`.
 
 ## Tenant context
 
-- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id` (closing the connection if reset fails, PR #25), so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value (both at top level and when nested, PR #25).
 - `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
 - Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows, updates and deletes match none, and inserts fail the policy check.
 - A successful context reads the prior setting, sets the tenant and restores the prior value (three statements plus transaction handling). This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.

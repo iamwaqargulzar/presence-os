@@ -73,7 +73,7 @@ Still open:
 - The tunnel test hostname is `edge-test.iamwaqargulzar.com`; any hostname under the control-plane domain will do.
 - A UPS with a USB or network signal is attached to host A (model not known; Network UPS Tools is the proposed client).
 - Host A uses the iptables firewall backend (`pve-firewall`, `fwbr` devices), not the opt-in nftables `proxmox-firewall`. The routed LAN-to-bridge drop in `interfaces.presence` is inserted at the top of `FORWARD` and assumed not to be removed by `pve-firewall`.
-- `pve-firewall` accepts IPv4 and IPv6 entries in one ipset (`private` holds `fc00::/7`). IPv6 is disabled on `vmbr1`/`vmbr2`; `fe80::/10` is not in the ipset because dropping it could break neighbour discovery.
+- `pve-firewall` accepts IPv4 and IPv6 entries in one ipset. IPv6 is disabled on `vmbr1`/`vmbr2`; PR #23 expands `[IPSET private]` beyond `fc00::/7` to include `::/128`, `::1/128`, `64:ff9b::/96`, `64:ff9b:1::/48`, `100::/64`, `2001:db8::/32`, `::ffff:0:0/96`, `fe80::/10`, and `ff00::/8` — verify with `pve-firewall compile` on Proxmox VE 9 at install time.
 - The PBS web UI paths for prune and verify jobs, and the `qmrestore … --unique 1` and `link_down=1` restore steps, match Proxmox VE 9 / PBS 4; checked by the owner at the first drill.
 - R0-008 uses local files. Run `verify.sh core` with `OBJECT_STORE_OFF=1` until the Data VM object store on port 3900 exists.
 - Still open: who runs the external port scan (proposed: the operator from a phone hotspot with `verify.sh internet`).
@@ -124,7 +124,7 @@ Recorded on 2026-12-01 while the owner was away; each can be changed. See the [R
 - File download: no endpoint serves files yet; the first one must send `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 - Secret rotation: no rotate function; create a new reference, switch callers and revoke the old one (runbook).
 - Archive limits: 1000 entries, 100 MB expanded, 100 times the archive's own size.
-- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups, not fixed: a separate database role for the file pipeline (the runtime role can still walk valid state edges in order); both broker tables still grant DELETE on `main` ([PR #17](security/secrets.md#follow-up-fixes-2026-12-22-pr-17) removes it for secret references only); the secret name stays unique even after revoke, so a revoked name cannot be reused; the DNS pool can be exhausted by 8 hung lookups; `create()` takes the value as a plain `str`.
+- Review repair (2026-12-01): an empty `PRESENCE_FETCH_DENY_NETWORKS` denies every fetch outside `DEBUG`; `none` is the explicit opt-out. Follow-ups: a separate database role for the file pipeline remains open (the runtime role can still walk valid state edges in order); both broker tables still grant DELETE on `main` ([PR #17](security/secrets.md#follow-up-fixes-2026-12-22-pr-17) removes it for secret references only); the secret name stays unique even after revoke, so a revoked name cannot be reused; PR #22 replaces unbounded DNS queueing with `_BoundedDnsPool` and adds `SecretValue` input to `create()`.
 
 ## Later
 

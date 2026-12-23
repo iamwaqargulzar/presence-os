@@ -1604,17 +1604,17 @@ Rules:
 
 Code: `apps/core/presence_core/files.py`; table `presence_core_fileobject` under forced RLS; contract `contracts/schemas/file-object.schema.json`.
 
-States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_expansion`, `archive_corrupt`, `malware`, `hash_mismatch`, `parse_failed`). Each step is its own committed transaction and writes a `file.state` audit event. A step only moves from the state it read, so concurrent runs cannot skip one.
+States: `uploaded → quarantined → type_validated → limits_checked → scanned → parsed → available`, or `rejected` with a reason (`too_large`, `unsupported_type`, `type_mismatch`, `archive_entries`, `archive_encrypted`, `archive_nested`, `archive_method`, `archive_expansion`, `archive_corrupt`, `extracted_text_too_large`, `malware`, `hash_mismatch`, `parse_failed`). Submission writes a `file.uploaded` audit event, and each pipeline step is its own committed transaction that writes a `file.state` audit event (PR #24). A step only moves from the state it read, so concurrent runs cannot skip one.
 
 The database enforces the same machine (trigger `fileobject_guard`, migration `0003`), for the runtime role and the owner alike: a new row must be `uploaded` with no evidence; only the edges above, or a move to `rejected` with a reason, are allowed; `available` and `rejected` are final; the ID, tenant, hash, size, declared name and type never change; `detected_type` changes only on entering `type_validated`, `scan_version` only on entering `scanned` or `rejected`, and both must be set there. shortcut: code holding the runtime role can still walk the valid edges in order, until the pipeline worker gets its own database role.
 
-Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares. Encrypted and nested archives are rejected.
+Limits: 25 MB upload (ADR-0033); archives at most 1000 entries, 100 MB expanded and 100 times their own size, counting the bytes actually expanded, not the sizes the archive declares (PR #24 also rejects unsupported compression methods with `archive_method`, overlapping/duplicate zip offsets, pre-parse `PK\x01\x02` floods, and extracted text exceeding 20 MiB with `extracted_text_too_large`). Encrypted and nested archives are rejected.
 
 Types in R0: plain text (`.txt`, `.md`, `.csv`) and zip. The type is detected from the content; the extension and declared MIME type must both agree with it.
 
-Scanning: ClamAV daemon over TCP (`ClamdScanner`, INSTREAM). If the scanner cannot be reached, processing stops before `scanned`, the file stays unreadable, and `process()` can be run again later. Its `StreamMaxLength` must be at least 25 MB.
+Scanning: ClamAV daemon over TCP (`ClamdScanner`, INSTREAM). If the scanner cannot be reached, processing stops before `scanned`, the file stays unreadable, and `process()` can be run again later. Its `StreamMaxLength` must be at least 25 MB; configure `AlertExceedsMax yes` and `AlertEncrypted yes` in `clamd.conf` so oversized or encrypted payloads fail closed (PR #24).
 
-Storage: objects are named `<tenant_id>/<file_id>` and written once. `LocalObjectStore` is a stand-in until the Garage S3 adapter exists.
+Storage: objects are named `<tenant_id>/<file_id>` and written once atomically with parent-directory `fsync` and `O_NOFOLLOW` symlink-safe reads (PR #24). `LocalObjectStore` is a stand-in until the Garage S3 adapter exists.
 
 ### How to ingest a file
 
@@ -1773,15 +1773,15 @@ Built in R0-003; decisions in [ADR-0036](../adrs/ADR-0036-postgres-roles-and-ten
 
 - **The runtime never holds the owner's credentials.** Settings add the `migrator` alias when `PRESENCE_DB_MIGRATOR_PASSWORD` is set. The Makefile passes it only to `services-up`, `migrate` and `test-integration`. Never give it to a web, worker or other runtime deployment.
 - `presence_core.apps.check_no_runtime_migrator` stops any process that has the alias, unless it is `manage.py migrate`, `makemigrations`, `showmigrations`, `sqlmigrate`, `test` or exactly `manage.py devctl approve`. The [approval command](../../apps/core/presence_core/management/commands/devctl.py) can add the alias itself after a hidden terminal prompt. Leave the variable unset for that command.
-- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers. It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
+- A test (`forbidden_db_access`) rejects `using("migrator")` and `connections["migrator"]` outside migrations and test helpers across all of `apps/` (including `apps/worker`, PR #25). It also rejects `SET presence.…` and `set_config(` outside `tenancy.py`.
 - A database router (`MigrateWithMigratorOnly`) lets migrations run only on the `migrator` alias.
 - No default privileges. The migration that creates a table grants `presence_app` exactly what it needs on that table. Tables created by Django itself (`django_migrations`, `django_content_type`) are not granted; a later task that needs them grants them in a migration.
 - Read/reporting roles: placeholder only. A future reporting role gets its own policies and is never given BYPASSRLS.
-- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run.
+- `roles.sh` is idempotent and runs on every `make services-up`, so a password change in `.env` is applied on the next run. In production, run it with `-e PRESENCE_PRODUCTION=1` (any non-`0`/non-empty value fails safe to production, PR #25) to revoke `CREATEDB` and `CONNECT ON DATABASE postgres` from `presence_migrator`.
 
 ## Tenant context
 
-- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id`, so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value outside a transaction.
+- On every request start (`request_started`), each open connection runs `RESET presence.tenant_id` (closing the connection if reset fails, PR #25), so a stray session-level `SET` cannot outlive its request. `tenant_context` also refuses to start when it finds a session-level value (both at top level and when nested, PR #25).
 - `tenant_context(tenant_id)` opens a transaction (a savepoint when nested) and runs `set_config('presence.tenant_id', <uuid>, true)`. The setting is transaction-scoped, so it ends with the transaction and a pooled or reused connection cannot carry it into the next request (ADR-0033 §5). Nested use restores the outer tenant.
 - Every policy is `tenant_id = NULLIF(current_setting('presence.tenant_id', true), '')::uuid` in both USING and WITH CHECK. With no context the comparison is NULL: reads return no rows, updates and deletes match none, and inserts fail the policy check.
 - A successful context reads the prior setting, sets the tenant and restores the prior value (three statements plus transaction handling). This works with Django's persistent connections and with a transaction-mode pooler; a session-mode-only design is not needed.
@@ -2031,7 +2031,12 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.harness_status` | registry sync after `migrate` (R0-007, PR #24), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.controller_status` | registry sync after `migrate` (R0-007, PR #24), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
 | `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
+| `file.uploaded` | file ingestion `submit()` (R0-008, PR #24); tenant event | success |
+| `file.state` | file ingestion pipeline state transitions (R0-008); tenant event, `detail` records transition and rejection reason | success, denied, failure |
+| `devctl.step_up` | operator console step-up verification (R0-011/E-093, PR #21); platform event | success, denied |
 | `devctl.run_submitted` | development controller (R0-011), actor from `started_by`; platform event; refused submissions are not recorded | success |
 | `devctl.run_approved` | `manage.py devctl approve` by the owner at a terminal (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
 | `devctl.cancel_requested` | development controller (R0-011); platform event | success |
@@ -2996,11 +3001,11 @@ Code: `apps/core/presence_core/ai/gateway.py`. Registries and routing data: [reg
 - `Gateway.call(profile, operation, inputs, ctx, ...)` rechecks every hard filter before it calls an adapter: profile status, credential class, locality, tenant provider policy (`allowed_providers`) and capability. Any failure raises `ResolutionDenied` with the reasons; nothing is called (fails closed, E-006).
 - Trust boundary (fixed after the independent review, 2026-12-01):
   - `RunContext.started_by` is a label for logs and audit; it authorizes nothing.
-  - An `OPERATOR_SUBSCRIPTION` profile needs `ctx.approval_id` and `ctx.task_id` naming a recorded, unexpired `RunApproval` row for that task (`registry.approval_recorded`). The runtime role may only read that table, so runtime code cannot create an approval. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then.
-  - A run with a `tenant_id` must pass the tenant's provider policy; without one it fails closed with `provider_policy_missing`. Only a platform run (no tenant) may omit the policy.
+  - An `OPERATOR_SUBSCRIPTION` profile needs `ctx.approval_id` and `ctx.task_id` naming a recorded, unexpired `RunApproval` row for that task, matching `execution_profile_id`, and unbound to any devctl run (`run_id__isnull=True`, `registry.approval_recorded(ctx, profile_id)`, PR #24). The runtime role may only read that table, so runtime code cannot create an approval. Nothing writes it until the R1 operator console exists, so subscription profiles do not resolve outside tests until then.
+  - A run with a `tenant_id` must pass the tenant's provider policy as a collection of provider names (bare `str`/`bytes` values are denied in PR #24); without one it fails closed with `provider_policy_missing`. Only a platform run (no tenant) may omit the policy. Cross-tenant `correlation()` mismatches fail closed (PR #24).
   - Callers may narrow the allowed statuses but never widen them past `QUALIFIED`, `CANARY` and `ACTIVE` plus `CANDIDATE` for benchmarks; `RETIRED` and `REJECTED` are never callable.
 - `resolve(registry, task_class, ctx, ...)` picks the first profile in the task class's route that passes the same filters. An unmapped task class fails closed. Only `QUALIFIED`, `CANARY` and `ACTIVE` profiles route.
-- Routing modes are declared in `RoutingMode`. The default is `CLOUD_ONLY`. `LOCAL_FIRST` and `LOCAL_ONLY` raise `local_inference_unavailable` while the inference host is off (E-062); the run pauses with that reason.
+- Routing modes are declared in `RoutingMode` (invalid values fail closed in PR #24). The default is `CLOUD_ONLY`. `LOCAL_FIRST` and `LOCAL_ONLY` raise `local_inference_unavailable` while the inference host is off (E-062); the run pauses with that reason.
 - Adapters plug in by configuration: `PRESENCE_AI_ADAPTERS` in settings maps a key to a class in `presence_core/ai/adapters/`; `ExecutionProfile.adapter` names the key. Only the deterministic fake adapter exists. No real adapter yet: the first is Anthropic (ADR-0033), after the R0-008 secrets broker.
 - Import boundary: ruff rule TID251 bans vendor AI SDK imports (`anthropic`, `openai`, `google.genai`, ...) everywhere except `presence_core/ai/adapters/`. `make lint` enforces it.
 - Output carries the `GENERATED` trust label and never authorizes anything.
