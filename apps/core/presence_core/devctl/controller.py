@@ -153,6 +153,12 @@ def submit(
     limits: Limits | None = None,
 ) -> DevelopmentRun:
     """Pin a task contract at the current base commit and queue it as PLANNED."""
+    from presence_core.devctl import lanes
+
+    try:
+        allowed_paths = lanes.validate_allowed_paths(allowed_paths) if allowed_paths else []
+    except ValueError:
+        raise Refused("invalid_allowed_paths") from None
     if not allowed_paths:
         raise Refused("no_allowed_paths")  # the deterministic review checks every changed file against these
     graph = read_task_graph(config.repo, base_ref)
@@ -413,10 +419,10 @@ class Controller:
             )
             if not updated:
                 raise StaleRun(str(run.id))
+            if old in LEASED_STATES and new not in LEASED_STATES:  # else the lease may be another controller's
+                self._release(run)
             run.refresh_from_db()
             _audit(run, "devctl.transition", "success", "service:devctl", {"from": old, "to": new, "reason": reason})
-        if new not in LEASED_STATES:
-            self._release(run)
 
     def _plan(self, run: DevelopmentRun) -> None:
         graph = read_task_graph(self.config.repo, run.base_ref)
@@ -450,20 +456,32 @@ class Controller:
         if not approved:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="awaiting_operator_approval")
             return
+        from presence_core.devctl import lanes
+
         try:
-            self.acquire_lease(run)
-        except IntegrityError:
-            DevelopmentRun.objects.filter(id=run.id).update(state_reason="lease_held")
-            return
-        try:
-            self._move(run, State.LEASED, approval_id=approval_id)
-        except StaleRun:
-            self._release(run)
-            raise
+            with transaction.atomic():  # lease and state together: losing the state race also undoes the lease
+                try:
+                    self.acquire_lease(run)
+                except IntegrityError:
+                    raise lanes.LaneConflict("lease_held") from None
+                self._move(run, State.LEASED, approval_id=approval_id)
+        except lanes.LaneConflict as conflict:  # stays READY and retries
+            DevelopmentRun.objects.filter(id=run.id, state=State.READY, version=run.version).update(
+                state_reason=conflict.reason
+            )
+        except lanes.StaleMigrationBase as stale:
+            self._move(run, State.BLOCKED, stale.reason)  # re-submit to pin the base that has the migration
 
     def acquire_lease(self, run: DevelopmentRun) -> TaskLease:
-        """The partial unique index admits one unreleased lease per task; a second attempt raises."""
+        """The partial unique index admits one unreleased lease per task; a second attempt raises.
+
+        Raises LaneConflict while another task's run holds an overlapping path or migration lane (E-028, E-029), and
+        StaleMigrationBase if a migration merged after this run was pinned.
+        """
+        from presence_core.devctl import lanes
+
         with transaction.atomic():
+            lanes.check_and_lock_lanes(run, repo=self.config.repo)
             return TaskLease.objects.create(
                 task_id=run.task_id,
                 run=run,
@@ -691,6 +709,17 @@ class Controller:
         findings = []
         if not files:
             findings.append("empty_change")
+        from presence_core.devctl import lanes
+
+        try:
+            undeclared = lanes.undeclared_migration_files(
+                files, run.allowed_paths, repo=self.config.repo, commit=run.start_commit
+            )
+        except lanes.LaneConflict:
+            findings.append("undeclared_migration_discovery_failed")
+        else:
+            if undeclared:  # the run never claimed the migration lane, so nothing serialized it (E-029)
+                findings.append("undeclared_migration:" + ",".join(undeclared[:20]))
         outside = [f for f in files if not git.matches(f, run.allowed_paths)]
         if outside:
             findings.append("outside_allowed_paths:" + ",".join(outside[:20]))
