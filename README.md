@@ -4,7 +4,7 @@ Presence OS is a private, multi-tenant system that one operator uses to manage t
 
 > **Presence OS engineering source of truth**
 >
-> Current as of **2026-11-14** (Asia/Karachi project context). First baseline: 2026-08-10.
+> Current as of **2026-12-22** (Asia/Karachi project context). First baseline: 2026-08-10.
 > Presence OS is run by one operator for their own companies and managed clients. It is not sold as a product ([ADR-0030](docs/adrs/ADR-0030-operator-run-agency-deployment.md)).
 > Vendor capabilities, model names, prices, quotas, provider terms, laws and platform policies are time-sensitive and MUST be rechecked before implementation or purchase.
 
@@ -33,7 +33,13 @@ An **engineering specification and implementation-control repository**. It conta
 
 ## Project status
 
-Specification complete for R0 and R1; R2 and R3 task contracts written (revision 1). R0-001 (repository and toolchain) built on 2026-11-25: Django and Next.js skeletons with pinned toolchain and gate commands. Set up a machine with [`docs/runbooks/developer-bootstrap.md`](docs/runbooks/developer-bootstrap.md). The live status is in [`docs/handoff/STATUS.md`](docs/handoff/STATUS.md).
+As of 2026-12-22, the project is in R0 (Engineering Foundation). Specifications are complete for R0 and R1; R2 and R3 task contracts are written (revision 1).
+
+- **Merged on `main`:** R0-001 to R0-009 and R0-011.
+- **In review or preparation** — PRs #13–#19 include R0-012 (#14) and this pre-audit (#19).
+- **Not done:** R0-010, the [exit audit](specs/R0/R0-010-exit-audit.md). It requires the PR merges, owner decisions, hardware and live drills, independent verification and a signed exit report. **R1 is blocked until then.** What is ready and what is missing: [R0-010 pre-audit, 2026-12-22](evidence/R0/R0-010/pre-audit-2026-12-22.md).
+
+Set up a machine with [`docs/runbooks/developer-bootstrap.md`](docs/runbooks/developer-bootstrap.md). Check the date on the latest handoff in [`docs/handoff/STATUS.md`](docs/handoff/STATUS.md).
 
 ## Repository layout
 
