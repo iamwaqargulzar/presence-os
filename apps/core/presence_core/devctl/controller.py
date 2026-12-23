@@ -418,7 +418,7 @@ class Controller:
             return state
         if run.cancel_requested:
             self.cancel_run(run_id)
-            return State.CANCELLED
+            return DevelopmentRun.objects.get(id=run_id).state
         handler: dict[State, Callable[[DevelopmentRun], None]] = {
             State.PLANNED: self._plan,
             State.READY: self._lease,
@@ -446,6 +446,8 @@ class Controller:
                 self._cleanup(run)
                 return run.state
             state = self.step(run_id)
+            if state == State.ORPHANED or (run.cancel_requested and state == run.state):
+                return state  # teardown needs a later retry, even when this state cannot transition to ORPHANED
             if state == last and state in (State.PLANNED, State.READY):
                 return state  # waiting for a dependency, an approval or the lease
             last = state
@@ -568,9 +570,25 @@ class Controller:
         )
 
     def launch_worker(self, run: DevelopmentRun) -> None:
+        # Requeue and leasing replace state_reason. Keep sandbox-only failures in result as well.
+        reason = run.state_reason or ""
+        if (
+            run.process_group_id is not None
+            or run.result.get("teardown_pending")
+            or any(marker in reason for marker in ("teardown_failed", "tree_survived", "teardown_pending"))
+        ):
+            # A local process scan cannot confirm teardown on a different host.
+            local = not run.worker_host or run.worker_host == self.host
+            sandbox_stopped = local and self._stop_sandbox(run)
+            proc_stopped = local and kill_run_processes(str(run.id), run.process_group_id)
+            if not (sandbox_stopped and proc_stopped):
+                self._move(run, State.ORPHANED, "teardown_pending", result=run.result | {"teardown_pending": True})
+                return
+            run.process_group_id = None
+            run.result.pop("teardown_pending", None)
         # Checked again here, not only at READY: an approval can expire while the run waits (E-061).
         if not self._approval(run)[0]:
-            self._move(run, State.BLOCKED, "awaiting_operator_approval")
+            self._move(run, State.BLOCKED, "awaiting_operator_approval", process_group_id=None, result=run.result)
             return
         # Never start or resume a session in a workspace whose changes could steer the harness or the gates: the
         # harness would read them (CLAUDE.md, .claude/, .mcp.json) before the controller verifies anything.
@@ -581,13 +599,16 @@ class Controller:
                 State.WORKER_FAILED,
                 "resume_refused:protected_path_modified",
                 result={"protected_touched": touched},
+                process_group_id=None,
             )
             return
         harness = run.pins["harness"]
         adapter = ADAPTERS[harness](self.config.harness_commands[harness])
         spec = self._spec(run)
         if problem := self.verify_sandbox(run, spec):
-            self._move(run, State.BLOCKED, f"sandbox_unverified:{problem}"[:200])
+            self._move(
+                run, State.BLOCKED, f"sandbox_unverified:{problem}"[:200], process_group_id=None, result=run.result
+            )
             return
         try:
             if run.worker_session_id:
@@ -599,15 +620,23 @@ class Controller:
             tree_stopped = adapter.stop_tree() if adapter.run is not None else True
             self._event(run, [(EventType.WORKER_FAILED, "parent", {"handshake": list(e.mismatches)})])
             if not (sandbox_stopped and tree_stopped):
-                self._move(run, State.ORPHANED, f"handshake:{e};tree_survived"[:200], process_group_id=None)
+                self._move(
+                    run,
+                    State.ORPHANED,
+                    f"handshake:{str(e)[:160]};tree_survived",
+                    process_group_id=adapter.pgid if adapter.run is not None else run.process_group_id,
+                    worker_host=self.host,
+                    result=run.result | {"teardown_pending": True},
+                )
             else:
-                self._move(run, State.WORKER_FAILED, f"handshake:{e}"[:200], process_group_id=None)
+                self._move(run, State.WORKER_FAILED, f"handshake:{e}"[:200], process_group_id=None, result=run.result)
             return
         self.workers[run.id] = adapter
         self._move(
             run,
             State.WORKER_RUNNING,
             worker_session_id=session,
+            result=run.result,
             process_group_id=adapter.pgid,
             worker_host=self.host,
             worker_started_at=timezone.now(),
@@ -741,7 +770,8 @@ class Controller:
         children = [u for actor, u in adapter._require().usage.items() if actor != "parent"]
         checks = {
             "model_calls": prior["model_calls"] + sum(u.model_calls for u in usage) > limits.model_calls,
-            "tokens": prior["tokens"] + sum(u.input_tokens + u.output_tokens for u in usage) > limits.tokens,
+            "tokens": prior["tokens"] + sum((u.input_tokens or 0) + (u.output_tokens or 0) for u in usage)
+            > limits.tokens,
             "children": len(children) > limits.children,
             "child_depth": any(u.depth > limits.child_depth for u in children),
             "retries": prior["retries"] + sum(u.retries for u in usage) > limits.retries,
@@ -755,10 +785,16 @@ class Controller:
         sandbox_stopped = self._stop_sandbox(run)
         stopped = adapter.stop_tree() and sandbox_stopped
         self.workers.pop(run.id, None)
-        self._event(run, list((e.type, e.actor, dict(e.data)) for e in adapter.stream_events()))
-        if new == State.VERIFYING and (over := self._over_limit(run, adapter, Limits(**run.limits))):
-            # Usage reported in the worker's last messages counts too: a limit hit is never a success.
-            new, reason = (State.TIMED_OUT if over == "wall_seconds" else State.BUDGET_EXHAUSTED), f"limit:{over}"
+        self._event(run, list((e.type, e.actor, dict(e.data)) for e in adapter.drain_final_events()))
+        status = adapter.get_state()
+        over = self._over_limit(run, adapter, Limits(**run.limits))
+        if new == State.VERIFYING:
+            if over:
+                new, reason = (State.TIMED_OUT if over == "wall_seconds" else State.BUDGET_EXHAUSTED), f"limit:{over}"
+            elif status == WorkerStatus.LIMIT_REACHED:
+                new, reason = State.BUDGET_EXHAUSTED, adapter._require().reason
+            elif status != WorkerStatus.FINISHED:
+                new, reason = State.WORKER_FAILED, adapter._require().reason or "failed"
         usage, measures = adapter.get_usage(), adapter.get_measures()
         wall = (timezone.now() - run.worker_started_at).total_seconds() if run.worker_started_at else None
         with transaction.atomic():
@@ -777,11 +813,12 @@ class Controller:
                 )
         if not stopped:
             logger.error("stop_tree_incomplete", extra={"fields": {"run": str(run.id)}})
-            reason = f"{reason};tree_survived"
-            # Never advance to VERIFYING while processes or containers may still mutate workspace (review B6).
-            if new == State.VERIFYING:
-                new = State.ORPHANED
-        self._move(run, new, reason[:200], process_group_id=None)
+            reason = f"{reason[:180]};tree_survived"
+            new = State.ORPHANED
+            run.result["teardown_pending"] = True
+        self._move(
+            run, new, reason[:200], process_group_id=None if stopped else run.process_group_id, result=run.result
+        )
 
     def _stop_sandbox(self, run: DevelopmentRun) -> bool:
         """Stop the run's container. Killing the worker's `docker run` client does not stop the container."""
@@ -934,11 +971,16 @@ class Controller:
             return State.ORPHANED
         sandbox_stopped = self._stop_sandbox(run)
         stopped = kill_run_processes(str(run.id), run.process_group_id) and sandbox_stopped
+        if stopped:
+            run.result.pop("teardown_pending", None)
+        else:
+            run.result["teardown_pending"] = True
         self._move(
             run,
             State.ORPHANED,
             "controller_lost" if stopped else "controller_lost;tree_survived",
-            process_group_id=None,
+            process_group_id=None if stopped else run.process_group_id,
+            result=run.result,
         )
         if stopped:
             run.refresh_from_db()
@@ -950,13 +992,38 @@ class Controller:
         run = DevelopmentRun.objects.get(id=run_id)
         if not TRANSITIONS[State(run.state)]:
             return
-        self._stop_sandbox(run)
-        adapter = self.workers.pop(run.id, None)
+        sandbox_stopped = self._stop_sandbox(run)
+        adapter = self.workers.get(run.id)
         if adapter is not None:
-            adapter.stop_tree()
-        elif run.process_group_id and run.worker_host == self.host:
-            kill_run_processes(str(run.id), run.process_group_id)
-        self._move(run, State.CANCELLED, "cancel_requested", process_group_id=None)
+            proc_stopped = adapter.stop_tree()
+        elif (
+            (run.process_group_id is not None or run.result.get("teardown_pending"))
+            and run.worker_host
+            and run.worker_host != self.host
+        ):
+            proc_stopped = False
+        else:
+            proc_stopped = kill_run_processes(str(run.id), run.process_group_id)
+        if not (sandbox_stopped and proc_stopped):
+            reason = "cancel_teardown_failed"
+            if run.state_reason == reason and State.ORPHANED not in TRANSITIONS[State(run.state)]:
+                return  # already recorded this failure, with no change to audit
+            pending = run.result | {"teardown_pending": True}
+            if State.ORPHANED in TRANSITIONS[State(run.state)]:
+                self._move(run, State.ORPHANED, reason, result=pending)
+            else:
+                # Already orphaned, or outside the worker lifecycle. No self-transition is legal.
+                with transaction.atomic():
+                    updated = DevelopmentRun.objects.filter(id=run.id, version=run.version).update(
+                        state_reason=reason, result=pending, version=F("version") + 1, updated_at=timezone.now()
+                    )
+                    if not updated:
+                        raise StaleRun(str(run.id))
+                    _audit(run, "devctl.cancel", "failure", "service:devctl", {"reason": reason})
+            return
+        self.workers.pop(run.id, None)
+        run.result.pop("teardown_pending", None)
+        self._move(run, State.CANCELLED, "cancel_requested", process_group_id=None, result=run.result)
         self._cleanup(run)
 
     def aggregate_usage(self, run_id: uuid.UUID) -> dict[str, list[dict[str, Any]]]:

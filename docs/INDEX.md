@@ -1,6 +1,6 @@
 # Documentation Index
 
-Generated 2026-12-22 by `tools/build_docs.py`. Files under `archive` are not current.
+Generated 2026-12-23 by `tools/build_docs.py`. Files under `archive` are not current.
 
 ## ASSUMPTIONS_AND_OPEN_QUESTIONS.md
 - [`docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md`](../docs/ASSUMPTIONS_AND_OPEN_QUESTIONS.md) — Assumptions and Open Questions
@@ -163,6 +163,7 @@ Generated 2026-12-22 by `tools/build_docs.py`. Files under `archive` are not cur
 - [`docs/handoff/log/2026-12-02-r0-overnight-coordination.md`](../docs/handoff/log/2026-12-02-r0-overnight-coordination.md) — Session Handoff — 2026-12-02 — R0 overnight coordination
 - [`docs/handoff/log/2026-12-08-r0-012-partial.md`](../docs/handoff/log/2026-12-08-r0-012-partial.md) — Session Handoff — 2026-12-08 — R0-012 partial (usage limit)
 - [`docs/handoff/log/2026-12-22-r0-012-complete.md`](../docs/handoff/log/2026-12-22-r0-012-complete.md) — Session Handoff — 2026-12-22 — R0-012 sandbox & supply-chain implementation ready for draft PR
+- [`docs/handoff/log/2026-12-23-process-control-repairs.md`](../docs/handoff/log/2026-12-23-process-control-repairs.md) — Session handoff — 2026-12-23 — Process control repairs
 
 ## infrastructure
 - [`docs/infrastructure/backup-disaster-recovery.md`](../docs/infrastructure/backup-disaster-recovery.md) — Backup, Disaster Recovery, RPO/RTO

@@ -54,7 +54,7 @@ _SENSITIVE_KEY = re.compile(
 # Values that look like credentials or personal data, wherever they appear in text.
 _SENSITIVE_TEXT = re.compile(
     r"(?i:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"  # Authorization header values
-    r"|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"  # JWT
+    r"|(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"  # JWT
     r"|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"  # provider API keys (sk-..., sk-ant-...)
     r"|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"  # GitHub tokens
     r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack tokens
@@ -71,18 +71,32 @@ _SENSITIVE_TEXT = re.compile(
 )
 
 
+def _redact_str(value: str) -> tuple[str, int]:
+    return _SENSITIVE_TEXT.subn(REDACTED, value)
+
+
 def redact(value: Any) -> tuple[Any, int]:
     """Return a copy of `value` (str, dict, list, tuple or scalar) with secrets replaced, and the hit count."""
     if isinstance(value, str):
-        return _SENSITIVE_TEXT.subn(REDACTED, value)
+        return _redact_str(value)
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
+        suffixes: dict[str, int] = {}
         hits = 0
         for key, item in value.items():
-            if isinstance(key, str) and _SENSITIVE_KEY.search(key) and item not in (None, ""):
-                out[key], hits = REDACTED, hits + 1
+            text = key.decode("utf-8", "replace") if isinstance(key, bytes) else str(key)
+            clean_key, n = _redact_str(text)
+            hits += n
+            if clean_key in out:
+                base = clean_key
+                suffix = suffixes.get(base, 2)
+                while (clean_key := f"{base}#{suffix}") in out:
+                    suffix += 1
+                suffixes[base] = suffix + 1
+            if _SENSITIVE_KEY.search(text) and item not in (None, ""):
+                out[clean_key], hits = REDACTED, hits + 1
             else:
-                out[str(key)], n = redact(item)
+                out[clean_key], n = redact(item)
                 hits += n
         return out, hits
     if isinstance(value, list | tuple):

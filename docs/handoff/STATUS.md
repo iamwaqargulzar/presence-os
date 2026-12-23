@@ -1,12 +1,14 @@
 # Project Status
 
-Last updated: 2026-12-22. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
+Last updated: 2026-12-23. Overwrite this file at every handoff; keep it short. Protocol: [README.md](README.md).
 
 ## Phase
 R0 Engineering Foundation. R0-001 to R0-009 and R0-011 are merged into `main` (PRs #2 to #10). A prerequisite Django `6.1.4` security patch is open in PR #13 (`security/django-6-1-4`). R0-012 code, host scripts, tests, ADRs 0041–0044, independent cross-model reviews, and evidence reports are complete on `feat/R0-012-dev-sandbox-supply-chain` (draft PR open). R0-010 is not started.
 
 ## Current task
 R0-012 [autonomous development sandbox and supply-chain controls](../../specs/R0/R0-012-autonomous-dev-sandbox-supply-chain.md), revision 3 (ADR-0030 amendments control). All 7 CI stages pass locally and two independent cross-model reviews (Codex `gpt-6.3-astra` high + Claude Code `claude-opus-5-6` high) plus post-repair re-reviews are recorded in [evidence/R0/R0-012/independent-review.md](../../evidence/R0/R0-012/independent-review.md) and [evidence/R0/R0-012/report.md](../../evidence/R0/R0-012/report.md).
+
+PR #14 also includes [R0-011 `devctl/adapters.py` independent adversarial audit](../../evidence/R0/R0-011/adapters-independent-review.md) (Codex `gpt-6.3-astra`) and [process-control repairs](../../evidence/R0/R0-011/adapter-repairs_2026-12-23.json) (re-reviewed by Claude Opus 5.6); all 7 local CI stages (`python3 tools/ci_run.py`, 108 core + 9 temporal tests) pass on the repaired branch.
 
 Host and network artifacts (`infra/devsandbox/`) are written and offline-tested only; the operator applies them on Worker VM (`VM 140`) from [dev-sandbox.md](../runbooks/dev-sandbox.md).
 
@@ -37,4 +39,4 @@ None for code/CI. R0-012 DoD live drills require Worker VM (`VM 140`) with Docke
 - **`uv audit`:** still behind `--preview-features audit-command`.
 
 ## Latest handoff
-[log/2026-12-22-r0-012-complete.md](log/2026-12-22-r0-012-complete.md)
+[log/2026-12-23-process-control-repairs.md](log/2026-12-23-process-control-repairs.md)

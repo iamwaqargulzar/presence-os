@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-23 — R0-011 process control on PR #14
+
+- Fixed worker teardown and cancellation retries, final event delivery, usage grades and redaction. Added subprocess and timing regressions.
+
 ## 2026-12-22 — R0-012 autonomous development sandbox and supply-chain controls
 
 - Versioned sandbox profile (`infra/devsandbox/profiles/dev-worker.v1.json`), gate policies (`r0-default.v1.json`, `r0-default.v2.json`), and contract schemas (`sandbox-profile`, `gate-policy`, `run-provenance`); `development-run.schema.json` references provenance and pinned profile/policy revisions.

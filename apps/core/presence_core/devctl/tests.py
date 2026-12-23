@@ -14,8 +14,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -29,8 +31,8 @@ from jsonschema import Draft202012Validator, FormatChecker
 
 from presence_core.ai.gateway import CredentialClass
 from presence_core.ai.models import ExecutionProfile, Harness, RunApproval
+from presence_core.devctl import adapters, fake_harness, git, sandbox
 from presence_core.devctl import controller as dc
-from presence_core.devctl import fake_harness, git, sandbox
 from presence_core.devctl.adapters import (
     ADAPTERS,
     RUN_MARKER,
@@ -49,6 +51,7 @@ from presence_core.devctl.contracts import (
     State,
     WorkerStatus,
     check_transition,
+    handshake_mismatches,
 )
 from presence_core.devctl.models import DevelopmentEvent, DevelopmentRun, TaskLease, UsageRecord
 from presence_core.devctl.taskgraph import depends_on, read_task_graph
@@ -317,6 +320,7 @@ class WorkerConformanceTests(FixtureMixin):
             events_link.unlink(missing_ok=True)
         # Under sudo run-sandbox, killpg raises PermissionError; kill_run_processes must not crash (review N3).
         proc = MagicMock()
+        proc.pid, proc.returncode = 999999, None
         proc.poll.return_value = 0
         with (
             patch("presence_core.devctl.adapters.os.killpg", side_effect=PermissionError("root sudo")),
@@ -374,6 +378,745 @@ class WorkerConformanceTests(FixtureMixin):
     def test_prime_argv_disables_self_refinement(self) -> None:
         _, spec = self.adapter("prime", "success")
         self.assertIn("--no-self-refine", PrimeWorkerAdapter(["prime-agent"]).argv(spec, "s", resume=False))
+
+
+class ProcessControlTests(SimpleTestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.spec = RunSpec(
+            run_id=str(uuid.uuid4()),
+            task_contract="test",
+            workspace=self.root,
+            session_dir=self.root / "session",
+            harness_version="1",
+            provider_model_id="fixture",
+            reasoning={},
+            credential_class=CredentialClass.API,
+        )
+        self.ready = {
+            "type": "ready",
+            "version": "1",
+            "model": "fixture",
+            "cwd": str(self.root),
+            "session_dir": str(self.spec.session_dir),
+            "session_id": "s",
+            "children": [],
+        }
+
+    def worker(self, claude: bool = False) -> adapters.ProcessWorkerAdapter:
+        worker = adapters.ClaudeCodeWorkerAdapter([]) if claude else PrimeWorkerAdapter([])
+        worker.run = adapters._Run(self.spec, mock.Mock(), "s", status=WorkerStatus.RUNNING)
+        return worker
+
+    def child(self, code: str) -> PrimeWorkerAdapter:
+        worker = PrimeWorkerAdapter([sys.executable, "-c", "import os, sys, time\n" + code])
+        self.addCleanup(worker.terminate)
+        return worker
+
+    def test_scan_binary_stat_and_exclude_zombies(self) -> None:
+        entry = self.root / "999999"
+        entry.mkdir()
+        (entry / "environ").write_bytes(f"{RUN_MARKER}=fixture\0".encode())
+        with mock.patch.object(Path, "iterdir", return_value=[entry]):
+            for state in (b"S", b"Z"):
+                (entry / "stat").write_bytes(b"999999 (x)\xff\n) " + state + b" 2 834")
+                self.assertEqual(_run_pids("fixture", None), [999999] if state == b"S" else [])
+                self.assertEqual(marked_runs(), {"fixture"} if state == b"S" else set())
+
+    def test_recovery_never_signals_unverified_or_reserved_groups(self) -> None:
+        with (
+            mock.patch.object(adapters, "_run_pids", return_value=[]) as scan,
+            mock.patch.object(os, "killpg") as group,
+            mock.patch.object(os, "kill") as single,
+            mock.patch.object(os, "getpgid", return_value=222) as getpgid,
+        ):
+            for pgid in (-1, 0, 1, os.getpgrp()):
+                getpgid.return_value = pgid
+                scan.side_effect = [[777], []]
+                self.assertTrue(kill_run_processes("fixture", pgid))
+                single.assert_called_once_with(777, signal.SIGTERM)
+                single.reset_mock()
+                group.assert_not_called()
+            getpgid.return_value = 222
+            scan.side_effect = None
+            self.assertTrue(kill_run_processes("fixture", 999999))
+            single.assert_not_called()
+            scan.side_effect = [[777], []]  # a marked escapee in a different group
+            self.assertTrue(kill_run_processes("fixture", 999999))
+            single.assert_called_once_with(777, signal.SIGTERM)
+            group.assert_not_called()
+            scan.side_effect = [[777], []]
+            self.assertTrue(kill_run_processes("fixture", 222))
+            group.assert_called_once_with(222, signal.SIGTERM)
+
+    def test_stop_tree_kills_unmarked_child_after_leader_exits(self) -> None:
+        pidfile = self.root / "child.pid"
+        child = (
+            "import os, signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "with open('child.pid', 'w') as f: f.write(str(os.getpid()))\n"
+            f"print({json.dumps(self.ready)!r}, flush=True)\n"
+            "time.sleep(15)"
+        )
+        worker = self.child(
+            f"if os.fork(): os._exit(0)\nos.execl('/usr/bin/env', 'env', '-i', sys.executable, '-c', {child!r})"
+        )
+        worker.resume(self.spec, "s")
+        run = worker._require()
+        pid = int(pidfile.read_text())
+        try:
+            deadline = time.monotonic() + 3
+            while alive(run.proc.pid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(alive(run.proc.pid))
+            self.assertTrue(alive(pid))
+            self.assertEqual(os.getpgid(pid), run.proc.pid)
+            self.assertNotIn(pid, _run_pids(self.spec.run_id, None))
+            list(worker.stream_events(wait=0.05))
+            self.assertIsNone(run.proc.returncode)
+            with mock.patch.object(os, "killpg", wraps=os.killpg) as group:
+                self.assertTrue(worker.stop_tree(grace=0.3))
+                self.assertEqual(
+                    group.call_args_list,
+                    [mock.call(run.proc.pid, signal.SIGTERM), mock.call(run.proc.pid, signal.SIGKILL)],
+                )
+            self.assertFalse(alive(pid))
+            self.assertEqual(run.proc.returncode, 0)
+        finally:
+            if alive(pid) and os.getpgid(pid) == run.proc.pid:
+                os.kill(pid, signal.SIGKILL)
+
+    def test_stop_tree_collects_final_usage_from_term_handler(self) -> None:
+        worker = self.child(
+            "import signal\n"
+            "def finish(*args):\n"
+            """    print('{"type":"message_end","usage":{"output":7}}', flush=True)\n"""
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, finish)\n"
+            f"print({json.dumps(self.ready)!r}, flush=True)\n"
+            "time.sleep(10)"
+        )
+        worker.resume(self.spec, "s")
+        self.assertTrue(worker.stop_tree())
+        list(worker.drain_final_events())
+        self.assertEqual(worker.get_usage()["parent"].output_tokens.value, 7)
+        self.assertEqual(worker._require().reader_error, "")
+
+    def test_full_queue_at_eof_preserves_all_messages(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        size = adapters.MAX_QUEUE_ITEMS
+        run.proc.stdout = io.BytesIO(b'{"type":"turn_end"}\n' * (size - 1) + b'{"type":"agent_end"}\n')
+        raw = io.StringIO()
+        reader = threading.Thread(target=worker._read, args=(run, raw), daemon=True)
+        self.addCleanup(run.stop_event.set)
+        reader.start()
+        deadline = time.monotonic() + 3
+        while not raw.closed and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(raw.closed and run.lines.full())
+        reader.join(0.1)
+        self.assertTrue(reader.is_alive())  # EOF must wait for space
+        events = list(worker.stream_events(wait=1))
+        reader.join(1)
+        self.assertFalse(reader.is_alive())
+        events.extend(worker.drain_final_events())
+        self.assertEqual(
+            [event.type for event in events],
+            [EventType.TURN_FINISHED] * (size - 1) + [EventType.RUN_FINISHED, EventType.WORKER_IDLE],
+        )
+        self.assertEqual((run.status, run.reader_error), (WorkerStatus.FINISHED, ""))
+        self.assertTrue(run.lines.empty())
+
+    def test_unexpected_reader_failure_is_not_clean_eof(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        run.status = WorkerStatus.FINISHED
+        run.proc.stdout = io.BytesIO(b'{"type":"turn_end"}\n')
+        with mock.patch.object(adapters, "redact", side_effect=RuntimeError):
+            worker._read(run, io.StringIO())
+        self.assertEqual([e.type for e in worker.stream_events()], [EventType.WORKER_FAILED])
+        self.assertEqual(run.reason, "stream:unexpected_reader_error")
+
+    def test_claude_plain_content_and_nullable_usage(self) -> None:
+        worker = self.worker(True)
+        run = worker._require()
+        for content in ("hello", None):
+            self.assertEqual(worker.normalize({"type": "user", "message": {"content": content}}, run), [])
+        usage = {
+            "input_tokens": 0,
+            "output_tokens": 3,
+            "cache_read_input_tokens": None,
+            "cache_creation_input_tokens": None,
+        }
+        worker.normalize({"type": "assistant", "message": {"id": "a", "usage": usage}}, run)
+        worker.normalize({"type": "assistant", "message": {"id": "b", "usage": {"output_tokens": 4}}}, run)
+        self.assertEqual(run.status, WorkerStatus.RUNNING)
+        values = worker.get_usage()["parent"].to_json()
+        self.assertEqual(values["input_tokens"], {"value": 0, "grade": "B"})
+        self.assertEqual(values["output_tokens"], {"value": 7, "grade": "B"})
+        for key in ("provider_cache_read_tokens", "provider_cache_write_tokens"):
+            self.assertEqual(values[key], {"value": None, "grade": "X"})
+
+    def test_prime_limit_survives_error_and_missing_usage(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        worker.normalize({"type": "message_end", "usage": {"input": None}}, run)
+        usage = worker.get_usage()["parent"].to_json()
+        for key in ("input_tokens", "output_tokens", "provider_cache_read_tokens", "provider_cache_write_tokens"):
+            self.assertEqual(usage[key], {"value": None, "grade": "X"})
+        worker.normalize({"type": "limit", "reason": "quota"}, run)
+        self.assertEqual(worker.normalize({"type": "error"}, run), [])
+        self.assertEqual((run.status, run.reason), (WorkerStatus.LIMIT_REACHED, "limit:quota"))
+
+    def test_repeated_jwt_prefix_redaction_is_bounded(self) -> None:
+        text = "eyJ" * 30000
+        start = time.perf_counter()
+        self.assertEqual(redact(text), (text, 0))
+        self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertEqual(redact("eyJabcde.abcde.abcde"), ("[REDACTED]", 1))
+
+    def test_redaction_preserves_colliding_keys_and_checks_bytes(self) -> None:
+        clean, hits = redact(
+            {b"api_key": "hidden", "[REDACTED]#2": "kept", "sk-" + "a" * 32: "one", "sk-" + "b" * 32: "two"}
+        )
+        self.assertEqual(hits, 3)
+        self.assertEqual(
+            clean, {"api_key": "[REDACTED]", "[REDACTED]#2": "kept", "[REDACTED]": "one", "[REDACTED]#3": "two"}
+        )
+
+    def test_live_child_closing_stdout_does_not_block(self) -> None:
+        worker = self.child(f"print({json.dumps(self.ready)!r}, flush=True)\nos.close(1)\ntime.sleep(3)")
+        worker.resume(self.spec, "s")
+        run = worker._require()
+        self.assertIsNotNone(run.reader_thread)
+        if run.reader_thread:
+            run.reader_thread.join(1)
+        start = time.monotonic()
+        events = list(worker.stream_events(wait=0))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertIsNone(run.proc.poll())
+        self.assertEqual(events[-1].type, EventType.WORKER_FAILED)
+        self.assertEqual((run.status, run.reason), (WorkerStatus.FAILED, "eof_while_running"))
+
+    def test_blocked_and_broken_opening_clean_up_process_and_reader(self) -> None:
+        for broken in (False, True):
+            worker = self.child("time.sleep(5)")
+            with (
+                self.subTest(broken=broken),
+                mock.patch.object(adapters, "HANDSHAKE_SECONDS", 0.2),
+                mock.patch.object(worker, "_read", wraps=worker._read) as read,
+                mock.patch.object(os, "write", side_effect=BrokenPipeError) if broken else nullcontext(),
+                self.assertRaises(HandshakeError) as caught,
+            ):
+                worker.start(dataclasses.replace(self.spec, task_contract="x" * (2 * adapters.MAX_LINE_BYTES)))
+            self.assertEqual(str(caught.exception), "input_closed" if broken else "input_timeout")
+            run = worker._require()
+            self.assertTrue(read.call_args.args[1].closed)
+            self.assertIsNotNone(run.proc.poll())
+            self.assertTrue(run.proc.stdin and run.proc.stdin.closed)
+            self.assertTrue(run.proc.stdout and run.proc.stdout.closed)
+            self.assertTrue(run.reader_thread and not run.reader_thread.is_alive())
+
+    def test_failed_reader_start_and_opening_exception_reap_child(self) -> None:
+        for method in ("reader", "opening"):
+            worker = self.child("time.sleep(5)")
+            target = threading.Thread if method == "reader" else worker
+            with (
+                self.subTest(method=method),
+                mock.patch.object(target, "start" if method == "reader" else "opening", side_effect=RuntimeError),
+                self.assertRaises(RuntimeError),
+            ):
+                worker.start(self.spec)
+            run = worker._require()
+            self.assertIsNotNone(run.proc.poll())
+            self.assertTrue(run.proc.stdout and run.proc.stdout.closed)
+            self.assertTrue(run.proc.stdin and run.proc.stdin.closed)
+
+    def test_pre_handshake_flood_cannot_extend_deadline(self) -> None:
+        worker = self.child('while True: print(\'{"type":"noise"}\', flush=True)')
+        with (
+            mock.patch.object(adapters, "HANDSHAKE_SECONDS", 1.0),
+            mock.patch.object(worker, "observed", wraps=worker.observed) as observed,
+            self.assertRaises(HandshakeError) as failure,
+        ):
+            worker.start(self.spec)
+        self.assertTrue(observed.called)
+        self.assertIn("no_handshake", failure.exception.mismatches)
+        self.assertIsNotNone(worker._require().proc.poll())
+
+    def test_reader_handles_fragmented_utf8_redacts_keys_and_stops_with_open_writer(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        read_fd, write_fd = os.pipe()
+        canary = "Bearer " + "x" * 32
+        path = self.root / "events.jsonl"
+        run.proc.stdout = os.fdopen(read_fd, "rb")
+        raw = path.open("a", encoding="utf-8")
+        reader = threading.Thread(target=worker._read, args=(run, raw), daemon=True)
+        run.reader_thread = reader
+        with os.fdopen(write_fd, "wb", buffering=0) as writer:
+            reader.start()
+            record = json.dumps({"type": "turn_start", canary: "é"}, ensure_ascii=False).encode()
+            split = record.index(b"\xc3") + 1
+            writer.write(record[:split])
+            writer.write(record[split:] + b"\n{")
+            self.assertEqual(next(worker.stream_events(wait=1)).type, EventType.TURN_STARTED)
+            with mock.patch.object(adapters, "kill_run_processes", return_value=True):
+                self.assertTrue(worker.stop_tree())
+            self.assertFalse(reader.is_alive())
+            self.assertTrue(raw.closed and run.proc.stdout.closed)
+            self.assertEqual(run.reader_error, "incomplete_drain")
+            self.assertNotIn(canary, path.read_text())
+            self.assertIn("é", json.loads(path.read_text()).values())
+
+    def test_malformed_handshake_stops_real_child(self) -> None:
+        change: dict[str, Any]
+        for change in ({"children": None}, {"type": []}, {"cwd": "\0"}, {"version": []}):
+            with self.subTest(change=change):
+                worker = self.child(f"print({json.dumps(self.ready | change)!r},flush=True)\ntime.sleep(5)")
+                with self.assertRaises(HandshakeError):
+                    worker.resume(self.spec, "s")
+                self.assertEqual(worker.get_state(), WorkerStatus.FAILED)
+                self.assertIsNotNone(worker._require().proc.poll())
+
+    def test_final_drain_rejects_hidden_tail(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        run.status = WorkerStatus.FINISHED
+        for kind in ("turn_end", "turn_end", "error"):
+            run.lines.put_nowait({"type": kind})
+        with mock.patch.object(adapters, "MAX_DRAIN_BATCH", 2):
+            events = list(worker.drain_final_events())
+        self.assertEqual(events[-1].type, EventType.WORKER_FAILED)
+        self.assertEqual(run.status, WorkerStatus.FAILED)
+
+    def test_binary_reader_fails_closed(self) -> None:
+        cases = (
+            (b"\xff\n", "invalid_utf8"),
+            (b"x" * (adapters.MAX_LINE_BYTES + 1), "line_too_large"),
+            (b'{"x":' + b"[" * 64 + b"]" * 64 + b"}", "invalid_json"),
+            (b'{"cost":NaN}', "invalid_json"),
+            (b'{"cost":Infinity}', "invalid_json"),
+            (b'{"cost":-Infinity}', "invalid_json"),
+            (b"[]", "invalid_json"),
+            (b"{", "invalid_json"),
+        )
+        for data, reason in cases:
+            with self.subTest(reason=reason):
+                worker = self.worker()
+                run = worker._require()
+                run.proc.stdout = io.BytesIO(data)
+                raw = io.StringIO()
+                worker._read(run, raw)
+                self.assertTrue(raw.closed and run.proc.stdout.closed)
+                events = list(worker.stream_events())
+                self.assertEqual([e.type for e in events], [EventType.WORKER_FAILED])
+                self.assertEqual((run.status, run.reason), (WorkerStatus.FAILED, f"stream:{reason}"))
+
+    def test_raw_failures_and_resume_cap_are_terminal(self) -> None:
+        for failure in ("write", "flush", "cap", "redact"):
+            worker = self.worker()
+            run = worker._require()
+            run.proc.stdout = io.BytesIO(b'{"type":"agent_end"}\n')
+            raw = mock.Mock(wraps=io.StringIO())
+            raw.tell.return_value = adapters.MAX_RAW_BYTES if failure == "cap" else 0
+            if failure in ("write", "flush"):
+                getattr(raw, failure).side_effect = OSError
+            with (
+                self.subTest(failure=failure),
+                (
+                    mock.patch.object(adapters, "redact", side_effect=RecursionError)
+                    if failure == "redact"
+                    else nullcontext()
+                ),
+            ):
+                worker._read(run, raw)
+            raw.close.assert_called_once_with()
+            if failure == "cap":
+                raw.write.assert_not_called()
+            self.assertEqual([e.type for e in worker.stream_events()], [EventType.WORKER_FAILED])
+            self.assertEqual(run.status, WorkerStatus.FAILED)
+
+    def test_full_queue_stop_delivers_sentinel_and_joins(self) -> None:
+        worker = self.child(
+            f"print({json.dumps(self.ready)!r}, flush=True)\n" + 'while True: print(\'{"type":"turn_start"}\')'
+        )
+        worker.resume(self.spec, "s")
+        run = worker._require()
+        end = time.monotonic() + 2
+        while not run.lines.full() and time.monotonic() < end:
+            time.sleep(0.005)
+        self.assertEqual(run.lines.qsize(), adapters.MAX_QUEUE_ITEMS)
+        self.assertTrue(worker.stop_tree())
+        self.assertTrue(run.reader_thread and not run.reader_thread.is_alive())
+        events = list(worker.stream_events()) + list(worker.stream_events())
+        self.assertEqual(events[-1].type, EventType.WORKER_FAILED)
+        self.assertTrue(run.lines.empty())
+
+    def test_drain_caps_messages_events_and_elapsed_time(self) -> None:
+        worker = self.worker()
+        run = worker._require()
+        for _ in range(8):
+            run.lines.put_nowait({"type": "turn_start"})
+        with mock.patch.object(adapters, "MAX_DRAIN_BATCH", 3):
+            self.assertEqual(len(list(worker.stream_events())), 3)
+            self.assertEqual(run.lines.qsize(), 5)
+        with mock.patch.object(time, "monotonic", side_effect=[1, 1.01, 1.02, 1.06]):
+            self.assertEqual(len(list(worker.stream_events(wait=0.05))), 1)
+        self.assertEqual(run.lines.qsize(), 4)
+
+    def test_sticky_terminal_status_and_root_completion(self) -> None:
+        cases = (
+            (True, {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}, WorkerStatus.LIMIT_REACHED),
+            (True, {"type": "result", "subtype": "error_max_budget_usd"}, WorkerStatus.LIMIT_REACHED),
+            (False, {"type": "limit"}, WorkerStatus.LIMIT_REACHED),
+            (False, {"type": "error"}, WorkerStatus.FAILED),
+        )
+        for claude, msg, expected in cases:
+            with self.subTest(msg=msg):
+                worker = self.worker(claude)
+                run = worker._require()
+                worker.normalize(msg, run)
+                success = {"type": "result", "subtype": "success"} if claude else {"type": "agent_end"}
+                self.assertEqual(worker.normalize(success, run), [])
+                self.assertEqual(run.status, expected)
+                if msg.get("subtype") == "error_max_budget_usd":
+                    self.assertEqual(run.reason, "limit:error_max_budget_usd")
+                run.status = WorkerStatus.STOPPED
+                self.assertEqual(worker.normalize(success, run), [])
+                self.assertEqual(run.status, WorkerStatus.STOPPED)
+        worker = self.worker()
+        run = worker._require()
+        self.assertEqual(worker.normalize({"type": "agent_end", "child": "other"}, run), [])
+        self.assertEqual(run.status, WorkerStatus.RUNNING)
+
+    def assert_protocol_failure(self, claude: bool, msg: dict[str, Any], reason: str = "") -> None:
+        worker = self.worker(claude)
+        run = worker._require()
+        events = worker.normalize(msg, run)
+        self.assertEqual([e.type for e in events], [EventType.WORKER_FAILED])
+        self.assertEqual(run.status, WorkerStatus.FAILED)
+        self.assertTrue(run.reason.startswith("protocol_error:" + reason))
+
+    def test_invalid_accounting_and_depth(self) -> None:
+        value: object
+        for value in (-1, True, 10**12 + 1, "1", 1.5):
+            self.assert_protocol_failure(False, {"type": "message_end", "usage": {"input": value}}, "invalid_usage")
+            self.assert_protocol_failure(
+                True, {"type": "assistant", "message": {"id": "m", "usage": {"output_tokens": value}}}, "invalid_usage"
+            )
+        for value in (-1, True, "1", None, float("nan"), float("inf"), -float("inf")):
+            self.assert_protocol_failure(False, {"type": "message_end", "usage": {"cost": value}}, "invalid_cost")
+            self.assert_protocol_failure(
+                True, {"type": "result", "subtype": "success", "total_cost_usd": value}, "invalid_cost"
+            )
+        for value in (-1, True, 0, "1", 1.0, 101, None):
+            self.assert_protocol_failure(False, {"type": "child_start", "id": "c", "depth": value}, "invalid_depth")
+        worker = self.worker()
+        run = worker._require()
+        for depth in (3, 1):
+            worker.normalize({"type": "child_start", "id": "c", "depth": depth}, run)
+        self.assertEqual(run.status, WorkerStatus.FAILED)
+        self.assertEqual(run.usage["child:c"].depth, 3)
+
+    def test_actor_scoped_dedup_and_limits(self) -> None:
+        worker = self.worker(True)
+        run = worker._require()
+        for actor, mid in ((None, "a"), ("c", "a"), (None, "b"), (None, "a"), ("c", "a")):
+            worker.normalize(
+                {
+                    "type": "assistant",
+                    "parent_tool_use_id": actor,
+                    "message": {"id": mid, "usage": {"input_tokens": 1}},
+                },
+                run,
+            )
+        self.assertEqual(run.usage["parent"].input_tokens, 2)
+        self.assertEqual(run.usage["child:c"].input_tokens, 1)
+        with mock.patch.object(adapters, "MAX_MESSAGE_IDS", 2):
+            worker.normalize({"type": "assistant", "message": {"id": "c"}}, run)
+        self.assertEqual(run.reason, "protocol_error:too_many_messages")
+        with mock.patch.object(adapters, "MAX_ACTORS", 1):
+            self.assert_protocol_failure(False, {"type": "message_end", "child": "c"}, "too_many_actors")
+
+    def test_malformed_nested_fields_are_protocol_failures(self) -> None:
+        msg: dict[str, Any]
+        for msg in (
+            {"type": "rate_limit_event", "rate_limit_info": []},
+            {"type": "assistant", "message": "str"},
+            {"type": "assistant", "message": {"id": "m", "content": [1]}},
+            {"type": "user", "message": {"content": {}}},
+            {"type": "user", "message": {"content": 7}},
+            {"type": "assistant", "message": {"id": "m", "usage": []}},
+            {"type": []},
+        ):
+            self.assert_protocol_failure(True, msg)
+        for msg in ({"type": []}, {"type": "message_end", "usage": "str"}, {"type": "agent_end", "child": False}):
+            self.assert_protocol_failure(False, msg)
+
+    def test_handshake_requires_children_and_credential_evidence(self) -> None:
+        worker = self.worker()
+        observed = worker.observed(self.ready)
+        self.assertEqual(handshake_mismatches(self.spec, observed or {}, worker.checked), [])
+        for children in ({}, {"children": None}, {"children": False}, {"children": "none"}):
+            msg = {k: v for k, v in self.ready.items() if k != "children"} | children
+            with self.assertRaises(HandshakeError):
+                worker.observed(msg)
+            fields = {k: v for k, v in (observed or {}).items() if k != "children"} | children
+            self.assertIn("invalid_children", handshake_mismatches(self.spec, fields, worker.checked))
+        worker = self.worker(True)
+        for source in (
+            {},
+            {"apiKeySource": None},
+            {"apiKeySource": False},
+            {"apiKeySource": ""},
+            {"apiKeySource": "none"},
+        ):
+            self.assertTrue(worker.check_credential(self.spec, source))
+        self.assertFalse(worker.check_credential(self.spec, {"apiKeySource": "env"}))
+
+    def test_redact_keys_and_sanitize_persisted_identifiers(self) -> None:
+        canary = "sk-" + "x" * 32
+        clean, hits = redact({"nested": {canary: "value"}})
+        self.assertEqual(hits, 1)
+        self.assertNotIn(canary, json.dumps(clean))
+        for ident in (canary, "Bearer " + "x" * 32, "a" * 201):
+            for claude in (True, False):
+                worker = self.worker(claude)
+                run = worker._require()
+                msg = (
+                    {"type": "assistant", "message": {"id": "a"}, "parent_tool_use_id": ident}
+                    if claude
+                    else {"type": "message_end", "child": ident}
+                )
+                events = worker.normalize(msg, run)
+                self.assertRegex(events[-1].actor, r"^child:sha256:[0-9a-f]{12}$")
+                self.assertEqual(list(worker.get_usage()), ["parent", events[-1].actor])
+                failure = {"type": "result", "subtype": ident} if claude else {"type": "error", "reason": ident}
+                event = worker.normalize(failure, run)[0]
+                self.assertNotIn(ident, run.reason)
+                self.assertEqual(run.reason, event.data["reason"])
+                self.assertLessEqual(len(run.reason), 80)
+            worker = self.worker()
+            run = worker._require()
+            limit = worker.normalize({"type": "limit", "reason": ident}, run)[0]
+            self.assertNotIn(ident, run.reason)
+            self.assertEqual(limit.data["reason"], run.reason)
+            self.assertLessEqual(len(run.reason), 80)
+
+    def test_launch_retries_teardown_before_starting_a_replacement(self) -> None:
+        ctl = dc.Controller(
+            dc.Config(repo=self.root, work_root=self.root, harness_commands={"prime-agent": []}, gate_policies={})
+        )
+        for pgid, reason, sandbox_ok, tree_ok in (
+            (98765, "", True, True),
+            (98765, "", False, True),
+            (98765, "", True, False),
+            (None, "cancel_teardown_failed", True, True),
+            (None, "controller_lost;tree_survived", False, True),
+            (None, "", False, True),
+            (None, "", True, False),
+        ):
+            run = DevelopmentRun(
+                state=State.WORKSPACE_READY,
+                state_reason=reason,
+                process_group_id=pgid,
+                worker_host=ctl.host,
+                pins={"harness": "prime-agent"},
+            )
+            if not reason and pgid is None:
+                run.result["teardown_pending"] = True  # requeue replaced the reason
+            with (
+                self.subTest(pgid=pgid, reason=reason, sandbox=sandbox_ok, tree=tree_ok),
+                mock.patch.object(ctl, "_stop_sandbox", return_value=sandbox_ok) as stop,
+                mock.patch.object(dc, "kill_run_processes", return_value=tree_ok) as kill,
+                mock.patch.object(git, "worker_diff", return_value=(b"", [])),
+                mock.patch.object(ctl, "_spec", return_value=self.spec),
+                mock.patch.object(ctl, "verify_sandbox", return_value=None),
+                mock.patch.dict(adapters.ADAPTERS, {"prime-agent": mock.Mock()}) as registry,
+                mock.patch.object(ctl, "_move") as move,
+            ):
+                ctl.launch_worker(run)
+                stop.assert_called_once_with(run)
+                kill.assert_called_once_with(str(run.id), pgid)
+                factory = registry["prime-agent"]
+                if sandbox_ok and tree_ok:
+                    factory.return_value.start.assert_called_once_with(self.spec)
+                    self.assertIsNone(run.process_group_id)
+                    self.assertEqual(move.call_args.args[1], State.WORKER_RUNNING)
+                    self.assertEqual(move.call_args.kwargs["process_group_id"], factory.return_value.pgid)
+                    self.assertNotIn("teardown_pending", move.call_args.kwargs["result"])
+                else:
+                    factory.assert_not_called()
+                    self.assertEqual(move.call_args.args, (run, State.ORPHANED, "teardown_pending"))
+                    self.assertTrue(move.call_args.kwargs["result"]["teardown_pending"])
+                    self.assertEqual(run.process_group_id, pgid)
+                    self.assertNotIn("process_group_id", move.call_args.kwargs)
+
+    def test_failed_cancel_step_and_settle_return_stored_orphan_without_repeated_audits(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        run = DevelopmentRun(state=State.WORKER_RUNNING, cancel_requested=True, process_group_id=98765)
+
+        def transition(row: DevelopmentRun, state: State, reason: str, **fields: Any) -> None:
+            row.state, row.state_reason = state, reason
+            row.result = fields["result"]
+
+        with (
+            mock.patch.object(DevelopmentRun.objects, "get", return_value=run),
+            mock.patch.object(ctl, "_stop_sandbox", return_value=False) as stop,
+            mock.patch.object(dc, "kill_run_processes", return_value=True),
+            mock.patch.object(ctl, "_move", side_effect=transition) as move,
+            mock.patch.object(dc, "_audit") as audit,
+            mock.patch.object(DevelopmentRun.objects, "filter") as rows,
+        ):
+            self.assertEqual(ctl.run_until_settled(run.id, timeout=0.5), State.ORPHANED)
+            self.assertEqual(stop.call_count, 1)
+            self.assertEqual(ctl.step(run.id), State.ORPHANED)
+            self.assertEqual(stop.call_count, 2)
+            move.assert_called_once()
+            rows.assert_not_called()
+            audit.assert_not_called()
+
+    def test_cross_host_cancel_requires_no_outstanding_group(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        for state, pgid, pending, expected in (
+            (State.BUDGET_EXHAUSTED, None, False, State.CANCELLED),
+            (State.BUDGET_EXHAUSTED, None, True, State.BUDGET_EXHAUSTED),
+            (State.WORKER_RUNNING, 98765, False, State.ORPHANED),
+        ):
+            run = DevelopmentRun(
+                state=state,
+                worker_host="other-" + ctl.host,
+                process_group_id=pgid,
+                result={"teardown_pending": True} if pending else {},
+            )
+            with (
+                self.subTest(state=state, pgid=pgid, pending=pending),
+                mock.patch.object(DevelopmentRun.objects, "get", return_value=run),
+                mock.patch.object(dc, "kill_run_processes", return_value=True) as kill,
+                mock.patch.object(ctl, "_move") as move,
+                mock.patch.object(ctl, "_cleanup") as cleanup,
+                mock.patch.object(transaction, "atomic"),
+                mock.patch.object(DevelopmentRun.objects, "filter") as rows,
+                mock.patch.object(dc, "_audit") as audit,
+            ):
+                ctl.cancel_run(run.id)
+                if expected == State.CANCELLED:
+                    self.assertEqual(move.call_args.args[1], State.CANCELLED)
+                    cleanup.assert_called_once_with(run)
+                elif expected == State.ORPHANED:
+                    self.assertEqual(move.call_args.args[1], State.ORPHANED)
+                    cleanup.assert_not_called()
+                    kill.assert_not_called()
+                else:
+                    move.assert_not_called()
+                    self.assertEqual(
+                        rows.return_value.update.call_args.kwargs["state_reason"], "cancel_teardown_failed"
+                    )
+                    audit.assert_called_once()
+                    cleanup.assert_not_called()
+                    kill.assert_not_called()
+
+    def test_cancel_requires_both_stops_before_cleanup(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        for sandbox_ok, tree_ok, local in ((False, True, True), (True, False, True), (False, False, False)):
+            run = DevelopmentRun(
+                id=uuid.uuid4(), state=State.WORKER_RUNNING, process_group_id=98765, worker_host=ctl.host
+            )
+            worker = mock.Mock()
+            worker.stop_tree.return_value = tree_ok
+            if local:
+                ctl.workers[run.id] = worker
+            with (
+                self.subTest(sandbox=sandbox_ok, tree=tree_ok, local=local),
+                mock.patch.object(DevelopmentRun.objects, "get", return_value=run),
+                mock.patch.object(ctl, "_stop_sandbox", return_value=sandbox_ok) as stop,
+                mock.patch.object(dc, "kill_run_processes", return_value=tree_ok) as kill,
+                mock.patch.object(ctl, "_move") as move,
+                mock.patch.object(ctl, "_cleanup") as cleanup,
+            ):
+                ctl.cancel_run(run.id)
+                stop.assert_called_once_with(run)
+                if local:
+                    worker.stop_tree.assert_called_once_with()
+                else:
+                    kill.assert_called_once_with(str(run.id), 98765)
+                move.assert_called_once_with(
+                    run, State.ORPHANED, "cancel_teardown_failed", result={"teardown_pending": True}
+                )
+                self.assertEqual(run.process_group_id, 98765)
+                cleanup.assert_not_called()
+                run.state = State.ORPHANED
+                with (
+                    mock.patch.object(transaction, "atomic"),
+                    mock.patch.object(DevelopmentRun.objects, "filter") as rows,
+                    mock.patch.object(dc, "_audit"),
+                ):
+                    ctl.cancel_run(run.id)
+                    update = rows.return_value.update.call_args.kwargs
+                    self.assertEqual(update["state_reason"], "cancel_teardown_failed")
+                    self.assertNotIn("process_group_id", update)
+                cleanup.assert_not_called()
+                stop.return_value = kill.return_value = worker.stop_tree.return_value = True
+                ctl.cancel_run(run.id)
+                move.assert_called_with(run, State.CANCELLED, "cancel_requested", process_group_id=None, result={})
+                cleanup.assert_called_once_with(run)
+
+    def test_finish_rechecks_final_messages_and_preserves_unstopped_group(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        run = DevelopmentRun(
+            id=uuid.uuid4(),
+            state=State.WORKER_RUNNING,
+            process_group_id=98765,
+            pins={"harness": "prime-agent"},
+            limits=Limits().to_json(),
+        )
+        for msg, expected in (
+            ({"type": "error"}, State.WORKER_FAILED),
+            ({"type": "limit"}, State.BUDGET_EXHAUSTED),
+            ({"type": "message_end", "usage": {"cost": 6}}, State.BUDGET_EXHAUSTED),
+            ({"type": "turn_end"}, State.VERIFYING),
+        ):
+            worker = self.worker()
+            worker._require().status = WorkerStatus.FINISHED
+            worker._require().lines.put_nowait(msg)
+            with (
+                self.subTest(msg=msg),
+                mock.patch.object(ctl, "_move") as move,
+                mock.patch.object(ctl, "_event"),
+                mock.patch.object(ctl, "_prior_totals", return_value=dict.fromkeys(Limits().to_json(), 0)),
+                mock.patch.object(transaction, "atomic"),
+                mock.patch.object(UsageRecord.objects, "create"),
+                mock.patch.object(worker, "stop_tree", return_value=True) as stop,
+            ):
+                ctl._finish_worker(run, worker, State.VERIFYING, "worker_finished")
+                self.assertEqual(move.call_args.args[1], expected)
+                self.assertIsNone(move.call_args.kwargs["process_group_id"])
+                stop.return_value = False
+                with self.assertLogs("presence.devctl", level="ERROR"):
+                    ctl._finish_worker(run, worker, expected, "test")
+                self.assertEqual(move.call_args.args[1], State.ORPHANED)
+                self.assertEqual(move.call_args.kwargs["process_group_id"], 98765)
+
+    def test_failed_recovery_keeps_group_and_does_not_requeue(self) -> None:
+        ctl = dc.Controller(dc.Config(repo=self.root, work_root=self.root, harness_commands={}, gate_policies={}))
+        run = DevelopmentRun(id=uuid.uuid4(), state=State.WORKER_RUNNING, process_group_id=98765, worker_host=ctl.host)
+        with (
+            mock.patch.object(DevelopmentRun.objects, "get", return_value=run),
+            mock.patch.object(dc, "kill_run_processes", return_value=False),
+            mock.patch.object(ctl, "_move") as move,
+        ):
+            ctl.recover_orphaned_run(run.id)
+            move.assert_called_once_with(
+                run,
+                State.ORPHANED,
+                "controller_lost;tree_survived",
+                process_group_id=98765,
+                result={"teardown_pending": True},
+            )
 
 
 @tag("integration")

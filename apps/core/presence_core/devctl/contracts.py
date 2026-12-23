@@ -169,7 +169,14 @@ def handshake_mismatches(spec: RunSpec, observed: Mapping[str, Any], checked: Se
         "cwd": spec.container_workspace or str(spec.workspace.resolve()),
         "session_dir": spec.container_session_dir or str(spec.session_dir.resolve()),
     }
-    bad = [f"{name}:{observed.get(name)!r}" for name in checked if observed.get(name) != expected.get(name)]
-    if observed.get("children"):
+    bad = [
+        f"{name}:{observed.get(name)!r}"
+        for name in checked
+        if name != "children" and observed.get(name) != expected.get(name)
+    ]
+    children = observed.get("children")
+    if ("children" in checked or "children" in observed) and not isinstance(children, list):
+        bad.append("invalid_children")
+    elif children:
         bad.append("stale_children")
     return bad
