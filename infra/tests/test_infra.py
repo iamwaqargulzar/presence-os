@@ -154,10 +154,65 @@ class EdgeTests(unittest.TestCase):
         self.assertIn("default_bind 127.0.0.1", caddyfile)
         self.assertRegex(caddyfile, r"http://:8080 \{\s*respond 404")
 
-    def test_tunnel_sends_everything_to_caddy(self):
+    def test_tunnel_sends_only_named_hostnames_to_caddy(self):
         config = (INFRA / "cloudflare" / "cloudflared.yml").read_text()
-        self.assertEqual(set(re.findall(r"service: (\S+)", config)), {"http://127.0.0.1:8080"})
-        self.assertRegex(config, r"\n  - service: http://127\.0\.0\.1:8080\n$")  # catch-all last
+        rules = re.sub(r"\s*#.*", "", config).split("ingress:\n", 1)[1].removeprefix("  - ").split("\n  - ")
+        self.assertEqual(rules.pop().strip(), "service: http_status:404")  # the catch-all fails closed
+        hosts = []
+        for rule in rules:
+            self.assertRegex(rule, r"^hostname: [a-z.-]+\n    service: http://127\.0\.0\.1:8080(\n|$)")
+            hosts.append(rule.split()[1])
+        self.assertEqual(hosts, ["console.iamwaqargulzar.com", "edge-test.iamwaqargulzar.com"])
+
+    def test_console_sends_security_headers_and_the_https_scheme(self):
+        caddyfile = (INFRA / "compose" / "Caddyfile").read_text()
+        block = caddyfile.split("http://{$PRESENCE_CONSOLE_HOST}:8080 {", 1)[1].split("\n}\n", 1)[0]
+        headers, proxy = block.split("reverse_proxy core.presence.internal:3000 {", 1)
+        self.assertIn("header_up X-Forwarded-Proto https\n", proxy)
+        self.assertIn('Strict-Transport-Security "max-age=31536000"', headers)
+        self.assertIn('X-Frame-Options "DENY"', headers)
+        policy = re.search(r'Content-Security-Policy "([^"]+)"', headers).group(1)
+        self.assertEqual(policy, "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+
+    def test_edge_containers_are_hardened(self):
+        compose = (INFRA / "compose" / "edge.compose.yaml").read_text()
+        cloudflared, caddy = compose.split("\n  cloudflared:\n", 1)[1].split("\n  caddy:\n", 1)
+        for service in (cloudflared, caddy):
+            self.assertIn("\n    cap_drop: [ALL]\n", service)
+            self.assertIn('\n    security_opt: ["no-new-privileges:true"]\n', service)
+            self.assertIn("\n    read_only: true\n", service)
+            self.assertNotIn("cap_add", service)
+        self.assertIn("\n    tmpfs: [/data, /config]\n", caddy)
+
+    def test_production_migrator_cannot_create_databases(self):
+        script = INFRA / "postgres" / "roles.sh"
+        subprocess.run(["sh", "-n", str(script)], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            psql = Path(tmp, "psql")
+            psql.write_text('#!/bin/sh\necho "$@"\ncat\n')
+            psql.chmod(0o755)
+            env = {
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "POSTGRES_USER": "u",
+                "POSTGRES_DB": "d",
+                "PRESENCE_DB_MIGRATOR_PASSWORD": "m",
+                "PRESENCE_DB_APP_PASSWORD": "a",
+            }
+            # "true" is not the documented value; it must not quietly mean development.
+            for value, expected in {
+                None: "0 CREATEDB",
+                "0": "0 CREATEDB",
+                "1": "1 NOCREATEDB",
+                "true": "1 NOCREATEDB",
+            }.items():
+                with self.subTest(value):
+                    run_env = env if value is None else {**env, "PRESENCE_PRODUCTION": value}
+                    out = subprocess.run(["sh", str(script)], env=run_env, check=True, capture_output=True, text=True)
+                    args, sql = out.stdout.split("\n", 1)
+                    production, createdb = expected.split()
+                    self.assertIn(f"-v production={production} -v createdb={createdb} ", args)
+                    self.assertIn("ALTER ROLE presence_migrator LOGIN :createdb NOSUPERUSER", sql)
+                    self.assertRegex(sql, r"\\if :production\n\\else\nGRANT CONNECT ON DATABASE postgres .*\n\\endif")
 
     def test_console_requires_an_access_token_at_the_tunnel(self):
         config = (INFRA / "cloudflare" / "cloudflared.yml").read_text()

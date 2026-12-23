@@ -1,4 +1,4 @@
-# Origin router (ADR-0006). cloudflared forwards every tunnel hostname to 127.0.0.1:8080; routing by
+# Origin router (ADR-0006). cloudflared forwards its named hostnames to 127.0.0.1:8080; routing by
 # host happens here so a future static-IP origin changes only what sits in front of Caddy.
 {
 	admin off
@@ -12,7 +12,16 @@ http://{$PRESENCE_TEST_HOST}:8080 {
 
 # Cloudflare Access (Google sign-in, invitation list) is enforced at the edge before requests reach here.
 http://{$PRESENCE_CONSOLE_HOST}:8080 {
-	reverse_proxy core.presence.internal:3000
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "DENY"
+		# No form-action: the sign-in form redirects to Google, and form-action would block that.
+		Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+	}
+	reverse_proxy core.presence.internal:3000 {
+		# TLS ends at Cloudflare, so Caddy itself sees plain HTTP.
+		header_up X-Forwarded-Proto https
+	}
 }
 
 http://:8080 {

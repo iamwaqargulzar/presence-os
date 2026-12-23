@@ -12,9 +12,9 @@ from contextlib import contextmanager
 from typing import Any
 from uuid import UUID
 
-from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections, migrations, transaction
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, Error, connections, migrations, transaction
 
-from presence_core.observability import correlate
+from presence_core.observability import correlate, correlation
 
 TENANT_SETTING = "presence.tenant_id"
 _CURRENT_TENANT = f"NULLIF(current_setting('{TENANT_SETTING}', true), '')::uuid"
@@ -40,12 +40,13 @@ def tenant_context(tenant_id: UUID, using: str = DEFAULT_DB_ALIAS) -> Iterator[N
     Nested use restores the outer tenant on exit; on error the rollback restores it.
     """
     nested = connections[using].in_atomic_block
+    outer = correlation().get("tenant_id")  # read before correlate() below replaces it
     with transaction.atomic(using=using), correlate(tenant_id=tenant_id):
         with connections[using].cursor() as cursor:
             cursor.execute("SELECT coalesce(current_setting(%s, true), '')", [TENANT_SETTING])
             (previous,) = cursor.fetchone()
-            if previous and not nested:
-                # Only a session-level SET can leave a value outside a transaction; it would leak to later requests.
+            if previous and not (nested and previous == outer):
+                # Not set by an enclosing tenant_context: a session-level SET, which would leak to later requests.
                 raise RuntimeError(f"{TENANT_SETTING} was set at session level outside tenant_context")
             cursor.execute("SELECT set_config(%s, %s, true)", [TENANT_SETTING, str(tenant_id)])
         try:
@@ -64,8 +65,12 @@ def reset_tenant_setting(**_: Any) -> None:
     """request_started handler: drop any session-level tenant left on a reused connection (review F2)."""
     for connection in connections.all(initialized_only=True):
         if connection.connection is not None:
-            with connection.cursor() as cursor:
-                cursor.execute(f"RESET {TENANT_SETTING}")
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(f"RESET {TENANT_SETTING}")
+            except Error:
+                # Database outage: a closed connection holds no tenant, and the request still gets an error response.
+                connection.close()
 
 
 def current_tenant_id(using: str = DEFAULT_DB_ALIAS) -> UUID | None:
