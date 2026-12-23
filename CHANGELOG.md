@@ -10,6 +10,7 @@
 - Invite, revoke and remove check the caller's membership again under a row lock. Work on one address's invitations in one tenant is serialized, so a pending invitation cannot lose its `InvitedEmail` pointer.
 - `membership.changed` audit details carry invitation and membership IDs, and `membership_removed` and `logins_invalidated` as true or false; no session counts in responses or audit. New change value `already_member`.
 - Migration `presence_identity` 0004 (reversible): `Person.session_epoch`, `Invitation.granted_membership`. Invitations accepted before it have no recorded membership: to end that access, remove the membership.
+- Documented the identity audit and session-epoch amendments in Proposed [ADR-0045](docs/adrs/ADR-0045-identity-audit-ledger-and-session-epoch.md), leaving accepted [ADR-0039](docs/adrs/ADR-0039-google-sign-in-and-identity-kernel.md) unmodified per documentation standards.
 
 ## 2026-12-22 — Security patch: Django 6.1.4
 
