@@ -197,7 +197,7 @@ def step_up_begin(request: HttpRequest, operator: str) -> dict[str, Any]:
         detail={**_audit_detail(body), "contract_sha256": contract_sha256},
     )
     return {
-        "reauth_url": "/accounts/google/login/",
+        "reauth_url": step_up.STEP_UP_REAUTH_URL,
         "confirm": expected_confirm,
         "contract_sha256": contract_sha256,
         "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,

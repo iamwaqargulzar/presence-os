@@ -12,15 +12,19 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Never, Protocol
 
 from django.conf import settings
+from django.contrib.sessions.models import Session
+from django.db import DEFAULT_DB_ALIAS, transaction
 
 if TYPE_CHECKING:
     from presence_core.devctl.models import DevelopmentRun
 
 DISPATCH_VERSION = "v1"
 DOMAIN_PREFIX = b"presence-devctl-dispatch-v1\n"
+NONCE_DOMAIN_PREFIX = b"presence-dispatch-nonce-v1\n"
 HEADER_VERSION = "X-Presence-Dispatch-Version"
 HEADER_KEY_ID = "X-Presence-Dispatch-Key-Id"
 HEADER_SIGNATURE = "X-Presence-Dispatch-Signature"
@@ -30,6 +34,7 @@ MAX_DISPATCH_BODY_BYTES = 16384
 DEFAULT_DISPATCH_TTL_SECONDS = 60
 MAX_DISPATCH_TTL_SECONDS = 120
 MAX_DISPATCH_CLOCK_SKEW_SECONDS = 15
+DISPATCH_NONCE_PREFIX = "dn:"  # no Django session key or step-up tombstone contains a colon
 ALLOWED_ACTIONS = frozenset({"start", "cancel", "resume"})
 ALLOWED_DISPATCH_HEADERS = frozenset(
     {
@@ -172,7 +177,7 @@ class ReplayCache(Protocol):
 
 
 class MemoryReplayCache:
-    """Single-process cache. Multiple verifiers must share an atomic replay store."""
+    """Single-process cache. Multiple verifiers must share a DatabaseReplayCache."""
 
     def __init__(self, max_entries: int = 10_000) -> None:
         self._limit = max_entries
@@ -197,6 +202,44 @@ class MemoryReplayCache:
             self._live.add(key)
             heapq.heappush(self._expiry, (expires_at, key))
             return True
+
+
+class DatabaseReplayCache:
+    """Nonces claimed in PostgreSQL, shared by every worker process and kept across restarts.
+
+    Rows live in Django's session table with empty data, so they hold no login. `clearsessions` removes them
+    too, but only once expired.
+
+    A session cookie that names a row can flush it, so row keys are HMACs under the dispatch signing key, never
+    SECRET_KEY. All verifiers need the same key. Changing it forgets live nonces: stop dispatching first and wait
+    MAX_DISPATCH_TTL_SECONDS + MAX_DISPATCH_CLOCK_SKEW_SECONDS.
+    """
+
+    def __init__(self, *, signing_key: bytes | str | None = None, using: str = DEFAULT_DB_ALIAS) -> None:
+        self._mac_key = resolve_signing_key(signing_key)
+        self.using = using
+
+    def consume(self, key: str, expires_at: int, *, now: int) -> bool:
+        if not isinstance(key, str) or not key or type(expires_at) is not int or type(now) is not int:
+            return False
+        if expires_at <= now:
+            return False
+        digest = hmac.new(self._mac_key, NONCE_DOMAIN_PREFIX + key.encode("utf-8"), hashlib.sha256).hexdigest()[:36]
+        db_key = f"{DISPATCH_NONCE_PREFIX}{digest}"
+        # durable: refuse to run inside a caller's transaction, whose rollback would make the nonce usable again.
+        with transaction.atomic(durable=True, using=self.using):
+            _, created = Session.objects.using(self.using).get_or_create(
+                session_key=db_key,
+                defaults={"session_data": "", "expire_date": datetime.fromtimestamp(expires_at, tz=UTC)},
+            )
+        return bool(created)
+
+    def prune_expired(self, *, now: int | None = None) -> int:
+        cutoff = datetime.fromtimestamp(int(time.time()) if now is None else now, tz=UTC)
+        expired = Session.objects.using(self.using).filter(
+            session_key__startswith=DISPATCH_NONCE_PREFIX, expire_date__lte=cutoff
+        )
+        return expired.delete()[0]
 
 
 def _signature(key: bytes, body: bytes) -> str:

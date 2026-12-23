@@ -330,7 +330,7 @@ class OperatorViewTests(SimpleTestCase):
                 self.assertEqual(
                     result,
                     {
-                        "reauth_url": "/accounts/google/login/",
+                        "reauth_url": step_up.STEP_UP_REAUTH_URL,
                         "confirm": step_up.expected_confirmation(action, **fields),
                         "contract_sha256": digest,
                         "expires_in_seconds": step_up.MAX_PENDING_STEP_UP_AGE_SECONDS,

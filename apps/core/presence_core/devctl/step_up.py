@@ -10,24 +10,40 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Never
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib.sessions.models import Session
 from django.db import transaction
 from django.http import HttpRequest
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 
 from presence_core.audit import AuditEvent, append_audit
 
 AUTH_TIME_SESSION_KEY = "presence_auth_time"
 STEP_UP_PENDING_SESSION_KEY = "presence_step_up_pending"
 STEP_UP_GRANT_SESSION_KEY = "presence_step_up_grant"
+SOCIALLOGIN_REQUEST_KEY = "presence_sociallogin"
 DEFAULT_STEP_UP_MAX_AGE_SECONDS = 120
 MAX_PENDING_STEP_UP_AGE_SECONDS = 120
 MIN_STEP_UP_MAX_AGE_SECONDS = 1
 MAX_STEP_UP_MAX_AGE_SECONDS = 300
 MAX_AUTH_CLOCK_SKEW_SECONDS = 30
 DEFAULT_GATE_POLICY_ID = "r0-default"
+# allauth forwards auth_params to Google. The browser can strip them, so auth_time is checked on return.
+# Revalidate in the first live Google OAuth drill (R0-010) that Google returns auth_time for this claims request.
+STEP_UP_REAUTH_URL = "/accounts/google/login/?" + urlencode(
+    {
+        "auth_params": urlencode(
+            {
+                "prompt": "login",
+                "max_age": "0",
+                "claims": '{"id_token":{"auth_time":{"essential":true}}}',
+            }
+        )
+    }
+)
 
 
 type Action = Literal["submit", "cancel", "resume"]
@@ -125,7 +141,11 @@ def begin_step_up(
 
 
 def preserve_pending_intent(sender: Any, request: HttpRequest, sociallogin: Any, **kwargs: Any) -> None:
-    """Allauth logs out an already signed-in user before login. Bridge just this callback's intent."""
+    """Allauth logs out an already signed-in user before login. Bridge just this callback's intent.
+
+    Django's user_logged_in, which record_auth_time receives, does not carry the sociallogin, so bridge that too.
+    """
+    request.__dict__[SOCIALLOGIN_REQUEST_KEY] = sociallogin
     pending = request.session.pop(STEP_UP_PENDING_SESSION_KEY, None)
     if pending and request.user.is_authenticated and request.user == sociallogin.user:
         request.__dict__[STEP_UP_PENDING_SESSION_KEY] = pending
@@ -144,6 +164,19 @@ def _valid_binding(value: dict[str, Any]) -> bool:
     )
 
 
+def _check_oidc_auth_time(auth_time: object, *, created: int, current: int) -> int | str:
+    """Return the valid auth_time, or the audit decision that refuses it."""
+    if auth_time is None:
+        return "missing_oidc_auth_time"
+    if type(auth_time) is not int or auth_time <= 0:
+        return "invalid_oidc_auth_time"
+    if auth_time < created - MAX_AUTH_CLOCK_SKEW_SECONDS:
+        return "stale_oidc_auth_time"
+    if auth_time > current + MAX_AUTH_CLOCK_SKEW_SECONDS:
+        return "future_oidc_auth_time"
+    return auth_time
+
+
 def record_auth_time(sender: Any, request: HttpRequest | None, user: Any, **kwargs: Any) -> None:
     if request is None or (session := getattr(request, "session", None)) is None:
         return
@@ -152,6 +185,7 @@ def record_auth_time(sender: Any, request: HttpRequest | None, user: Any, **kwar
     pending = session.pop(STEP_UP_PENDING_SESSION_KEY, None)
     session.pop(STEP_UP_GRANT_SESSION_KEY, None)
     bridged = request.__dict__.pop(STEP_UP_PENDING_SESSION_KEY, None)
+    sociallogin = kwargs.get("sociallogin") or request.__dict__.pop(SOCIALLOGIN_REQUEST_KEY, None)
     if pending is None:
         pending = bridged
     if not isinstance(pending, dict) or user is None or not _valid_binding(pending):
@@ -171,6 +205,24 @@ def record_auth_time(sender: Any, request: HttpRequest | None, user: Any, **kwar
         age = max_age_seconds()
     except StepUpError:
         return
+    oidc: dict[str, int] = {}
+    # Only a real provider callback carries a sociallogin; Django's force_login does not.
+    if sociallogin is not None:
+        extra = getattr(getattr(sociallogin, "account", None), "extra_data", None)
+        claim = extra.get("auth_time") if isinstance(extra, Mapping) else None
+        auth_time = _check_oidc_auth_time(claim, created=created, current=current)
+        if isinstance(auth_time, str):
+            record_step_up_audit(
+                actor=f"operator:{user_id}",
+                action=pending["action"],
+                result="denied",
+                target=pending["target"],
+                decision=auth_time,
+                detail={"contract_sha256": pending["contract_sha256"]},
+                durable=False,  # login may already be inside a transaction, where a durable block raises
+            )
+            return
+        oidc["oidc_auth_time"] = auth_time
     if hasattr(session, "cycle_key") and getattr(session, "session_key", None):
         session.cycle_key()
     session[STEP_UP_GRANT_SESSION_KEY] = {
@@ -181,6 +233,7 @@ def record_auth_time(sender: Any, request: HttpRequest | None, user: Any, **kwar
         "contract_sha256": pending["contract_sha256"],
         "issued_at": current,
         "expires_at": current + age,
+        **oidc,
     }
 
 
@@ -215,8 +268,10 @@ def record_step_up_audit(
     target: str,
     decision: str,
     detail: Mapping[str, Any] | None = None,
+    durable: bool = True,
 ) -> None:
-    with transaction.atomic(durable=True):
+    """Commits on return, unless durable=False and the caller holds a transaction: then it commits with that."""
+    with transaction.atomic(durable=durable):
         append_audit(_event(actor=actor, action=action, result=result, target=target, decision=decision, detail=detail))
 
 
@@ -279,6 +334,8 @@ def verify_and_consume_step_up(
     grant = check_step_up_present(request, actor=actor, user_id=user_id, action=action, target=target, now=now)
     grant_id: str = grant["grant_id"]
     detail = {**(audit_detail or {}), "contract_sha256": contract_sha256, "grant_id": grant_id}
+    if "oidc_auth_time" in grant:
+        detail["oidc_auth_time"] = grant["oidc_auth_time"]
 
     def deny(decision: str, *, confirmation: bool = False) -> Never:
         record_step_up_audit(
@@ -321,10 +378,13 @@ def verify_and_consume_step_up(
             ):
                 failure = "grant_already_consumed"
             else:
-                # A concurrent SessionMiddleware save can restore the old grant. Keep its
-                # validated 32-hex ID consumed independently until the session expires.
+                # A concurrent SessionMiddleware save can restore the old grant. Keep its ID consumed
+                # independently until the session expires. The audit log shows grant_id and a session cookie
+                # can flush any row it names, so the row key must not be computable from grant_id alone.
+                digest = salted_hmac("presence.devctl.step_up.tombstone", grant_id, algorithm="sha256").hexdigest()
+                tombstone_key = "used" + digest[:36]
                 _, created = Session.objects.get_or_create(
-                    session_key=f"used{grant_id}",
+                    session_key=tombstone_key,
                     defaults={"session_data": "", "expire_date": row.expire_date},
                 )
                 if not created:

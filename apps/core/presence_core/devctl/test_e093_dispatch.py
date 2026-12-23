@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
@@ -17,13 +17,16 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 from allauth.socialaccount.models import SocialAccount
 from django.conf import settings
+from django.contrib.auth.signals import user_logged_in
 from django.contrib.sessions.backends.db import SessionStore
 from django.contrib.sessions.models import Session
 from django.core.cache import cache
 from django.db import connections, transaction
+from django.db.models import QuerySet
 from django.http import HttpRequest, HttpResponse
 from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase, override_settings, tag
 from django.utils import timezone
+from django.utils.crypto import salted_hmac
 
 from presence_core.devctl import controller, dispatch, step_up, views
 from presence_core.devctl.models import DevelopmentRun
@@ -41,6 +44,39 @@ TARGET = "devctl:task:R0-011"
 DIGEST = step_up.action_contract_sha256("submit", **SUBMIT)
 CONFIRM = step_up.expected_confirmation("submit", **SUBMIT)
 ROOT = "/api/dev/runs"
+REAUTH_URL = step_up.STEP_UP_REAUTH_URL
+
+
+def tombstone_key(grant_id: str) -> str:
+    return "used" + salted_hmac("presence.devctl.step_up.tombstone", grant_id, algorithm="sha256").hexdigest()[:36]
+
+
+class GoogleLoginTestCase(TransactionTestCase):
+    def google_callback(
+        self, client: Client, url: str = "/accounts/google/login/", **extra_claims: Any
+    ) -> tuple[dict[str, list[str]], Any]:
+        """Run the real allauth views. Return the query sent to Google and the callback response."""
+        start = client.post(url, {"process": "login"})
+        self.assertEqual(start.status_code, 302)
+        self.assertTrue(start["Location"].startswith("https://accounts.google.com/"))
+        query = parse_qs(urlparse(start["Location"]).query)
+        state = query["state"][0]
+        now = int(time.time())
+        claims = {
+            "iss": "https://accounts.google.com",
+            "aud": CLIENT_ID,
+            "iat": now,
+            "exp": now + 300,
+            "sub": "sub-operator",
+            "email": "operator@example.com",
+            "email_verified": True,
+            **extra_claims,
+        }
+        fake = _FakeGoogle(jwt.encode(claims, secrets.token_bytes(32), algorithm="HS256"))
+        with patch.object(InvitationOnlyAdapter, "get_requests_session", return_value=fake):
+            response = client.get("/accounts/google/login/callback/", {"code": "test-code", "state": state})
+        self.assertTrue(fake.urls)
+        return query, response
 
 
 class FreshnessTests(SimpleTestCase):
@@ -100,6 +136,49 @@ class FreshnessTests(SimpleTestCase):
             self.assertEqual(self.check()["expires_at"], NOW + 120)
             step_up.record_auth_time(None, self.request, Mock(pk=1))
             self.assert_denied("grant_missing")
+
+    def test_provider_login_needs_a_fresh_auth_time(self) -> None:
+        def callback(extra_data: object) -> None:
+            self.audit.reset_mock()
+            self.request.session = SessionStore()
+            step_up.begin_step_up(
+                self.request, user_id=1, action="submit", target=TARGET, contract_sha256=DIGEST, now=NOW - 60
+            )
+            with patch.object(time, "time", return_value=NOW):
+                step_up.record_auth_time(
+                    None, self.request, Mock(pk=1), sociallogin=Mock(account=Mock(extra_data=extra_data))
+                )
+            self.assertNotIn(PENDING, self.request.session)
+
+        cases: tuple[tuple[object, str], ...] = (
+            (None, "missing_oidc_auth_time"),
+            ({}, "missing_oidc_auth_time"),
+            ({"auth_time": None}, "missing_oidc_auth_time"),
+            ({"auth_time": True}, "invalid_oidc_auth_time"),
+            ({"auth_time": str(NOW)}, "invalid_oidc_auth_time"),
+            ({"auth_time": float(NOW)}, "invalid_oidc_auth_time"),
+            ({"auth_time": 0}, "invalid_oidc_auth_time"),
+            ({"auth_time": -NOW}, "invalid_oidc_auth_time"),
+            ({"auth_time": NOW - 91}, "stale_oidc_auth_time"),
+            ({"auth_time": NOW + 31}, "future_oidc_auth_time"),
+        )
+        for extra_data, decision in cases:
+            with self.subTest(extra_data=extra_data):
+                callback(extra_data)
+                self.assertNotIn(GRANT, self.request.session)
+                self.audit.assert_called_once_with(
+                    actor="operator:1",
+                    action="submit",
+                    result="denied",
+                    target=TARGET,
+                    decision=decision,
+                    detail={"contract_sha256": DIGEST},
+                    durable=False,
+                )
+        for auth_time in (NOW - 90, NOW, NOW + 30):
+            callback({"auth_time": auth_time})
+            self.assertEqual(self.check()["oidc_auth_time"], auth_time)
+            self.audit.assert_not_called()
 
     def test_session_type_and_clock_boundaries(self) -> None:
         self.issue()
@@ -370,7 +449,7 @@ class ConfirmationTests(SimpleTestCase):
             self.assertEqual(self.append.call_args.args[0].policy_decision, "step_up_verified")
 
             claim.assert_called_once_with(
-                session_key=f"used{grant['grant_id']}",
+                session_key=tombstone_key(grant["grant_id"]),
                 defaults={"session_data": "", "expire_date": row.expire_date},
             )
             row.session_data = stale
@@ -411,7 +490,7 @@ class ConfirmationTests(SimpleTestCase):
 
 @tag("integration")
 @override_settings(PRESENCE_STEP_UP_MAX_AGE_SECONDS=120)
-class StepUpLedgerTests(TransactionTestCase):
+class StepUpLedgerTests(GoogleLoginTestCase):
     databases = {"default", "migrator"}
 
     def setUp(self) -> None:
@@ -427,6 +506,7 @@ class StepUpLedgerTests(TransactionTestCase):
             cursor.execute("ALTER TABLE audit.platform_event DISABLE TRIGGER USER")
             cursor.execute("TRUNCATE audit.platform_event")
             cursor.execute("ALTER TABLE audit.platform_event ENABLE TRIGGER USER")
+        Session.objects.all().delete()
         super().tearDown()
 
     @classmethod
@@ -440,37 +520,79 @@ class StepUpLedgerTests(TransactionTestCase):
             fields["run_id"] = str(RUN)
         response = self.client.post(f"{ROOT}/step-up", {"action": action, **fields}, content_type="application/json")
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["reauth_url"], REAUTH_URL)
         self.assertNotIn(GRANT, self.client.session)
         confirm: str = response.json()["confirm"]
         return confirm
 
-    def google_login(self) -> None:
-        start = self.client.post("/accounts/google/login/", {"process": "login"})
-        self.assertEqual(start.status_code, 302)
-        state = parse_qs(urlparse(start["Location"]).query)["state"][0]
-        now = int(time.time())
-        claims = {
-            "iss": "https://accounts.google.com",
-            "aud": CLIENT_ID,
-            "iat": now,
-            "exp": now + 300,
-            "sub": "sub-operator",
-            "email": "operator@example.com",
-            "email_verified": True,
-        }
-        fake = _FakeGoogle(jwt.encode(claims, secrets.token_bytes(32), algorithm="HS256"))
-        with patch.object(InvitationOnlyAdapter, "get_requests_session", return_value=fake):
-            response = self.client.get("/accounts/google/login/callback/", {"code": "test-code", "state": state})
+    def google_login(self, url: str = "/accounts/google/login/", **extra_claims: Any) -> dict[str, list[str]]:
+        """Sign in through the real allauth views and return the query sent to Google."""
+        query, response = self.google_callback(self.client, url, **extra_claims)
         self.assertEqual(response.status_code, 302)
-        self.assertTrue(fake.urls)
+        return query
 
-    @override_settings(SOCIALACCOUNT_PROVIDERS=PROVIDERS)
-    def test_google_reauthentication_rotates_cookie_and_grants_one_submit(self) -> None:
+    def sign_in_with_google(self) -> None:
         cache.clear()
         self.addCleanup(cache.clear)
         SocialAccount.objects.create(user=self.operator, provider="google", uid="sub-operator")
         self.client = Client()
         self.google_login()
+
+    def assert_reauthentication_denied(self, decision: str, url: str = REAUTH_URL, **claims: Any) -> None:
+        body = SUBMIT | {"confirm": self.begin()}
+        self.google_login(url, **claims)
+        self.assertNotIn(GRANT, self.client.session)
+        self.assertNotIn(PENDING, self.client.session)
+        with patch.object(controller, "submit") as submit:
+            denied = self.client.post(ROOT, body, content_type="application/json")
+            self.assertEqual((denied.status_code, denied.json()), (403, {"error": "step_up_required"}))
+            submit.assert_not_called()
+        # A separate connection sees only committed rows.
+        with connections["migrator"].cursor() as cursor:
+            cursor.execute(
+                """SELECT result, target, detail->>'contract_sha256' FROM audit.platform_event
+                   WHERE action = 'devctl.step_up' AND actor = %s AND policy_decision = %s""",
+                [f"operator:{self.operator.pk}", decision],
+            )
+            self.assertEqual(cursor.fetchall(), [("denied", TARGET, DIGEST)])
+
+    @override_settings(SOCIALACCOUNT_PROVIDERS=PROVIDERS)
+    def test_reauthentication_without_a_fresh_auth_time_is_refused(self) -> None:
+        self.sign_in_with_google()
+        now = int(time.time())
+        self.assert_reauthentication_denied("missing_oidc_auth_time")
+        self.assert_reauthentication_denied("invalid_oidc_auth_time", auth_time=str(now))
+        # The browser dropped prompt and max_age, so Google reused its existing session.
+        self.assert_reauthentication_denied("stale_oidc_auth_time", "/accounts/google/login/", auth_time=now - 60)
+        self.assert_reauthentication_denied("future_oidc_auth_time", auth_time=now + 60)
+
+    @override_settings(SOCIALACCOUNT_PROVIDERS=PROVIDERS)
+    def test_reauthentication_works_when_login_runs_in_a_transaction(self) -> None:
+        self.sign_in_with_google()
+        uid = "presence_record_auth_time"
+
+        def nested(*args: Any, **kwargs: Any) -> None:
+            with transaction.atomic():
+                step_up.record_auth_time(*args, **kwargs)
+
+        def restore() -> None:
+            user_logged_in.disconnect(dispatch_uid=uid)
+            user_logged_in.connect(step_up.record_auth_time, dispatch_uid=uid)
+
+        self.assertTrue(user_logged_in.disconnect(dispatch_uid=uid))
+        self.addCleanup(restore)
+        user_logged_in.connect(nested, dispatch_uid=uid)
+        self.assert_reauthentication_denied("missing_oidc_auth_time")
+        self.begin()
+        self.google_login(REAUTH_URL, auth_time=int(time.time()))
+        self.assertIn(GRANT, self.client.session)
+
+    @override_settings(
+        # settings.py asks for select_account on ordinary logins; the step-up URL must replace it.
+        SOCIALACCOUNT_PROVIDERS={"google": {**PROVIDERS["google"], "AUTH_PARAMS": {"prompt": "select_account"}}}
+    )
+    def test_google_reauthentication_rotates_cookie_and_grants_one_submit(self) -> None:
+        self.sign_in_with_google()
         self.assertAlmostEqual(self.client.session[AUTH], time.time(), delta=10)
         self.assertNotIn(GRANT, self.client.session)
         with patch.object(controller, "submit") as submit:
@@ -480,17 +602,26 @@ class StepUpLedgerTests(TransactionTestCase):
             stolen = Client()
             name = settings.SESSION_COOKIE_NAME
             stolen.cookies[name] = self.client.cookies[name].value
-            self.google_login()
+            auth_time = int(time.time())
+            query = self.google_login(REAUTH_URL, auth_time=auth_time)
+            self.assertEqual((query["prompt"], query["max_age"]), (["login"], ["0"]))
+            self.assertEqual(query["claims"], ['{"id_token":{"auth_time":{"essential":true}}}'])
             self.assertNotEqual(stolen.cookies[name].value, self.client.cookies[name].value)
             self.assertFalse(SessionStore().exists(stolen.cookies[name].value))
             self.assertEqual(stolen.post(ROOT, body, content_type="application/json").status_code, 403)
             submit.assert_not_called()
-            self.assertIn(GRANT, self.client.session)
+            self.assertEqual(self.client.session[GRANT]["oidc_auth_time"], auth_time)
             self.assertEqual(self.client.post(ROOT, body, content_type="application/json").status_code, 200)
             self.assertNotIn(GRANT, self.client.session)
             replay = self.client.post(ROOT, body, content_type="application/json")
             self.assertEqual((replay.status_code, replay.json()), (403, {"error": "step_up_required"}))
             submit.assert_called_once()
+        with connections["migrator"].cursor() as cursor:
+            cursor.execute(
+                """SELECT detail->>'oidc_auth_time' FROM audit.platform_event
+                   WHERE action = 'devctl.step_up' AND policy_decision = 'step_up_verified'"""
+            )
+            self.assertEqual(cursor.fetchall(), [(str(auth_time),)])
 
     def test_stale_session_save_cannot_restore_consumed_grant(self) -> None:
         body = SUBMIT | {"confirm": self.begin()}
@@ -502,7 +633,8 @@ class StepUpLedgerTests(TransactionTestCase):
         with patch.object(controller, "submit") as submit:
             self.assertEqual(self.client.post(ROOT, body, content_type="application/json").status_code, 200)
             self.assertNotIn(GRANT, self.client.session)
-            marker = Session.objects.get(session_key=f"used{grant_id}")
+            marker = Session.objects.get(session_key__startswith="used")
+            self.assertEqual((marker.session_key, len(marker.session_key)), (tombstone_key(grant_id), 40))
             self.assertEqual((marker.session_data, marker.expire_date), ("", row.expire_date))
             # A concurrent request loaded this snapshot before consumption and saved it afterwards.
             Session.objects.filter(pk=row.pk).update(session_data=stale)
@@ -691,6 +823,8 @@ class DispatchTests(SimpleTestCase):
             os.environ.pop(name, None)
             with self.assertRaisesRegex(dispatch.DispatchConfigError, "signing_key_missing"):
                 dispatch.resolve_signing_key()
+            with self.assertRaisesRegex(dispatch.DispatchConfigError, "signing_key_missing"):
+                dispatch.DatabaseReplayCache()  # no fallback to SECRET_KEY
             os.environ[name] = secrets.token_urlsafe(32)
             self.assertEqual(dispatch.resolve_signing_key(), os.environ[name].encode())
             with self.settings(PRESENCE_DEVCTL_SIGNING_KEY=self.key):
@@ -999,3 +1133,130 @@ class DispatchTests(SimpleTestCase):
             futures = [pool.submit(consume) for _ in range(2)]
             results = [future.result() for future in futures]
         self.assertCountEqual(results, [True, False])
+
+    def test_database_cache_refuses_bad_arguments(self) -> None:
+        # SimpleTestCase fails on any query, so these never reach the database.
+        cache = dispatch.DatabaseReplayCache(signing_key=self.key)
+        bad_key: Any
+        for bad_key in ("", None, b"key"):
+            self.assertFalse(cache.consume(bad_key, NOW + 60, now=NOW))
+        bad_time: Any
+        for bad_time in (True, float(NOW + 60), None, NOW, NOW - 1):
+            self.assertFalse(cache.consume("key", bad_time, now=NOW))
+        for bad_time in (True, float(NOW), None):
+            self.assertFalse(cache.consume("key", NOW + 60, now=bad_time))
+
+
+@tag("integration")
+class DatabaseReplayCacheTests(GoogleLoginTestCase):
+    databases = {"default", "migrator"}
+
+    def setUp(self) -> None:
+        self.key = secrets.token_urlsafe(32)
+        self.signed = dispatch.sign_dispatch(
+            action="start",
+            run_id=RUN,
+            task_id="R0-011",
+            spec_sha256="a" * 64,
+            start_commit="b" * 40,
+            execution_profile_id="p1",
+            actor="operator:test",
+            run_contract_sha256="c" * 64,
+            signing_key=self.key,
+        )
+
+    def tearDown(self) -> None:
+        Session.objects.all().delete()
+        super().tearDown()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        connections["default"].close()
+        super().tearDownClass()
+
+    def verify(self) -> str:
+        """Verify with a new cache instance, as another worker or a restarted one would."""
+        try:
+            dispatch.verify_dispatch(
+                headers=self.signed.headers,
+                body=self.signed.body,
+                signing_key=self.key,
+                expected_audience="worker-vm",
+                replay_cache=dispatch.DatabaseReplayCache(signing_key=self.key),
+            )
+        except dispatch.DispatchRejected as exc:
+            return exc.reason
+        return "accepted"
+
+    def test_replay_is_refused_after_a_restart(self) -> None:
+        self.assertEqual(self.verify(), "accepted")
+        connections["default"].close()
+        self.assertEqual(self.verify(), "replayed_nonce")
+        row = Session.objects.get(session_key__startswith="dn:")
+        message = f"presence-dispatch-nonce-v1\ndefault:{self.signed.request.nonce}".encode()
+        digest = hmac.new(self.key.encode(), message, "sha256").hexdigest()
+        self.assertEqual((row.session_key, row.session_data), (f"dn:{digest[:36]}", ""))
+        self.assertEqual(row.expire_date, datetime.fromtimestamp(self.signed.request.expires_at + 15, tz=UTC))
+        self.assertEqual(Session.objects.get(session_key=row.session_key).get_decoded(), {})
+
+    @override_settings(SOCIALACCOUNT_PROVIDERS=PROVIDERS)
+    def test_uninvited_google_login_cannot_flush_a_nonce(self) -> None:
+        cache.clear()  # rate-limit counters
+        self.addCleanup(cache.clear)
+        self.assertEqual(self.verify(), "accepted")
+        row = Session.objects.filter(session_key__startswith="dn:").values().get()
+        # The former unkeyed name, computable from the dispatch alone. Its row proves that the attack itself works.
+        digest = hashlib.sha256(f"default:{self.signed.request.nonce}".encode()).hexdigest()
+        guess = f"dn:{digest[:36]}"
+        self.assertNotEqual(guess, row["session_key"])
+        Session.objects.create(session_key=guess, session_data="", expire_date=row["expire_date"])
+        attacker = Client()
+        attacker.cookies[settings.SESSION_COOKIE_NAME] = guess
+        _, response = self.google_callback(attacker, sub="sub-stranger", email="stranger@example.com")
+        self.assertEqual((response.status_code, response.json()), (403, {"error": "sign_in_denied"}))
+        self.assertFalse(Session.objects.filter(session_key=guess).exists())
+        self.assertEqual(Session.objects.filter(session_key__startswith="dn:").values().get(), row)
+        self.assertEqual(self.verify(), "replayed_nonce")
+
+    def test_concurrent_workers_accept_once(self) -> None:
+        barrier = threading.Barrier(2, timeout=10)
+        create = QuerySet.create
+
+        def simultaneous(queryset: Any, **kwargs: Any) -> Any:
+            # Both transactions have looked for the nonce and found nothing before either inserts it.
+            barrier.wait()
+            return create(queryset, **kwargs)
+
+        def worker() -> str:
+            try:
+                return self.verify()
+            finally:
+                connections.close_all()
+
+        with patch.object(QuerySet, "create", simultaneous), ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker) for _ in range(2)]
+            self.assertCountEqual([f.result(timeout=20) for f in futures], ["accepted", "replayed_nonce"])
+        self.assertEqual(Session.objects.filter(session_key__startswith="dn:").count(), 1)
+
+    def test_consume_refuses_to_join_a_transaction(self) -> None:
+        with transaction.atomic(), self.assertRaisesRegex(RuntimeError, "durable"):
+            dispatch.DatabaseReplayCache(signing_key=self.key).consume("key", NOW + 60, now=NOW)
+
+    def test_prune_removes_only_expired_nonces(self) -> None:
+        cache = dispatch.DatabaseReplayCache(signing_key=self.key)
+        now = int(time.time())
+        self.assertTrue(cache.consume("expired", now + 1, now=now))
+        self.assertTrue(cache.consume("live", now + 60, now=now))
+        session = SessionStore()
+        session["user"] = "kept"
+        session.save()
+        # These have expired too, so only the prefix protects them.
+        past = timezone.now() - timedelta(hours=1)
+        others = ["used" + "a" * 36, "b" * 32]
+        for key in others:
+            Session.objects.create(session_key=key, session_data="", expire_date=past)
+        self.assertEqual(cache.prune_expired(now=now + 1), 1)
+        self.assertFalse(cache.consume("live", now + 60, now=now + 1))
+        self.assertEqual(SessionStore(session.session_key)["user"], "kept")
+        self.assertEqual(Session.objects.filter(session_key__in=others).count(), 2)
+        self.assertEqual(cache.prune_expired(), 0)
