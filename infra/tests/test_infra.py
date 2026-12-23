@@ -1,5 +1,6 @@
 """Offline checks of the R0-009 infrastructure files: the exposure rules hold before anything is applied."""
 
+import ipaddress
 import os
 import re
 import subprocess
@@ -57,7 +58,16 @@ class FirewallTests(unittest.TestCase):
                 "169.254.0.0/16",
                 "224.0.0.0/4",
                 "240.0.0.0/4",
+                "::/128",
+                "::1/128",
+                "::ffff:0:0/96",
+                "64:ff9b::/96",
+                "64:ff9b:1::/48",
+                "100::/64",
+                "2001:db8::/32",
                 "fc00::/7",
+                "fe80::/10",
+                "ff00::/8",
             },
         )
         for rule in rules:
@@ -95,6 +105,25 @@ class FirewallTests(unittest.TestCase):
     def test_worker_reaches_nothing_private(self):
         outs = [r for r in parse_fw(FW / "140.fw")[2] if r.startswith("OUT")]
         self.assertEqual(outs[0], "OUT DROP -dest +private")
+
+    def test_worker_drops_non_public_ipv6_before_general_egress(self):
+        private = parse_fw(FW / "cluster.fw")[1]["private"]
+        nets = [ipaddress.ip_network(net) for net in private]
+
+        def blocked(address):
+            return any(ipaddress.ip_address(address) in net for net in nets)
+
+        ipv4 = "0.1.2.3 10.77.10.20 100.64.0.1 127.0.0.1 169.254.169.254 172.16.0.1 192.168.1.1 224.0.0.1 240.0.0.1"
+        ipv6 = (
+            ":: ::1 ::ffff:127.0.0.1 64:ff9b::10.0.0.1 64:ff9b:1::10.0.0.1 100::1 2001:db8::1 fc00::1 fd12::1"
+            " fe80::1 ff02::1"
+        )
+        for address in f"{ipv4} {ipv6}".split():
+            self.assertTrue(blocked(address), address)
+        for address in ("1.1.1.1", "8.8.8.8", "172.32.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888"):
+            self.assertFalse(blocked(address), address)
+        outs = [r for r in parse_fw(FW / "140.fw")[2] if r.startswith("OUT")]
+        self.assertLess(outs.index("OUT DROP -dest +private"), outs.index("OUT ACCEPT"))
 
     def test_only_core_reaches_inference_and_data(self):
         for vmid in VMS:

@@ -43,6 +43,7 @@ class ReferenceWorkflow:
             PrepareInput(inp.ctx, inp.request_key),
             result_type=ArtifactRef,
             start_to_close_timeout=timedelta(minutes=5),
+            heartbeat_timeout=timedelta(seconds=30),
             retry_policy=RetryPolicy(initial_interval=timedelta(seconds=1), maximum_attempts=5),
         )
         try:
@@ -58,6 +59,7 @@ class ReferenceWorkflow:
             EffectInput(inp.ctx, f"{workflow.info().workflow_id}/apply", draft),
             result_type=EffectResult,
             start_to_close_timeout=timedelta(minutes=1),
+            heartbeat_timeout=timedelta(seconds=30),
             retry_policy=RetryPolicy(initial_interval=timedelta(milliseconds=200), maximum_attempts=5),
             cancellation_type=workflow.ActivityCancellationType.WAIT_CANCELLATION_COMPLETED,
         )
