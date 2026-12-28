@@ -64,5 +64,26 @@
       "format": "date-time"
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {
+    "required": [
+      "status"
+    ],
+    "properties": {
+      "status": {
+        "const": "REDIRECT"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "redirect_to"
+    ],
+    "properties": {
+      "redirect_to": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
 }

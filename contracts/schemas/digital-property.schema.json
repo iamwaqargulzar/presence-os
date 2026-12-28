@@ -53,12 +53,6 @@
         "null"
       ]
     },
-    "plan_entitlement_key": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "metadata": {
       "type": "object"
     }
