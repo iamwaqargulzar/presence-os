@@ -49,6 +49,12 @@ PR #17 (`fix/R0-008-broker-followups`) was open for owner review on this date. I
 - Consequence: the runtime role cannot delete a reference at all. Offboarding or erasure needs a separate retention role, which is not built.
 - Reversing 0007 gives DELETE back to the runtime role and reopens L-b.
 
+### Follow-up fixes (2026-12-28, PR #22)
+
+PR #22 (`fix/R0-001-008-smoke-leak-and-broker-hardening`) further hardens the OpenBao client and broker lifecycle:
+- `create()` accepts `SecretValue` directly, scrubs exception locals under both `DEBUG=False` and `DEBUG=True`, and compensates failed database commits by deleting the newly written OpenBao metadata path (`<mount>/metadata/tenants/...`) so `cas=0` retries succeed cleanly. Grant the runtime OpenBao token `delete` on `<mount>/metadata/tenants/*` in production.
+- OpenBao HTTP calls block redirects, cap responses at 1 MiB, and enforce a single overall deadline across TLS handshake, headers and body.
+
 ### How to use a secret
 
 ```python
