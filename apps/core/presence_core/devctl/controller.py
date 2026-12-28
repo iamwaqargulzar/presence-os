@@ -423,16 +423,52 @@ class Controller:
 
     def _plan(self, run: DevelopmentRun) -> None:
         try:
-            graph = read_task_graph(self.config.repo, run.base_ref)
+            graph = read_task_graph(self.config.repo, run.start_commit)
+            base_graph = read_task_graph(self.config.repo, run.base_ref)
         except ValueError:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:invalid_task_graph")
             return
         if run.task_id not in graph.tasks:
             DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:unknown_task")
             return
-        missing = sorted(set(graph.tasks[run.task_id].depends_on) - self._done(graph))
+        dependencies = set(graph.tasks[run.task_id].depends_on)
+        pinned_done = graph.satisfied(())
+        base_done = base_graph.satisfied(())
+        completed = DevelopmentRun.objects.filter(state__in=DONE_STATES, task_id__in=dependencies).only(
+            "task_id", "state", "result"
+        )
+        repo = self.config.repo
+        pinned_run_done: set[str] = set()
+        base_run_done: set[str] = set()
+        for dependency_run in completed:
+            candidate = dependency_run.result.get("candidate", {}).get("commit")
+            if (
+                not isinstance(candidate, str)
+                or len(candidate) != 40
+                or any(c not in "0123456789abcdef" for c in candidate)
+            ):
+                continue
+            try:
+                git.run(repo, "merge-base", "--is-ancestor", candidate, run.start_commit)
+                pinned_run_done.add(dependency_run.task_id)
+            except git.GitError:
+                try:
+                    git.run(repo, "merge-base", "--is-ancestor", candidate, run.base_ref)
+                    base_run_done.add(dependency_run.task_id)
+                except git.GitError:
+                    continue
+        pinned_done |= pinned_run_done
+        base_done |= base_run_done
+        missing = sorted(dependencies - pinned_done)
+        stale = sorted(set(missing) & base_done)
+        if stale:
+            self._move(run, State.BLOCKED, "dependency_base_stale")
+            return
         if missing:
-            DevelopmentRun.objects.filter(id=run.id).update(state_reason="waiting:" + ",".join(missing))
+            reason = "waiting:" + ",".join(missing)
+            if len(reason) > 200:
+                reason = reason[:197] + "..."
+            DevelopmentRun.objects.filter(id=run.id).update(state_reason=reason)
             return
         self._move(run, State.READY)
 

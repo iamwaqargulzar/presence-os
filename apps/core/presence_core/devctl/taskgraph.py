@@ -27,6 +27,27 @@ EXIT_ACCEPTANCE_VALUE = re.compile(r"ACCEPTED(?: \(\d{4}-\d{2}-\d{2}\))?")
 
 def _exit_accepted(content: str) -> bool:
     """True only when the report mentions Owner acceptance once and its whole value is ACCEPTED [ (YYYY-MM-DD) ]."""
+    visible: list[str] = []
+    fence_char: str | None = None
+    fence_length = 0
+    for line in content.splitlines():
+        if fence_char is not None:
+            closing = re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_length},}}[ \t]*$", line)
+            if closing:
+                fence_char = None
+                fence_length = 0
+            continue
+        fence = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            marker, info = fence.group(1), fence.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char, fence_length = marker[0], len(marker)
+                continue
+        if line.startswith(("    ", "\t")):
+            continue
+        visible.append(line)
+    # Strip HTML comments (including unclosed ones) with a newline so comments cannot splice split words together.
+    content = re.sub(r"<!--[\s\S]*?(?:-->|\Z)", "\n", "\n".join(visible))
     values = [match.group(1).strip() for match in EXIT_ACCEPTANCE_LINE.finditer(content)]
     return (
         len(re.findall(r"owner acceptance", content, re.I)) == 1
