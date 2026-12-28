@@ -108,6 +108,10 @@ def _configured_sandbox() -> tuple[str, ...]:
 
 
 def _run_bounded(argv: list[str], cwd: str, timeout: float) -> bool:
+    # Supported-platform precondition (matches CPython subprocess): SIGCHLD must not be auto-reaped
+    # (neither SIG_IGN nor C-level SA_NOCLDWAIT) and no concurrent wildcard waiter may run in this process.
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise RuntimeError("SIGCHLD must not be ignored while running PresenceBench verifiers")
     nonce = secrets.token_hex(16).encode("ascii")
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(  # noqa: S603 (trusted launcher argv and private copies)
@@ -119,6 +123,7 @@ def _run_bounded(argv: list[str], cwd: str, timeout: float) -> bool:
         cwd=cwd,
         env={},
     )
+    already_reaped = False
     try:
         if proc.stdin is None or proc.stdout is None:
             raise RuntimeError("Missing verifier pipes")
@@ -143,19 +148,36 @@ def _run_bounded(argv: list[str], cwd: str, timeout: float) -> bool:
                 if len(buf) > _MAX_STDOUT_BYTES:
                     return False
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or proc.wait(timeout=remaining) != 0:
+        # WNOWAIT leaves the exited launcher a zombie, so its PID/PGID cannot be reused before killpg below.
+        while True:
+            try:
+                info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            except ChildProcessError:
+                already_reaped = True
+                return False
+            if info is not None:
+                break
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        if info.si_code != os.CLD_EXITED or info.si_status != 0:
             return False
         return buf.strip().splitlines()[-1:] == [b"presencebench:pass:" + nonce]
-    except subprocess.TimeoutExpired:
-        return False
     finally:
-        # Don't poll before signalling. An exited launcher may have left descendants holding stdout open.
-        if proc.returncode is None:
+        # Precondition: only this process can reap its direct child, SIGCHLD is not auto-reaped (SIG_IGN rejected
+        # above; C-level SA_NOCLDWAIT is unsupported), and no concurrent wildcard waiter runs in this process;
+        # the unreaped child therefore pins PGID proc.pid across killpg until proc.wait() below.
+        if not already_reaped:
+            try:
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+            except ChildProcessError:
+                already_reaped = True
+        if not already_reaped:
+            # Always kill the group, even after a pass: descendants may outlive the launcher. Never reap before this.
             with suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=5)
+        with suppress(subprocess.TimeoutExpired, ChildProcessError):
+            proc.wait(timeout=5)
         if proc.stdin is not None:
             with suppress(OSError):
                 proc.stdin.close()
@@ -204,9 +226,10 @@ def verify(
 ) -> bool:
     """Only opt into host execution for trusted test fixtures.
 
-    Timeouts and output-limit kills terminate the launcher's process group. Production
-    launchers must also provide PID namespace isolation and handle container teardown
-    themselves (for example, `bwrap --unshare-pid --die-with-parent` or container cleanup).
+    The launcher's process group is killed after every run, pass or fail. A descendant that
+    calls setsid() leaves that group, so production launchers must also provide PID namespace
+    isolation and handle container teardown themselves (for example,
+    `bwrap --unshare-pid --die-with-parent` or container cleanup).
     """
     launcher = _sandbox_args(sandbox_command)
     if not launcher:

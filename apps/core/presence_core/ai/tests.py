@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -372,6 +373,105 @@ class BenchTests(BenchTestCase):
             self.assertTrue(started.exists())
             time.sleep(1.2)
             self.assertFalse(sentinel.exists())
+
+    def assert_killed(self, pid_file: Path) -> None:
+        """SIGKILL is already sent; treat a vanished or zombie orphan as terminated."""
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            try:
+                status_text = Path(f"/proc/{pid}/status").read_text()
+            except FileNotFoundError:
+                return
+            if any(line.startswith("State:") and "\tZ" in line for line in status_text.splitlines()):
+                return
+            time.sleep(0.01)
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f"forked child {pid} survived")
+
+    def test_already_reaped_launcher_skips_killpg(self) -> None:
+        """If another reaper already collected the launcher, do not signal a potentially recycled PGID."""
+        with (
+            patch("presence_core.ai.bench.os.waitid", side_effect=ChildProcessError),
+            patch("presence_core.ai.bench.os.killpg") as killpg,
+        ):
+            self.assertFalse(verify(self.task, self.reference, allow_unsandboxed=True))
+        killpg.assert_not_called()
+
+    def test_ignored_sigchld_is_rejected_before_spawn(self) -> None:
+        """SIGCHLD=SIG_IGN auto-reaps children and breaks PGID pinning; refuse before spawning."""
+        with (
+            patch("presence_core.ai.bench.signal.getsignal", return_value=signal.SIG_IGN),
+            patch("presence_core.ai.bench.subprocess.Popen") as popen,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "SIGCHLD"):
+                verify(self.task, self.reference, allow_unsandboxed=True)
+        popen.assert_not_called()
+
+    def test_detached_child_is_killed_after_launcher_exits(self) -> None:
+        launcher_code = (
+            "import os, sys, time\n"
+            "nonce = sys.stdin.readline().strip()\n"
+            "if (pid := os.fork()) == 0:\n"
+            "    os.closerange(0, 3)\n"
+            "    time.sleep(30)\n"
+            "    os._exit(0)\n"
+            "open(sys.argv[1], 'w').write(str(pid))\n"
+            "print('presencebench:pass:' + nonce, flush=True)\n"
+            "exec(sys.argv[2])\n"
+        )
+        for ending, expected in (
+            ("os._exit(0)", True),
+            ("os._exit(3)", False),
+            ("os.kill(os.getpid(), 9)", False),
+            ("os.closerange(0, 3); time.sleep(30)", False),
+        ):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as tmp:
+                pid_file = Path(tmp) / "pid"
+                launcher = (sys.executable, "-I", "-c", launcher_code, str(pid_file), ending)
+                started = time.monotonic()
+                self.assertEqual(verify(self.task, self.reference, sandbox_command=launcher, timeout=2), expected)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assert_killed(pid_file)
+
+    def test_detached_child_of_a_passing_solution_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "pid"
+            solution = (
+                "import os, time\n"
+                "if (pid := os.fork()) == 0:\n"
+                "    os.closerange(0, 3)\n"
+                "    time.sleep(30)\n"
+                "    os._exit(0)\n"
+                f"open({str(pid_file)!r}, 'w').write(str(pid))\n"
+            ) + self.reference
+            self.assertTrue(verify(self.task, solution, allow_unsandboxed=True))
+            self.assert_killed(pid_file)
+
+    def test_killing_the_group_keeps_an_exited_leaders_status(self) -> None:
+        """The kernel behaviour _run_bounded relies on: a zombie leader pins the PGID and its exit code."""
+        for status in (0, 7):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                pid_file = Path(tmp) / "pid"
+                code = (
+                    "import os, sys, time\n"
+                    "if (pid := os.fork()) == 0:\n"
+                    "    time.sleep(30)\n"
+                    "    os._exit(0)\n"
+                    "open(sys.argv[1], 'w').write(str(pid))\n"
+                    "os._exit(int(sys.argv[2]))\n"
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", "-c", code, str(pid_file), str(status)], start_new_session=True
+                )
+                os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+                os.killpg(proc.pid, signal.SIGKILL)
+                self.assertEqual(proc.wait(timeout=5), status)
+                self.assert_killed(pid_file)
 
     def test_deadline_applies_after_stdout_closes(self) -> None:
         launcher = (
