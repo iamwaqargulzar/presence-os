@@ -34,7 +34,8 @@
             "null"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "harness": {
       "type": "object",
@@ -49,7 +50,8 @@
         "version": {
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "reasoning": {
       "type": "object"

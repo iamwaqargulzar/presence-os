@@ -88,5 +88,26 @@
       "format": "date-time"
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "if": {
+    "required": [
+      "authorization_mode"
+    ],
+    "properties": {
+      "authorization_mode": {
+        "const": "ARTIFACT_BOUND"
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "artifact_hash"
+    ],
+    "properties": {
+      "artifact_hash": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
 }
