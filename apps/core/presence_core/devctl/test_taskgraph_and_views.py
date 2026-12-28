@@ -7,11 +7,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from django.http import HttpRequest, HttpResponse
-from django.test import Client, RequestFactory, SimpleTestCase
+from django.test import Client, RequestFactory, SimpleTestCase, TransactionTestCase, tag
 
 from presence_core.devctl import controller, git, views
+from presence_core.devctl.contracts import State
 from presence_core.devctl.models import DevelopmentRun
-from presence_core.devctl.taskgraph import Task, TaskGraph, depends_on, read_task_graph
+from presence_core.devctl.taskgraph import Task, TaskGraph, _exit_accepted, depends_on, read_task_graph
 from presence_core.identity.models import Person
 
 _GIT_ENV = {
@@ -117,6 +118,30 @@ class TaskGraphTests(SimpleTestCase):
                     self.assertIn("R0-010", accepted.reported)
                     self.assertTrue(set(accepted.tasks["R1-001"].depends_on) <= accepted.satisfied(set()))
 
+    def test_exit_acceptance_ignores_comments_and_code_blocks(self) -> None:
+        rejected = (
+            "<!-- Owner acceptance: ACCEPTED -->\n",
+            "<!-- report text\nOwner acceptance: ACCEPTED\n-->\n",
+            "<!-- unclosed comment\nOwner acceptance: ACCEPTED\n",
+            "Owner <!-- -->acceptance: ACCEPTED\n",
+            "```md\nOwner acceptance: ACCEPTED\n```\n",
+            "```\n```~\nOwner acceptance: ACCEPTED\n```\n",
+            "~~~\nOwner acceptance: ACCEPTED\n~~~\n",
+            "    Owner acceptance: ACCEPTED\n",
+            "\tOwner acceptance: ACCEPTED\n",
+        )
+        for body in rejected:
+            with self.subTest(body=body):
+                self.assertFalse(_exit_accepted(body))
+        for body in (
+            "Owner acceptance: ACCEPTED\n",
+            "- Owner acceptance: ACCEPTED\n",
+            "**Owner acceptance:** ACCEPTED\n",
+            "```\n<!--\n```\nOwner acceptance: ACCEPTED\n",
+        ):
+            with self.subTest(accepted=body):
+                self.assertTrue(_exit_accepted(body))
+
     def test_exit_detection_rejects_ambiguous_missing_or_skipped_exits(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -190,6 +215,137 @@ R2-010
                     self.assertEqual(task.depends_on.count(exits[release]), 1)
                 if release == "R1":
                     self.assertFalse(set(task.depends_on) <= without_exit)
+
+
+@tag("integration")
+class TaskPlanDatabaseTests(TransactionTestCase):
+    databases = {"default", "migrator"}
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "repo"
+        self.root.mkdir()
+        self.config = controller.Config(
+            repo=self.root, work_root=Path(self.tmp.name) / "runs", harness_commands={}, gate_policies={}
+        )
+        self.run_ids: list[uuid.UUID] = []
+
+    def tearDown(self) -> None:
+        DevelopmentRun.objects.using("migrator").filter(id__in=self.run_ids).delete()
+        self.tmp.cleanup()
+
+    def create_run(self, task_id: str, start: str, *, candidate: str | None = None) -> DevelopmentRun:
+        run = DevelopmentRun.objects.create(
+            task_id=task_id,
+            spec_path=f"specs/R9/{task_id}-fixture.md",
+            spec_sha256="0" * 64,
+            authority_revision={},
+            base_ref="main",
+            start_commit=start,
+            controller_id="test",
+            controller_version="test",
+            execution_profile_id="test",
+            profile_revision=1,
+            gate_policy_id="test",
+            gate_policy_revision=1,
+            started_by="operator:test",
+            state=State.PLANNED,
+        )
+        self.run_ids.append(run.id)
+        if candidate:
+            self.finish_candidate(run, candidate)
+        return run
+
+    def finish_candidate(self, run: DevelopmentRun, candidate: str) -> None:
+        lifecycle = (
+            State.READY,
+            State.LEASED,
+            State.WORKSPACE_READY,
+            State.WORKER_RUNNING,
+            State.VERIFYING,
+            State.REVIEWING,
+            State.INTEGRATING,
+        )
+        ctl = controller.Controller(self.config)
+        for state in lifecycle:
+            run.refresh_from_db()
+            ctl._move(run, state)
+        run.refresh_from_db()
+        ctl._move(
+            run,
+            State.MERGE_CANDIDATE,
+            result={"gates": [{"exit_code": 0}], "candidate": {"commit": candidate}},
+        )
+
+    def test_dependency_candidate_waits_then_blocks_stale_or_ready_when_pinned_after_merge(self) -> None:
+        _make_repo(
+            self.root,
+            {
+                "specs/R9/R9-001-fixture.md": "## Depends on\n- nothing\n",
+                "specs/R9/R9-002-next.md": "## Depends on\n- R9-001\n",
+            },
+        )
+        start = git.rev_parse(self.root, "main")
+        candidate = self.root / "candidate"
+        git.run(self.root, "worktree", "add", "-b", "candidate", str(candidate), start)
+        (candidate / "dependency.py").write_text("ready = True\n", encoding="utf-8")
+        git.run(candidate, "add", "dependency.py")
+        git.run(candidate, "commit", "-q", "-m", "dependency", env=_GIT_ENV)
+        candidate_commit = git.rev_parse(candidate, "HEAD")
+        dep = self.create_run("R9-001", start, candidate=candidate_commit)
+        dependent = self.create_run("R9-002", start)
+        cfg = controller.Config(
+            repo=self.root, work_root=Path(self.tmp.name) / "runs", harness_commands={}, gate_policies={}
+        )
+
+        controller.Controller(cfg)._plan(dependent)
+        dependent.refresh_from_db()
+        self.assertEqual(dependent.state, "PLANNED")
+        self.assertEqual(dependent.state_reason, "waiting:R9-001")
+
+        git.run(self.root, "merge", "--ff-only", "candidate", env=_GIT_ENV)
+        controller.Controller(cfg)._plan(dependent)
+        dependent.refresh_from_db()
+        self.assertEqual((dependent.state, dependent.state_reason), ("BLOCKED", "dependency_base_stale"))
+
+        submitted_after_merge = self.create_run("R9-002", git.rev_parse(self.root, "main"))
+        controller.Controller(cfg)._plan(submitted_after_merge)
+        submitted_after_merge.refresh_from_db()
+        self.assertEqual(submitted_after_merge.state, "READY")
+        dep.refresh_from_db()
+        self.assertEqual(dep.state, State.MERGE_CANDIDATE)
+
+    def test_exit_report_merged_after_submission_blocks_r1_run(self) -> None:
+        _make_repo(
+            self.root,
+            {
+                "specs/R0/R0-010-exit-audit.md": "## Depends on\n- nothing\n",
+                "specs/R1/R1-001-fixture.md": "## Depends on\n- R0-001\n",
+            },
+        )
+        start = git.rev_parse(self.root, "main")
+        dependent = self.create_run("R1-001", start)
+        report = self.root / "evidence/R0/R0-010/report.md"
+        report.parent.mkdir(parents=True)
+        report.write_text("Owner acceptance: ACCEPTED\n", encoding="utf-8")
+        git.run(self.root, "add", "evidence/R0/R0-010/report.md")
+        git.run(self.root, "commit", "-q", "-m", "accept exit", env=_GIT_ENV)
+        controller.Controller(self.config)._plan(dependent)
+        dependent.refresh_from_db()
+        self.assertEqual((dependent.state, dependent.state_reason), ("BLOCKED", "dependency_base_stale"))
+
+    def test_long_missing_dependency_reason_fits_database_column(self) -> None:
+        dependencies = "R9-010 through R9-045"
+        _make_repo(
+            self.root,
+            {"specs/R9/R9-001-fixture.md": f"## Depends on\n- {dependencies}\n"},
+        )
+        run = self.create_run("R9-001", git.rev_parse(self.root, "main"))
+        controller.Controller(self.config)._plan(run)
+        run.refresh_from_db()
+        self.assertEqual(run.state, "PLANNED")
+        self.assertLessEqual(len(run.state_reason), 200)
+        self.assertTrue(run.state_reason.endswith("..."))
 
 
 class OperatorViewTests(SimpleTestCase):
