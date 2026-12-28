@@ -139,4 +139,6 @@ jobs:
       - name: Enforce pre-bootstrap protected-paths verdict
         if: always() && steps.pre_protected.outcome == 'failure'
         shell: sh
-        run: echo "FAIL: pre-bootstrap protected-paths check failed" && exit 1
+        run: |
+          echo "FAIL: pre-bootstrap protected-paths check failed"
+          exit 1
