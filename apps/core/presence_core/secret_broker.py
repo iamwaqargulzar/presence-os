@@ -8,7 +8,11 @@ point of use. Every create and resolve is audited with caller and purpose, never
 
 import http.client
 import json
+import logging
 import re
+import socket
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +51,10 @@ class SecretStore(Protocol):
         ...
 
     def read(self, path: str, version: int) -> str: ...
+
+    def delete(self, path: str) -> None:
+        """Destroy every version of `path` and its history, so that `write` accepts the path again."""
+        ...
 
 
 @sensitive_variables()
@@ -98,6 +106,51 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise SecretUnavailable("openbao redirect refused")
 
 
+MAX_RESPONSE_BYTES = 1024 * 1024  # an OpenBao reply holds one secret; anything larger is not ours
+
+logger = logging.getLogger("presence.secrets")
+
+
+class _Request(urllib.request.Request):
+    """A request with a deadline for the whole exchange; urllib's own timeout restarts on every socket operation."""
+
+    deadline: float
+    sock: socket.socket | None = None
+
+    def cut(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class _Connection(http.client.HTTPConnection):
+    request_: _Request
+
+    def connect(self) -> None:
+        super().connect()
+        # A duplicate, because TLS and urllib both detach or close the original while the connection is still in use.
+        self.request_.sock = self.sock.dup()
+        if time.monotonic() >= self.request_.deadline:  # the watchdog fired before there was a socket to cut
+            raise TimeoutError
+
+
+class _TLSConnection(http.client.HTTPSConnection, _Connection):
+    """HTTPSConnection.connect() calls _Connection.connect() before the handshake, so the handshake is cut too."""
+
+
+class _DeadlineHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def do_open(self, http_class: Any, req: Any, **http_conn_args: Any) -> http.client.HTTPResponse:
+        def connection(host: str, **options: Any) -> _Connection:
+            tls = issubclass(http_class, http.client.HTTPSConnection)
+            conn = (_TLSConnection if tls else _Connection)(host, **options)
+            conn.request_ = req
+            return conn
+
+        return super().do_open(connection, req, **http_conn_args)
+
+
 class OpenBaoKV:
     """OpenBao KV version 2 over its HTTP API, on the internal network only (never through the Fetch Broker,
     which denies private addresses by design). The token is the runtime's own, scoped by an OpenBao policy to
@@ -130,27 +183,42 @@ class OpenBaoKV:
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),  # never via an HTTP proxy
             _NoRedirectHandler(),
+            _DeadlineHandler(),
         )
 
     def __repr__(self) -> str:
         return f"OpenBaoKV(address={self._origin!r}, mount={self.mount!r})"
 
     @sensitive_variables()
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _call(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, kind: Literal["data", "metadata"] = "data"
+    ) -> dict[str, Any]:
         # `from None` everywhere: the original error's message or frames can hold the token, the input or the reply.
         request: Any = None
         response: Any = None
+        raw: Any = None
         parsed: Any = None
+        timer: threading.Timer | None = None
         try:
-            request = urllib.request.Request(  # noqa: S310 (the address is the configured OpenBao URL)
-                f"{self.address}/v1/{self.mount}/data/{path}",
+            request = _Request(
+                f"{self.address}/v1/{self.mount}/{kind}/{path}",
                 data=json.dumps(body).encode() if body is not None else None,
                 headers={"Content-Type": "application/json"},
                 method=method,
             )
             request.add_unredirected_header("X-Vault-Token", self._token.reveal())
+            # shortcut: a slow DNS answer or several dead addresses can outlast the deadline before there is a socket to
+            # cut; resolve through fetch_broker's DNS pool if OpenBao ever gets a name that is not local.
+            request.deadline = time.monotonic() + self.timeout
+            timer = threading.Timer(self.timeout, request.cut)
+            timer.start()
             with self._opener.open(request, timeout=self.timeout) as response:
-                parsed = json.load(response)
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if time.monotonic() >= request.deadline:  # http.client reads the watchdog's cut as the end of the reply
+                raise TimeoutError
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise SecretUnavailable("openbao response too large")
+            parsed = json.loads(raw) if raw else {}  # a delete answers 204 with no body
             if not isinstance(parsed, dict):
                 raise SecretUnavailable("openbao invalid response")
             return parsed
@@ -162,10 +230,14 @@ class OpenBaoKV:
             raise SecretUnavailable(f"openbao returned HTTP {error.code}") from None
         except SecretUnavailable as error:  # a refused redirect: urllib's frames hold the reply's reason and Location
             raise SecretUnavailable(str(error)) from None
-        except http.client.HTTPException, OSError, ValueError:
+        except http.client.HTTPException, OSError, ValueError, RuntimeError:  # RuntimeError: no thread for the timer
             raise SecretUnavailable("openbao unreachable") from None
         finally:
-            body = request = response = parsed = None
+            if timer is not None:
+                timer.cancel()
+            if request is not None and request.sock is not None:
+                request.sock.close()
+            body = request = response = raw = parsed = None
 
     @sensitive_variables()
     def write(self, path: str, value: str) -> int:
@@ -198,6 +270,10 @@ class OpenBaoKV:
             return raw_value
         finally:
             outer = inner = raw_value = None
+
+    def delete(self, path: str) -> None:
+        # The metadata, not the data: after a data delete version 1 still counts, so cas=0 would refuse every retry.
+        self._call("DELETE", path, kind="metadata")
 
 
 def secret_path(tenant_id: UUID, property_key: str, environment: str, name: str) -> str:
@@ -244,11 +320,20 @@ def _create(
             raise ValueError("a secret with this name already exists here")
     path = secret_path(tenant_id, property_key, environment, name)
     version = store.write(path, value.reveal())
-    with tenant_context(tenant_id):
-        reference = SecretReference.objects.create(
-            tenant_id=tenant_id, backend=store.name, path=path, version=version, created_by=actor, **namespace
-        )
-        _audit(tenant_id, "secret.create", "success", actor, reference.pk, environment=environment)
+    # From here the path is ours (cas=0). A failed write is never compensated: the path may be another create's.
+    try:
+        with tenant_context(tenant_id):
+            reference = SecretReference.objects.create(
+                tenant_id=tenant_id, backend=store.name, path=path, version=version, created_by=actor, **namespace
+            )
+            _audit(tenant_id, "secret.create", "success", actor, reference.pk, environment=environment)
+    except BaseException:
+        try:
+            store.delete(path)
+        except Exception as error:  # the database error matters more; the type only, as a message could hold anything
+            fields = {"tenant_id": str(tenant_id), "path": path, "error": type(error).__name__}
+            logger.error("secret_orphaned", extra={"fields": fields})
+        raise
     return reference
 
 
@@ -263,7 +348,9 @@ def create(
     store: SecretStore,
     property_key: str = "",
 ) -> SecretReference:
-    """`_create`, with the value sealed first, so that no error below can report it."""
+    """`_create`, with the value sealed first, so that no error below can report it.
+
+    Call it outside a transaction: if an outer one rolls back later, the stored value stays behind."""
     try:
         sealed = SecretValue(value.reveal() if isinstance(value, SecretValue) else value)
     finally:

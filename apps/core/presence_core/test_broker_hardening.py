@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import socket
 import ssl
 import subprocess
 import sys
@@ -20,17 +21,18 @@ from pathlib import Path
 from typing import Any, ClassVar
 from unittest import mock
 
-from django.db import connections
+from django.db import DatabaseError, connections
 from django.test import SimpleTestCase, override_settings, tag
 from django.views.debug import ExceptionReporter, SafeExceptionReporterFilter
 
 from presence_core import fetch_broker, secret_broker
 from presence_core.fetch_broker import FetchError, FetchPolicy, IPAddress
+from presence_core.models import SecretReference
 from presence_core.rls_testing import TENANT_A, TenantIsolationTestCase
 from presence_core.secret_broker import OpenBaoKV, SecretUnavailable, SecretValue
 from presence_core.tenancy import tenant_context
 from presence_core.test_fetch_broker import PUBLIC, FetchBrokerTestCase, Server
-from presence_core.test_secret_broker import CaptureAll, MemoryStore
+from presence_core.test_secret_broker import CaptureAll, FakeOpenBao, MemoryStore
 
 SLOTS = 8
 URL = "http://public.example/ok"
@@ -218,12 +220,49 @@ class DnsPoolTests(FetchBrokerTestCase):
         self.assert_all_slots_free()
 
 
+class SlowConnectTests(FetchBrokerTestCase):
+    """The time a connect takes comes out of the whole-fetch deadline; the later steps get only what is left."""
+
+    def fetch_after_connect(self, url: str, delay: float) -> tuple[socket.socket, socket.socket, float]:
+        """Fetch with a 1 s limit from a peer that takes `delay` to connect and then never sends a byte."""
+        ours, peer = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(peer.close)
+
+        def connect(address: IPAddress, port: int, timeout: float) -> socket.socket:
+            ours.settimeout(timeout)
+            time.sleep(delay)
+            return ours
+
+        tls = ssl.create_default_context()
+        started = time.monotonic()
+        with self.assertRaises(FetchError) as caught:
+            self.fetch(url, FetchPolicy(timeout=1.0, deny_networks=()), connector=connect, tls=tls)
+        self.assertEqual(caught.exception.reason, "timeout")
+        self.assertEqual(self.decisions[-1]["reason"], "timeout")
+        return ours, peer, time.monotonic() - started
+
+    def test_handshake_and_headers_get_only_the_remaining_time(self) -> None:
+        for url in ("https://public.example/ok", URL):
+            with self.subTest(url):
+                sock, _, elapsed = self.fetch_after_connect(url, 0.8)
+                self.assertLess(elapsed, 1.5, "a second full timeout would end at 1.8 s")
+                self.assertLessEqual(sock.gettimeout() or 99, 0.2)
+
+    def test_connect_that_uses_the_whole_time_sends_nothing(self) -> None:
+        sock, peer, _ = self.fetch_after_connect(URL, 1.05)
+        self.assertEqual(sock.fileno(), -1, "the socket was left open")
+        self.assertEqual(peer.recv(1), b"")
+
+
 class RawServer(Server):
-    """Answers every request with the same raw bytes and records the token each request carried."""
+    """Answers every request with the same raw bytes, then `trickle` one byte at a time, and records the token each
+    request carried."""
 
     def __init__(self, raw: bytes = b"") -> None:
         super().__init__(("127.0.0.1", 0), RawHandler)
         self.raw = raw
+        self.trickle = b""
         self.tokens: list[str | None] = []
 
     def __enter__(self) -> RawServer:
@@ -245,6 +284,9 @@ class RawHandler(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         self.server.tokens.append(self.headers.get("X-Vault-Token"))
         self.wfile.write(self.server.raw)
+        for byte in self.server.trickle:
+            time.sleep(0.05)
+            self.wfile.write(bytes([byte]))
 
     do_POST = do_GET
 
@@ -262,6 +304,20 @@ def secret_reply(value: Any) -> bytes:
 
 def redirect(code: int, target: RawServer) -> bytes:
     return f"HTTP/1.1 {code} Moved\r\nLocation: {target.address()}/\r\n\r\n".encode()
+
+
+class KvV2(FakeOpenBao):
+    """FakeOpenBao with the deletes of KV version 2, as seen on OpenBao 2.7.4."""
+
+    stored: ClassVar[dict[str, Any]] = {}
+
+    def do_DELETE(self) -> None:
+        if "/metadata/" in self.path:
+            self.stored.pop(self.path.replace("/metadata/", "/data/"), None)
+        else:
+            self.stored[self.path] = None  # a deleted version still counts, so cas=0 keeps failing
+        self.send_response(204)
+        self.end_headers()
 
 
 BAD_STATUS = f"{SECRET} {TOKEN}\r\n\r\n".encode()  # http.client quotes this line in its BadStatusLine message
@@ -372,6 +428,78 @@ class SecretErrorReportTests(SimpleTestCase):
             taken = "a secret with this name already exists here"
             self.reported(functools.partial(create, store, "smtp"), ValueError, taken)
 
+    def test_failed_cleanup_keeps_the_database_error_and_hides_the_value(self) -> None:
+        with (
+            RawServer(reply({"data": {"version": 1}})) as server,  # it answers a DELETE with 501
+            mock.patch.object(secret_broker, "tenant_context", lambda tenant_id: nullcontext()),
+            mock.patch.object(secret_broker, "SecretReference") as model,
+            self.assertLogs("presence.secrets", "ERROR") as logs,
+        ):
+            model.objects.filter.return_value.exists.return_value = False
+            model.objects.create.side_effect = DatabaseError("insert failed")
+            store = OpenBaoKV(server.address(), TOKEN)
+
+            def create() -> None:
+                secret_broker.create(
+                    TENANT_A, name="smtp", value=SECRET, environment="production", actor="a", store=store
+                )
+
+            self.reported(create, DatabaseError, "insert failed")
+        self.assertEqual([record.getMessage() for record in logs.records], ["secret_orphaned"])
+
+    def test_oversized_reply_is_refused(self) -> None:
+        limit = secret_broker.MAX_RESPONSE_BYTES
+        with RawServer() as server:
+            store = OpenBaoKV(server.address(), TOKEN)
+            body = json.dumps({"data": {"version": 1, "data": {"value": SECRET}}}).encode().ljust(limit)
+            server.raw = b"HTTP/1.1 200 OK\r\n\r\n" + body
+            self.assertEqual(store.read("p", 1), SECRET)  # exactly at the limit
+            for headers in (b"", b"Content-Length: %d\r\n" % (limit + 1)):
+                with self.subTest(headers=headers):
+                    server.raw = b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body + b" "
+                    self.assert_write_fails(store, "openbao response too large")
+                    self.assert_read_fails(store, "openbao response too large")
+
+    def assert_trickle_is_cut(self, server: RawServer, store: OpenBaoKV) -> None:
+        """Every byte arrives well inside the socket timeout, so only a deadline for the whole exchange ends it."""
+        complete = reply({"data": {"version": 1, "data": {"value": SECRET}}})  # usable, if the cut went unnoticed
+        store.timeout = 0.5
+        server.trickle = b" " * 100  # 5 s
+        for part, raw in {
+            "headers": b"HTTP/1.1 200 OK\r\nX-Slow:",
+            "body": complete,
+            "content_length_body": b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n",
+        }.items():
+            server.raw = raw
+            for call in (self.assert_write_fails, self.assert_read_fails):
+                with self.subTest(part=part, call=call.__name__):
+                    started = time.monotonic()
+                    call(store, UNREACHABLE)
+                    self.assertLess(time.monotonic() - started, 2.5)
+
+    def test_trickled_reply_is_cut_at_the_deadline(self) -> None:
+        with RawServer() as server:
+            self.assert_trickle_is_cut(server, OpenBaoKV(server.address(), TOKEN))
+
+    def test_call_leaves_no_watchdog_or_socket_behind(self) -> None:
+        requests: list[secret_broker._Request] = []
+        with RawServer(secret_reply(SECRET)) as server:
+            store = OpenBaoKV(server.address(), TOKEN)
+            real = store._opener.open
+
+            def spy(request: secret_broker._Request, timeout: float) -> Any:
+                requests.append(request)
+                return real(request, timeout=timeout)
+
+            with mock.patch.object(store._opener, "open", spy):
+                store.read("p", 1)
+        sock = requests[0].sock
+        assert sock is not None  # noqa: S101 (narrows the type)
+        self.assertEqual(sock.fileno(), -1)
+        for thread in threading.enumerate():
+            if isinstance(thread, threading.Timer):
+                self.assertTrue(thread.finished.is_set())
+
     def test_unreachable_store(self) -> None:
         store = OpenBaoKV("http://127.0.0.1:8200", TOKEN)
         with mock.patch.object(store._opener, "open", side_effect=OSError(f"down {TOKEN}")):
@@ -457,7 +585,7 @@ class SecretErrorReportTests(SimpleTestCase):
                         # `caught` keeps the HTTPError alive through __context__, so its cleanup cannot close them.
                         self.assertEqual((response.closed, stream.closed), (True, True), caught.exception)
 
-    def test_https_to_http_redirect_is_refused(self) -> None:
+    def test_https_refuses_a_redirect_to_http_and_keeps_the_deadline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, RawServer(secret_reply("other")) as target:
             cert, key = Path(tmp, "cert.pem"), Path(tmp, "key.pem")
             subprocess.run(  # noqa: S603 (fixed arguments, a test-only certificate)
@@ -478,7 +606,8 @@ class SecretErrorReportTests(SimpleTestCase):
                     store = OpenBaoKV(origin.address("https"), TOKEN)
                 self.assert_write_fails(store, "openbao redirect refused")
                 self.assert_read_fails(store, "openbao redirect refused")
-            self.assertEqual((origin.tokens, target.tokens), ([TOKEN, TOKEN], []))
+                self.assertEqual((origin.tokens, target.tokens), ([TOKEN, TOKEN], []))
+                self.assert_trickle_is_cut(origin, store)
 
     def test_only_a_non_empty_string_is_a_secret(self) -> None:
         message = "secret value must be a non-empty string"
@@ -589,3 +718,57 @@ class SecretBrokerDatabaseTests(TenantIsolationTestCase):
         results = self.dump("SELECT result FROM audit.tenant_event WHERE action = 'secret.resolve'")
         self.assertEqual(json.loads(results), [["failure"]] * len(replies))
         self.assert_no_trace()
+
+    def assert_failed_create_can_be_retried(self, store: MemoryStore | OpenBaoKV, stored: Callable[[], int]) -> None:
+        before = stored()
+        fields: dict[str, Any] = {"environment": "production", "actor": "operator:op-1", "store": store}
+        for step, target in {"insert": (SecretReference.objects, "create"), "audit": (secret_broker, "_audit")}.items():
+            with self.subTest(step=step, store=type(store).__name__):
+                error = DatabaseError(f"{step} failed")
+                with mock.patch.object(*target, side_effect=error), self.assertRaises(DatabaseError) as caught:
+                    secret_broker.create(TENANT_A, name=step, value=SECRET, **fields)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(stored(), before, "the secret was orphaned")
+                with tenant_context(TENANT_A):
+                    self.assertFalse(SecretReference.objects.filter(name=step).exists())
+                reference = secret_broker.create(TENANT_A, name=step, value=SECRET, **fields)
+                value = secret_broker.resolve(TENANT_A, reference.pk, caller="c", purpose="p", store=store)
+                self.assertEqual(value.reveal(), SECRET)
+                before = stored()
+                with tenant_context(TENANT_A, using="migrator"):  # so the next store can use the name
+                    SecretReference.objects.using("migrator").filter(pk=reference.pk).delete()
+        self.assert_no_trace()
+
+    def test_failed_create_leaves_no_orphan_and_can_be_retried(self) -> None:
+        self.assert_failed_create_can_be_retried(self.store, lambda: len(self.store.data))
+        KvV2.stored.clear()
+        with Server(("127.0.0.1", 0), KvV2) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            store = OpenBaoKV(f"http://127.0.0.1:{server.server_address[1]}", "test-token")
+            self.assert_failed_create_can_be_retried(store, lambda: len(KvV2.stored))
+            server.shutdown()
+
+    def test_failed_cleanup_does_not_mask_the_database_error(self) -> None:
+        error = DatabaseError("audit failed")
+        with (
+            mock.patch.object(secret_broker, "_audit", side_effect=error),
+            mock.patch.object(self.store, "delete", side_effect=RuntimeError(f"{SECRET} {TOKEN}")),
+            self.assertRaises(DatabaseError) as caught,
+        ):
+            secret_broker.create(
+                TENANT_A, name="orphan", value=SECRET, environment="production", actor="a", store=self.store
+            )
+        self.assertIs(caught.exception, error)
+        logged = [line for line in self.capture.lines if "secret_orphaned" in line]
+        self.assertEqual(len(logged), 1)
+        self.assertIn(secret_broker.secret_path(TENANT_A, "", "production", "orphan"), logged[0])
+        self.assert_no_trace()
+
+    def test_refused_write_never_deletes_the_other_creates_secret(self) -> None:
+        path = secret_broker.secret_path(TENANT_A, "", "production", "raced")
+        self.store.write(path, "the other create won")
+        with self.assertRaises(SecretUnavailable):
+            secret_broker.create(
+                TENANT_A, name="raced", value=SECRET, environment="production", actor="a", store=self.store
+            )
+        self.assertEqual(self.store.data[(path, 1)], "the other create won")

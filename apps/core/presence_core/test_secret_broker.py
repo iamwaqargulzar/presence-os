@@ -50,6 +50,9 @@ class MemoryStore:
             raise SecretUnavailable("openbao unreachable")
         return self.data[(path, version)]
 
+    def delete(self, path: str) -> None:
+        self.data = {key: value for key, value in self.data.items() if key[0] != path}
+
 
 class SecretValueTests(SimpleTestCase):
     def test_value_never_prints_formats_or_serializes(self) -> None:

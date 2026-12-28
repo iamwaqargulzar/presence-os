@@ -436,6 +436,11 @@ def _request(
         sock = connector(address, target.port, remaining)
     except OSError:
         raise FetchError("connect") from None
+    remaining = deadline - time.monotonic()  # connect time counts against the whole-fetch deadline
+    if remaining <= 0:
+        sock.close()
+        raise FetchError("timeout")
+    sock.settimeout(remaining)
     # A watchdog shuts the current socket at the deadline, so a server that trickles bytes (TLS handshake, headers
     # or body) cannot hold the fetch open. It holds a list because wrapping for TLS replaces the socket object.
     current = [sock]
