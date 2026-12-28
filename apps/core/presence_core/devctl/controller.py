@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from django.conf import settings
-from django.db import IntegrityError, connection, transaction
+from django.db import DEFAULT_DB_ALIAS, IntegrityError, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 
@@ -277,8 +277,7 @@ def approve(run_id: uuid.UUID, operator: str, using: str) -> RunApproval:
             approved_by=operator,
             expires_at=timezone.now() + timedelta(hours=APPROVAL_HOURS),
         )
-    with transaction.atomic():
-        _audit(run, "devctl.run_approved", "success", operator, {"approval_id": str(approval.id)})
+        _audit(run, "devctl.run_approved", "success", operator, {"approval_id": str(approval.id)}, using=using)
     return approval
 
 
@@ -294,6 +293,15 @@ def live_approval(run: DevelopmentRun) -> RunApproval | None:
         .order_by("-expires_at")
         .first()
     )
+
+
+def _sanitize_json_str(value: str) -> str:
+    """Replace characters PostgreSQL jsonb cannot encode (NUL and lone surrogates)."""
+    return "".join("�" if ch == "\x00" or 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in value)
+
+
+def _has_invalid_json_path(paths: Sequence[str]) -> bool:
+    return any(any(ch == "\x00" or 0xD800 <= ord(ch) <= 0xDFFF for ch in path) for path in paths)
 
 
 def request_cancel(run_id: uuid.UUID, actor: str) -> DevelopmentRun:
@@ -319,12 +327,27 @@ def requeue(run_id: uuid.UUID, actor: str, execution_profile_id: str | None = No
         if run.state not in (State.BUDGET_EXHAUSTED, State.BLOCKED, State.ORPHANED):
             raise Refused(f"state:{run.state}")
         fields = ["state", "state_reason", "version", "updated_at"]
-        if execution_profile_id and execution_profile_id != run.execution_profile_id:
-            profile = _profile(execution_profile_id)
-            _check_profile(profile, run.started_by)
+        profile_id = execution_profile_id or run.execution_profile_id
+        profile = _profile(profile_id)
+        _check_profile(profile, run.started_by)
+        if profile_id != run.execution_profile_id:
             run.execution_profile_id, run.profile_revision, run.pins = profile.id, profile.revision, _pins(profile)
             run.worker_session_id, run.approval_id = "", None  # an approval names one profile (E-061)
             fields += ["execution_profile_id", "profile_revision", "pins", "worker_session_id", "approval_id"]
+        else:
+            if profile.revision != run.profile_revision:
+                old_cc = run.pins.get("credential_class")
+                new_pins = _pins(profile)
+                if CredentialClass.OPERATOR_SUBSCRIPTION in (old_cc, new_pins.get("credential_class")):
+                    raise Refused("subscription_profile_revision_changed")
+                changed_identity = any(
+                    run.pins.get(key) != new_pins.get(key) for key in ("harness", "credential_class", "credential_ref")
+                )
+                run.profile_revision, run.pins, run.approval_id = profile.revision, new_pins, None
+                fields += ["profile_revision", "pins", "approval_id"]
+                if changed_identity:
+                    run.worker_session_id = ""
+                    fields.append("worker_session_id")
         old = run.state
         run.state, run.state_reason = State.READY, "requeued"
         run.version += 1
@@ -333,7 +356,15 @@ def requeue(run_id: uuid.UUID, actor: str, execution_profile_id: str | None = No
     return run
 
 
-def _audit(run: DevelopmentRun, action: str, result: str, actor: str, detail: Mapping[str, Any]) -> None:
+def _audit(
+    run: DevelopmentRun,
+    action: str,
+    result: str,
+    actor: str,
+    detail: Mapping[str, Any],
+    *,
+    using: str = DEFAULT_DB_ALIAS,
+) -> None:
     append_audit(
         AuditEvent(
             action=action,
@@ -345,7 +376,8 @@ def _audit(run: DevelopmentRun, action: str, result: str, actor: str, detail: Ma
             harness=run.pins.get("harness"),
             model=run.pins.get("model"),
             detail={"spec_sha256": run.spec_sha256, "start_commit": run.start_commit, **detail},
-        )
+        ),
+        using=using,
     )
 
 
@@ -742,7 +774,7 @@ class Controller:
                 path.rename(target)
             except OSError:
                 raise Refused("legacy_session_state_invalid") from None
-            names.append(redact(path.relative_to(state).as_posix())[0])
+            names.append(_sanitize_json_str(redact(path.relative_to(state).as_posix())[0]))
         run.result |= {"state_owner": self._state_owner(run), "session_established": run.worker_session_id}
         with transaction.atomic():
             _audit(run, "devctl.legacy_session_adopted", "success", "service:devctl", {"quarantined": names[:50]})
@@ -779,7 +811,12 @@ class Controller:
             return
         # Never start or resume a session in a workspace whose changes could steer the harness or the gates: the
         # harness would read them (CLAUDE.md, .claude/, .mcp.json) before the controller verifies anything.
-        if touched := self._worker_change(run)[2]:
+        _, files, touched = self._worker_change(run)
+        if _has_invalid_json_path(files) or _has_invalid_json_path(touched):
+            self._move(run, State.WORKER_FAILED, "invalid_changed_filename", result=run.result, process_group_id=None)
+            return
+        touched = [_sanitize_json_str(path) for path in touched]
+        if touched:
             self._move(
                 run,
                 State.WORKER_FAILED,
@@ -789,7 +826,14 @@ class Controller:
             )
             return
         self._isolate_state(run)
-        if unexpected := self._sweep_state(run, before_launch=True):
+        unexpected = self._sweep_state(run, before_launch=True)
+        if _has_invalid_json_path(unexpected):
+            self._move(
+                run, State.WORKER_FAILED, "invalid_persistent_state_path", result=run.result, process_group_id=None
+            )
+            return
+        unexpected = [_sanitize_json_str(path) for path in unexpected]
+        if unexpected:
             self._move(
                 run,
                 State.WORKER_FAILED,
@@ -881,6 +925,8 @@ class Controller:
                 raise StaleRun(str(run.id))
             credential = parse_credential_class(locked.pins.get("credential_class"))
             profile = ExecutionProfile.objects.filter(id=locked.execution_profile_id).first()
+            if profile is None or profile.status not in EVALUABLE or profile.revision != locked.profile_revision:
+                raise Refused("execution_profile_unavailable_or_changed")
             if spec.credential_class != credential or (
                 profile is not None and parse_credential_class(profile.credential_class) is not credential
             ):
@@ -1298,7 +1344,16 @@ class Controller:
             raise
 
     def _verify_change(self, run: DevelopmentRun, verify: Path) -> None:
-        diff, files, touched = self._worker_change(run)
+        try:
+            diff, files, touched = self._worker_change(run)
+            if _has_invalid_json_path(files) or _has_invalid_json_path(touched):
+                self._move(run, State.GATE_FAILED, "invalid_changed_filename", result=run.result)
+                return
+        except UnicodeError:
+            self._move(run, State.GATE_FAILED, "invalid_changed_filename", result=run.result)
+            return
+        files = [_sanitize_json_str(name) for name in files]
+        touched = [_sanitize_json_str(name) for name in touched]
         result: dict[str, Any] = run.result | {
             "changed_files": files,
             "protected_touched": touched,
@@ -1391,6 +1446,7 @@ class Controller:
                 )
                 code: int | None = code_int
                 tail, _ = redact(stdout.decode(errors="replace")[-2000:] + stderr.decode(errors="replace")[-2000:])
+                tail = tail.encode("utf-8", errors="replace").decode("utf-8").replace("\x00", "�")
             except subprocess.TimeoutExpired:
                 code, tail = None, "timeout"
             finally:
@@ -1452,7 +1508,9 @@ class Controller:
         self._fence(claimed)
         if self._stop_sandbox(run):
             return True
-        self._release(run)  # so that the next try stops it again
+        TaskLease.objects.filter(run=run, holder=self.holder, released_at__isnull=True).update(
+            expires_at=timezone.now() - timedelta(seconds=1)
+        )
         return False
 
     def _claim_recovery(

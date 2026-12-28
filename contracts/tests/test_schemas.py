@@ -34,6 +34,15 @@ class ContractSchemaTests(unittest.TestCase):
                     validator_for(schema)(schema).validate(record)
                     self.assertEqual(path.name, f"{record['id']}.v{record['revision']}.json")
 
+    def test_provenance_and_run_limits_reject_unknown_fields(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "schemas"
+        provenance = json.loads((root / "run-provenance.schema.json").read_text())
+        development_run = json.loads((root / "development-run.schema.json").read_text())
+        self.assertFalse(provenance["properties"]["controller"]["additionalProperties"])
+        self.assertFalse(provenance["properties"]["gate_policy"]["additionalProperties"])
+        self.assertFalse(provenance["properties"]["pins"]["additionalProperties"])
+        self.assertFalse(development_run["properties"]["limits"]["additionalProperties"])
+
 
 if __name__ == "__main__":
     unittest.main()

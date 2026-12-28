@@ -102,6 +102,7 @@ _SECRET_SCAN_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", ".next", "_
 _SECRET_SCAN_SKIP_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".pdf", ".zip"})
 _IO_JSON_ERRORS = (OSError, ValueError)
 _TOML_ERRORS = (OSError, tomllib.TOMLDecodeError)
+_LOCK_READ_ERRORS = (OSError, UnicodeDecodeError)
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,8 @@ def load_reviews(path: Path) -> tuple[dict[tuple[str, str], LicenseReview], list
 
 def is_refused_token(token: str) -> bool:
     upper = token.strip().upper()
+    if re.match(r"^(?:A?GPL|SSPL|BUSL)", upper):
+        return True
     if upper.startswith("LGPL"):
         return False
     return any(upper == p or upper.startswith(f"{p}-") or upper.startswith(f"{p} ") for p in REFUSED_PREFIXES)
@@ -469,8 +472,55 @@ def _check_npm_configs(web_dir: Path, root: Path) -> list[Violation]:
     for ws in (root / "pnpm-workspace.yaml", web_dir / "pnpm-workspace.yaml"):
         if ws.exists():
             text = ws.read_text(encoding="utf-8")
-            if re.search(r"(?i)registry|onlyBuiltDependencies|patchedDependencies", text):
-                violations.append(Violation("npm-source", f"{ws}: unreviewed workspace package policy overrides"))
+            allowed_keys = {
+                "packages",
+                "catalog",
+                "catalogs",
+                "neverBuiltDependencies",
+                "peerDependencyRules",
+                "supportedArchitectures",
+                "ignoredBuiltDependencies",
+            }
+            forbidden = (
+                r"(?i)\b(?:pnpmfile|overrides|registry|registries|onlyBuiltDependencies|patchedDependencies|"
+                r"allowBuilds|dangerouslyAllowAllBuilds)\b"
+            )
+            content_lines = [re.split(r"\s+#", raw, maxsplit=1)[0] for raw in text.splitlines()]
+            if any(re.search(forbidden, line) for line in content_lines):
+                violations.append(Violation("npm-source", f"{ws}: forbidden build/registry key mention"))
+            root_key_seen = False
+            for lineno, raw in enumerate(text.splitlines(), 1):
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                uncommented = re.split(r"\s+#", raw, maxsplit=1)[0]
+                if re.search(r"\\[xXuU]", uncommented):
+                    violations.append(Violation("npm-source", f"{ws}:{lineno}: YAML escapes are disallowed"))
+                if re.search(r"(?:^|[,{]\s*)['\"][^'\"]+['\"]\s*:", uncommented):
+                    violations.append(Violation("npm-source", f"{ws}:{lineno}: quoted workspace keys are disallowed"))
+                if "{" in uncommented or "}" in uncommented:
+                    violations.append(Violation("npm-source", f"{ws}:{lineno}: inline flow mappings are disallowed"))
+                # This file has only a small, auditable subset of YAML. Reject flow maps,
+                # quoted keys, inline comments, and other non-allowlisted top-level forms.
+                if raw.startswith((" ", "\t")):
+                    if not root_key_seen:
+                        violations.append(
+                            Violation("npm-source", f"{ws}:{lineno}: indented content before first root key")
+                        )
+                    continue
+                match = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*):(?:\s*|\s+#.*)?", uncommented)
+                if not match or match.group(1) not in allowed_keys:
+                    violations.append(
+                        Violation("npm-source", f"{ws}:{lineno}: unknown or unsafe workspace key/form {line!r}")
+                    )
+                if re.search(
+                    r"(?:^|[{,]\s*)['\"]?(?:onlyBuiltDependencies|patchedDependencies|allowBuilds|"
+                    r"dangerouslyAllowAllBuilds|registry)['\"]?\s*:",
+                    raw,
+                ):
+                    violations.append(Violation("npm-source", f"{ws}:{lineno}: forbidden workspace policy key"))
+                if match and match.group(1) in allowed_keys:
+                    root_key_seen = True
     return violations
 
 
@@ -481,7 +531,7 @@ def check_pnpm_lock(lock_path: Path, web_dir: Path, root: Path) -> tuple[int, li
         return 0, violations
     try:
         lines = lock_path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+    except _LOCK_READ_ERRORS as exc:
         violations.append(Violation("npm-source", f"unreadable pnpm-lock.yaml: {exc}"))
         return 0, violations
 
@@ -489,32 +539,186 @@ def check_pnpm_lock(lock_path: Path, web_dir: Path, root: Path) -> tuple[int, li
     current_pkg: str | None = None
     pkg_lines: list[str] = []
     checked = 0
+    top_keys = {
+        "lockfileVersion",
+        "settings",
+        "overrides",
+        "packageExtensions",
+        "patchedDependencies",
+        "importers",
+        "packages",
+        "snapshots",
+        "catalogs",
+    }
+    document_seen = False
+    document_count = 0
+    document_has_lock_version = False
+
+    def _check_res_fields(pkg_name: str, fields: dict[str, str], *, is_node_runtime: bool) -> None:
+        allowed_keys = (
+            {"integrity", "tarball", "url", "type", "archive", "bin", "prefix"}
+            if is_node_runtime
+            else {"integrity", "tarball", "url"}
+        )
+        for key in fields:
+            if key not in allowed_keys:
+                violations.append(Violation("npm-source", f"{pkg_name}: disallowed resolution key {key!r}"))
+        integrity = fields.get("integrity", "").strip("'\"")
+        if not re.fullmatch(r"sha(?:256|384|512)-[A-Za-z0-9+/=]+", integrity) or not _has_valid_sri(
+            f"integrity: {integrity}"
+        ):
+            violations.append(Violation("npm-source", f"{pkg_name}: missing or invalid integrity hash"))
+        for url_key in ("tarball", "url"):
+            if url_key in fields:
+                url = fields[url_key].strip("'\"")
+                parsed = urlparse(url)
+                allowed = ALLOWED_NODE_RUNTIME_HOSTS if is_node_runtime else ALLOWED_NPM_HOSTS
+                if parsed.scheme != "https" or parsed.hostname not in allowed:
+                    violations.append(Violation("npm-source", f"{pkg_name}: disallowed resolution URL {url!r}"))
 
     def finalize(pkg_name: str, block: list[str]) -> None:
         nonlocal checked
         checked += 1
-        body = "\n".join(block)
-        is_node_runtime = pkg_name.startswith("node@runtime:")
-        if not _has_valid_sri(body):
-            violations.append(Violation("npm-source", f"{pkg_name}: missing or invalid integrity hash"))
+        body = "\n".join(re.split(r"\s+#", line, maxsplit=1)[0] for line in block)
         for bad_marker in ("git+", "github:", "gitlab:", "bitbucket:", "file:", "link:"):
             if bad_marker in body:
                 violations.append(Violation("npm-source", f"{pkg_name}: disallowed non-registry source ({bad_marker})"))
-        for match in re.finditer(r"""['"]?(?:tarball|url)['"]?\s*:\s*['"]?([^\s'",}]+)""", body):
-            url = match.group(1)
-            parsed = urlparse(url)
-            allowed = ALLOWED_NODE_RUNTIME_HOSTS if is_node_runtime else ALLOWED_NPM_HOSTS
-            if parsed.scheme != "https" or parsed.hostname not in allowed:
-                violations.append(Violation("npm-source", f"{pkg_name}: disallowed resolution URL {url!r}"))
-        if re.search(r"""['"]?(?:commit|directory)['"]?\s*:""", body):
-            violations.append(Violation("npm-source", f"{pkg_name}: git/local directory resolution disallowed"))
+        is_node_runtime = pkg_name.startswith("node@runtime:")
+        res_start: int | None = None
+        for idx, raw in enumerate(block):
+            if re.search(r"\\[xXuU]", raw) or re.search(r"(?:^|[\s,{])[&*][A-Za-z0-9_-]+|(?:^|[\s,{])<<\s*:", raw):
+                violations.append(
+                    Violation("npm-source", f"{pkg_name}: disallowed YAML escape/anchor/merge in package")
+                )
+            indent = len(raw) - len(raw.lstrip())
+            content = raw.strip()
+            if indent == 4 and re.match(r"^resolution\s*:", content):
+                if res_start is not None:
+                    violations.append(Violation("npm-source", f"{pkg_name}: duplicate resolution key"))
+                res_start = idx
+        if res_start is None:
+            violations.append(Violation("npm-source", f"{pkg_name}: missing resolution block"))
+            return
+        res_header = block[res_start].strip()
+        after_colon = res_header.split(":", 1)[1].strip()
+        if after_colon:
+            # Strict single-line flow mapping: `{key: value, ...}` with no comments, escapes, or unclosed braces.
+            if not (after_colon.startswith("{") and after_colon.endswith("}")) or "#" in after_colon:
+                violations.append(Violation("npm-source", f"{pkg_name}: malformed flow resolution {after_colon!r}"))
+                return
+            inner = after_colon[1:-1].strip()
+            if "{" in inner or "}" in inner:
+                violations.append(Violation("npm-source", f"{pkg_name}: nested braces in flow resolution disallowed"))
+                return
+            fields: dict[str, str] = {}
+            for item in inner.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                pair = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.+)", item)
+                if not pair:
+                    violations.append(Violation("npm-source", f"{pkg_name}: invalid flow resolution entry {item!r}"))
+                    return
+                key, val = pair.group(1), pair.group(2).strip()
+                if key in fields:
+                    violations.append(Violation("npm-source", f"{pkg_name}: duplicate resolution key {key!r}"))
+                    return
+                fields[key] = val
+            _check_res_fields(pkg_name, fields, is_node_runtime=is_node_runtime)
+            return
 
-    for raw_line in lines:
+        # Block form (`resolution:` followed by indented sub-lines, e.g. node@runtime variants).
+        sub_lines: list[tuple[int, str]] = []
+        for raw in block[res_start + 1 :]:
+            indent = len(raw) - len(raw.lstrip())
+            if indent <= 4:
+                break
+            if "#" in raw or "{" in raw or "}" in raw:
+                violations.append(
+                    Violation("npm-source", f"{pkg_name}: disallowed comment/flow inside block resolution")
+                )
+                return
+            sub_lines.append((indent, raw.strip()))
+        if not sub_lines:
+            violations.append(Violation("npm-source", f"{pkg_name}: empty resolution block"))
+            return
+        if is_node_runtime and any(c == "type: variations" for _, c in sub_lines):
+            variant_fields: list[dict[str, str]] = []
+            cur_variant: dict[str, str] | None = None
+            variant_indent = 0
+            for indent, content in sub_lines:
+                if content == "- resolution:":
+                    if cur_variant is not None:
+                        variant_fields.append(cur_variant)
+                    cur_variant = {}
+                    variant_indent = indent
+                    continue
+                if cur_variant is not None:
+                    if indent <= variant_indent + 2:
+                        variant_fields.append(cur_variant)
+                        cur_variant = None
+                        continue
+                    if indent == variant_indent + 4:
+                        pair = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)", content)
+                        if not pair:
+                            violations.append(
+                                Violation("npm-source", f"{pkg_name}: invalid variant resolution line {content!r}")
+                            )
+                            return
+                        cur_variant[pair.group(1)] = pair.group(2).strip()
+            if cur_variant is not None:
+                variant_fields.append(cur_variant)
+            if not variant_fields:
+                violations.append(Violation("npm-source", f"{pkg_name}: node runtime has no variant resolutions"))
+                return
+            for vf in variant_fields:
+                _check_res_fields(pkg_name, vf, is_node_runtime=True)
+        else:
+            block_fields: dict[str, str] = {}
+            for _, content in sub_lines:
+                pair = re.fullmatch(r"([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.+)", content)
+                if not pair:
+                    violations.append(Violation("npm-source", f"{pkg_name}: invalid block resolution line {content!r}"))
+                    return
+                block_fields[pair.group(1)] = pair.group(2).strip()
+            _check_res_fields(pkg_name, block_fields, is_node_runtime=is_node_runtime)
+
+    for lineno, raw_line in enumerate(lines, 1):
+        if raw_line.lstrip().startswith("#"):
+            continue
+        if re.search(r"(?:^|[\s,{])[&*][A-Za-z0-9_-]+|(?:^|[\s,{])<<\s*:", raw_line):
+            violations.append(Violation("npm-source", f"YAML anchor/alias/merge key disallowed at line {lineno}"))
         if not raw_line.startswith(" ") and raw_line.strip():
+            stripped_top = raw_line.strip()
+            if stripped_top == "---":
+                if document_seen:
+                    if not document_has_lock_version:
+                        violations.append(
+                            Violation("npm-source", f"incomplete pnpm-lock.yaml document before line {lineno}")
+                        )
+                    document_count += 1
+                    if document_count > 2:
+                        violations.append(
+                            Violation("npm-source", "more than two pnpm-lock.yaml documents are disallowed")
+                        )
+                else:
+                    document_seen = True
+                document_has_lock_version = False
+                in_packages = False
+                continue
+            top_match = re.match(r"^([A-Za-z][A-Za-z0-9_-]*):(?:\s|$)", stripped_top)
+            if not top_match or top_match.group(1) not in top_keys:
+                violations.append(Violation("npm-source", f"unknown or quoted top-level key: {stripped_top!r}"))
+            elif top_match.group(1) == "lockfileVersion":
+                if not re.fullmatch(r"lockfileVersion:\s*['\"]?9\.0['\"]?", stripped_top):
+                    violations.append(Violation("npm-source", f"unsupported lockfile version at line {lineno}"))
+                document_has_lock_version = True
             if current_pkg is not None:
                 finalize(current_pkg, pkg_lines)
                 current_pkg, pkg_lines = None, []
-            in_packages = raw_line.strip() == "packages:"
+            in_packages = raw_line == "packages:"
+            if stripped_top.startswith("packages") and not in_packages:
+                violations.append(Violation("npm-source", f"unsafe packages header at line {lineno}: {stripped_top!r}"))
             continue
         if not in_packages or not raw_line.strip() or raw_line.lstrip().startswith("#"):
             continue
@@ -522,21 +726,37 @@ def check_pnpm_lock(lock_path: Path, web_dir: Path, root: Path) -> tuple[int, li
             if current_pkg is not None:
                 finalize(current_pkg, pkg_lines)
             stripped = raw_line.strip()
-            # Handle both multi-line `pkg:` and inline `pkg: {...}` entries (review M4).
+            # Inline package entries (`pkg: {...}`) are rejected so resolution parsing cannot be spoofed.
             if stripped.endswith(":"):
                 current_pkg = stripped[:-1].strip("'\"")
                 pkg_lines = []
-            elif ": " in stripped:
-                key_part, _, rest_part = stripped.partition(": ")
-                current_pkg = key_part.strip("'\"")
-                pkg_lines = [rest_part]
             else:
-                violations.append(Violation("npm-source", f"unparsed package line in pnpm-lock.yaml: {stripped!r}"))
+                violations.append(
+                    Violation("npm-source", f"inline or malformed package line in pnpm-lock.yaml: {stripped!r}")
+                )
                 current_pkg, pkg_lines = None, []
-        elif current_pkg is not None:
-            pkg_lines.append(raw_line)
+        elif current_pkg is not None and raw_line.startswith("    "):
+            # Package metadata is nested four spaces. A second package selector at this
+            # level is malformed and must not be silently treated as metadata.
+            candidate = raw_line.strip().strip("'\"").removeprefix("/")
+            if re.match(r"(?:@[^/\s]+/)?[^@\s]+@[^:]+:", candidate):
+                violations.append(
+                    Violation("npm-source", f"unexpected package key indentation at line {lineno}: {candidate!r}")
+                )
+                current_pkg = None
+                pkg_lines = []
+            else:
+                pkg_lines.append(raw_line)
+        else:
+            violations.append(
+                Violation("npm-source", f"unexpected indentation/format under packages at line {lineno}: {raw_line!r}")
+            )
     if current_pkg is not None:
         finalize(current_pkg, pkg_lines)
+    if document_seen and not document_has_lock_version:
+        violations.append(Violation("npm-source", "final pnpm-lock.yaml document lacks lockfileVersion"))
+    if document_count == 0:
+        violations.append(Violation("npm-source", "pnpm-lock.yaml document marker is missing"))
 
     if checked == 0:
         violations.append(Violation("npm-source", "pnpm-lock.yaml contains no packages"))
@@ -589,11 +809,12 @@ def check_npm_packages(
     node_modules: Path,
     reviews: Mapping[tuple[str, str], LicenseReview],
     matched_reviews: set[tuple[str, str]],
+    locked_packages: set[tuple[str, str]] | None = None,
 ) -> tuple[int, list[Violation]]:
     if not node_modules.is_dir():
         return 0, [Violation("npm-license", f"node_modules not found: {node_modules} (run `make bootstrap`)")]
     violations: list[Violation] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
     for pkg_json in _iter_npm_package_jsons(node_modules):
         try:
             data = json.loads(pkg_json.read_text(encoding="utf-8"))
@@ -603,11 +824,16 @@ def check_npm_packages(
         name = str(data.get("name", "")).strip()
         version = str(data.get("version", "")).strip()
         if not name:
+            violations.append(Violation("npm-license", f"missing package name in {pkg_json}"))
             continue
-        key = (name.lower(), version)
+        key = pkg_json.resolve().relative_to(node_modules.resolve()).as_posix()
         if key in seen:
             continue
         seen.add(key)
+        if locked_packages is not None and (name.lower(), version) not in locked_packages:
+            violations.append(
+                Violation("npm-license", f"installed package {name}@{version} is absent from pnpm-lock.yaml")
+            )
         raw = _extract_npm_license(data)
         if violation := check_package_license("npm", name, [raw], reviews, matched_reviews, version=version):
             violations.append(violation)
@@ -623,6 +849,32 @@ def check_npm_packages(
     return len(seen), violations
 
 
+def locked_npm_packages(lock_text: str) -> set[tuple[str, str]]:
+    """Return package/version pairs from the top-level verified packages section only."""
+    locked: set[tuple[str, str]] = set()
+    in_packages = False
+    for line in lock_text.splitlines():
+        if line and not line[0].isspace() and not line.lstrip().startswith("#"):
+            if line.strip() == "packages:":
+                in_packages = True
+                continue
+            in_packages = False
+        if not in_packages:
+            continue
+        match = re.match(r"^  ['\"]?/?(.+?)['\"]?:(?:\s*\{\})?\s*$", line)
+        if not match:
+            continue
+        selector = match.group(1)
+        if selector.startswith("node@runtime:"):
+            locked.add(("node", selector.removeprefix("node@runtime:")))
+            continue
+        selector = selector.split("(", 1)[0]
+        name, sep, version = selector.rpartition("@")
+        if sep and name and version:
+            locked.add((name.lower(), version))
+    return locked
+
+
 def _container_files(root: Path) -> list[Path]:
     files: list[Path] = []
     for rel in ("compose.yaml", "Makefile"):
@@ -630,11 +882,16 @@ def _container_files(root: Path) -> list[Path]:
         if p.is_file():
             files.append(p)
     for p in sorted(root.rglob("*")):
-        if any(part in _SECRET_SCAN_SKIP_DIRS for part in p.parts):
+        if any(part in _SECRET_SCAN_SKIP_DIRS for part in p.relative_to(root).parts):
             continue
         if not p.is_file():
             continue
-        if p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"):
+        lower_name = p.name.lower()
+        if lower_name.startswith(("dockerfile", "containerfile")) or lower_name.endswith(
+            (".dockerfile", ".containerfile")
+        ):
+            files.append(p)
+        elif p.name.startswith(("compose", "docker-compose")) and p.suffix in (".yml", ".yaml"):
             files.append(p)
         elif p.parent == root / ".github" / "workflows" and p.suffix in (".yml", ".yaml"):
             files.append(p)
@@ -663,26 +920,59 @@ def check_container_digests(root: Path) -> tuple[int, list[Violation]]:
         rel = path.relative_to(root).as_posix()
         lines = path.read_text(encoding="utf-8").splitlines()
         stages: set[str] = set()
-        for lineno, raw_line in enumerate(lines, 1):
+        lower_name = path.name.lower()
+        is_dockerfile = lower_name.startswith(("dockerfile", "containerfile")) or lower_name.endswith(
+            (".dockerfile", ".containerfile")
+        )
+        if is_dockerfile:
+            logical_lines: list[tuple[int, str]] = []
+            pending, start_line = "", 0
+            for lineno, line in enumerate(lines, 1):
+                stripped_line = line.lstrip()
+                if stripped_line.startswith("#"):
+                    if not pending and _DOCKERFILE_SYNTAX.match(line):
+                        logical_lines.append((lineno, line))
+                    continue
+                if not pending:
+                    start_line = lineno
+                pending += (" " if pending else "") + line.rstrip().removesuffix("\\").strip()
+                if line.rstrip().endswith("\\"):
+                    continue
+                logical_lines.append((start_line, pending))
+                pending = ""
+            if pending:
+                logical_lines.append((start_line, pending))
+        else:
+            logical_lines = list(enumerate(lines, 1))
+        for lineno, raw_line in logical_lines:
             stripped = raw_line.strip()
             if not stripped:
                 continue
-            if path.name.startswith("Dockerfile") or path.name.endswith(".Dockerfile"):
+            if is_dockerfile:
                 if ms := _DOCKERFILE_SYNTAX.match(raw_line):
                     checked += _check_image_ref(ms.group(1), rel, lineno, violations)
                     continue
                 if stripped.startswith("#"):
                     continue
-                if mf := _DOCKERFILE_FROM.match(raw_line):
+                instruction = re.sub(r"^(?:ONBUILD\s+)+", "", raw_line.strip(), flags=re.IGNORECASE)
+                if mf := _DOCKERFILE_FROM.match(instruction):
                     img, alias = mf.group(1), mf.group(2)
-                    if alias:
-                        stages.add(alias.lower())
                     if img.lower() != "scratch" and img.lower() not in stages:
                         checked += _check_image_ref(img, rel, lineno, violations)
-                elif mc := _DOCKERFILE_COPY_FROM.match(raw_line):
-                    src = mc.group(1)
-                    if src.lower() not in stages and not src.isdigit():
-                        checked += _check_image_ref(src, rel, lineno, violations)
+                    if alias:
+                        stages.add(alias.lower())
+                else:
+                    for mount in re.findall(r"--mount=([^\s]+)", instruction, flags=re.IGNORECASE):
+                        for option in mount.split(","):
+                            cleaned = option.strip().strip("'\"")
+                            if cleaned.lower().startswith("from="):
+                                src = cleaned.split("=", 1)[1].strip("'\"")
+                                if src.lower() not in stages:
+                                    checked += _check_image_ref(src, rel, lineno, violations)
+                    if mc := _DOCKERFILE_COPY_FROM.match(instruction):
+                        src = mc.group(1).strip("'\"")
+                        if src.lower() not in stages and not src.isdigit():
+                            checked += _check_image_ref(src, rel, lineno, violations)
                 continue
             if stripped.startswith("#"):
                 continue
@@ -690,8 +980,25 @@ def check_container_digests(root: Path) -> tuple[int, list[Violation]]:
                 if mm := _MAKEFILE_IMAGE.match(raw_line):
                     checked += _check_image_ref(mm.group(1), rel, lineno, violations)
             else:
-                if my := _DOCKER_IMAGE_YAML.match(raw_line):
-                    checked += _check_image_ref(my.group(1), rel, lineno, violations)
+                refs = re.findall(r"(?:['\"]?image['\"]?)\s*:\s*['\"]?([^,\s\"']+)", raw_line)
+                refs.extend(re.findall(r"['\"]?container['\"]?\s*:\s*['\"]?([^,\s\"']+)", raw_line, re.IGNORECASE))
+                empty_key = re.search(r"['\"]?(?:image|container)['\"]?\s*:\s*(?:#.*)?$", raw_line, re.IGNORECASE)
+                if empty_key:
+                    for following in lines[lineno:]:
+                        if not following.strip() or following.lstrip().startswith("#"):
+                            continue
+                        if len(following) - len(following.lstrip()) <= len(raw_line) - len(raw_line.lstrip()):
+                            break
+                        candidate = following.strip().split("#", 1)[0].strip()
+                        if candidate:
+                            refs.append(candidate.strip("'\""))
+                        break
+                if not refs and (my := _DOCKER_IMAGE_YAML.match(raw_line)):
+                    refs.append(my.group(1))
+                for ref in refs:
+                    checked += _check_image_ref(ref, rel, lineno, violations)
+                for ref in re.findall(r"docker://([^\s'\"#]+)", raw_line, re.IGNORECASE):
+                    checked += _check_image_ref(ref, rel, lineno, violations)
     return checked, violations
 
 
@@ -700,7 +1007,7 @@ def check_workspace_secrets(root: Path) -> tuple[int, list[Violation]]:
     violations: list[Violation] = []
     scanned = 0
     for path in sorted(root.rglob("*")):
-        if any(part in _SECRET_SCAN_SKIP_DIRS for part in path.parts):
+        if any(part in _SECRET_SCAN_SKIP_DIRS for part in path.relative_to(root).parts):
             continue
         if not path.is_file() or path.is_symlink() or path.suffix.lower() in _SECRET_SCAN_SKIP_SUFFIXES:
             continue
@@ -708,17 +1015,25 @@ def check_workspace_secrets(root: Path) -> tuple[int, list[Violation]]:
         # Skip .env (ignored local dev file) and test suites that assert redaction on synthetic tokens.
         if rel == ".env" or (rel.startswith(".env.") and rel != ".env.example"):
             continue
-        if rel.endswith(("/tests.py", "/test_supply_chain.py", "/test_devsandbox.py", "/observability.py")):
+        if rel in {
+            "apps/core/presence_core/observability.py",
+            "apps/core/presence_core/devctl/tests.py",
+            "tools/tests/test_supply_chain.py",
+            "infra/tests/test_devsandbox.py",
+            "apps/core/presence_core/test_secret_broker.py",
+        }:
             continue
         try:
-            text = path.read_text(encoding="utf-8")
-        except _TEXT_ERRORS:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
         scanned += 1
         for lineno, line in enumerate(text.splitlines(), 1):
             if _HIGH_CONFIDENCE_SECRET.search(line):
                 violations.append(Violation("secret", f"{rel}:{lineno}: potential secret pattern detected"))
                 break
+    if scanned == 0:
+        violations.append(Violation("secret", "secret scan examined zero files"))
     return scanned, violations
 
 
@@ -742,8 +1057,17 @@ def run_checks(
 
     web_dir = root / "apps" / "web"
     pnpm_lock_count, pnpm_lock_v = check_pnpm_lock(web_dir / "pnpm-lock.yaml", web_dir, root)
+    locked_packages = None
+    if node_modules is None:
+        locked_packages = set()
+        lock_path = web_dir / "pnpm-lock.yaml"
+        try:
+            lock_text = lock_path.read_text(encoding="utf-8")
+        except _LOCK_READ_ERRORS:
+            lock_text = ""
+        locked_packages = locked_npm_packages(lock_text)
     nm_dir = node_modules or (web_dir / "node_modules")
-    npm_pkg_count, npm_pkg_v = check_npm_packages(nm_dir, reviews, matched_reviews)
+    npm_pkg_count, npm_pkg_v = check_npm_packages(nm_dir, reviews, matched_reviews, locked_packages)
 
     img_count, img_v = check_container_digests(root)
     secret_files, secret_v = check_workspace_secrets(root) if scan_secrets else (0, [])

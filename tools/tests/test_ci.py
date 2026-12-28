@@ -1,7 +1,10 @@
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from jsonschema import Draft202012Validator
 
@@ -29,6 +32,45 @@ class ProtectedPathTests(unittest.TestCase):
     def test_protects_its_own_list_and_runner(self) -> None:
         own = [".github/protected-paths", "tools/ci_run.py", "tools/gate_selftest.sh"]
         self.assertEqual(ci_run.protected_changes(own, ci_run.read_patterns()), own)
+
+    def test_protects_tooling_and_config_without_matching_unrelated_core_modules(self) -> None:
+        paths = ["tools/new_gate.py", "apps/core/x.py", ".env.local", "contracts/schemas/x.json"]
+        self.assertEqual(ci_run.protected_changes(paths, ci_run.read_patterns()), [paths[0], paths[2], paths[3]])
+
+    def test_workflow_checks_before_bootstrap_and_uses_isolated_python(self) -> None:
+        text = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertLess(text.index("Check protected paths"), text.index("make bootstrap"))
+        self.assertIn("id: pre_protected", text)
+        self.assertIn("continue-on-error: true", text)
+        self.assertIn("python3 -I tools/ci_run.py", text)
+        self.assertIn("python3 -I - <<'PY'", text)
+        self.assertIn('"origin/main"', text)
+        self.assertIn("Enforce pre-bootstrap protected-paths verdict", text)
+        self.assertIn("protected-paths:\n    if: github.event_name == 'pull_request'", text)
+        self.assertRegex(text, r"Enforce pre-bootstrap protected-paths verdict\n\s+if:.*\n\s+shell: sh")
+        self.assertLess(text.index("make bootstrap"), text.index("Enforce pre-bootstrap protected-paths verdict"))
+
+    def test_nested_protected_paths_avoid_broad_python_test_match(self) -> None:
+        patterns = ci_run.read_patterns()
+        for path in ("apps/core/ruff.toml", "apps/core/.gitattributes", "apps/web/test/example.ts"):
+            self.assertTrue(ci_run.protected_changes([path], patterns), path)
+        for path in ("apps/core/x.py", "apps/core/attestation.py"):
+            self.assertFalse(ci_run.protected_changes([path], patterns), path)
+
+    def test_tracked_env_filter_allows_examples(self) -> None:
+        self.assertEqual(
+            ci_run.tracked_env_files(["apps/web/.env.local", ".env", ".env.example", "x/.envrc"]),
+            ["apps/web/.env.local", ".env"],
+        )
+
+    def test_empty_protected_patterns_fail_closed(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {"PRESENCE_CI_BASE_SHA": "a" * 40}),
+            mock.patch.object(ci_run, "read_patterns", return_value=[]),
+            mock.patch.object(subprocess, "check_output", side_effect=[b"", b""]),
+            mock.patch.object(subprocess, "run", return_value=mock.Mock(stdout=b"")),
+        ):
+            self.assertEqual(ci_run.check_protected_paths(), 1)
 
 
 class ResultContractTests(unittest.TestCase):

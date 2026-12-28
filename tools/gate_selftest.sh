@@ -71,9 +71,9 @@ seed_sc="$(mktemp -d)"
 mkdir -p "$seed_sc/ok/seed-mit" "$seed_sc/bad/seed-gpl"
 printf '{"name":"seed-mit","version":"1.0.0","license":"MIT"}\n' > "$seed_sc/ok/seed-mit/package.json"
 printf '{"name":"seed-gpl","version":"1.0.0","license":"GPL-3.0-only"}\n' > "$seed_sc/bad/seed-gpl/package.json"
-if ! python3 tools/supply_chain_check.py --node-modules "$seed_sc/ok" >/dev/null 2>&1; then
+if ! python3 -I tools/supply_chain_check.py --node-modules "$seed_sc/ok" >/dev/null 2>&1; then
   echo "FAIL: 'supply-chain' baseline failed on clean MIT control"; failures=$((failures + 1))
-elif out="$(python3 tools/supply_chain_check.py --node-modules "$seed_sc/bad" 2>&1)"; then
+elif out="$(python3 -I tools/supply_chain_check.py --node-modules "$seed_sc/bad" 2>&1)"; then
   echo "FAIL: 'supply-chain' passed a seeded GPL-3.0-only package"; failures=$((failures + 1))
 elif printf '%s\n' "$out" | grep -q 'FAIL \[license\]: npm:seed-gpl has refused license'; then
   echo "ok:   'supply-chain' rejects a seeded disallowed license"

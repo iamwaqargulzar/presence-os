@@ -89,8 +89,15 @@ class Command(BaseCommand):
                 self.stdout.write(ctl.run_until_settled(options["run"], timeout=float("inf")))
             elif action == "tick":
                 live = [s for s in State if TRANSITIONS[s]]
+                failed = False
                 for run_id in DevelopmentRun.objects.filter(state__in=live).values_list("id", flat=True):
-                    self.stdout.write(f"{run_id} {ctl.step(run_id)}")
+                    try:
+                        self.stdout.write(f"{run_id} {ctl.step(run_id)}")
+                    except Exception:
+                        failed = True
+                        dc.logger.exception("devctl.tick_step_failed", extra={"fields": {"run_id": str(run_id)}})
+                if failed:
+                    raise CommandError("one or more development runs failed during tick; see logs")
             elif action == "cleanup":
                 self.stdout.write(json.dumps(ctl.cleanup_orphans()))
             elif action == "ready":

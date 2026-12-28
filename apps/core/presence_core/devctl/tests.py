@@ -1408,6 +1408,42 @@ class LaunchInputTests(FixtureMixin):
     def valid(self) -> RunSpec:
         return self.spec("prime", "deepseek-v4.1-flash", {"effort": "high"}, CredentialClass.API)
 
+    def test_worker_diff_keeps_binary_bytes_and_finds_hidden_licence_notice(self) -> None:
+        ctl = dc.Controller(self.config)
+        run = DevelopmentRun(start_commit=git.rev_parse(self.repo, "main"))
+        workspace = ctl.create_workspace(run)
+        (workspace / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+        (workspace / "notice.py").write_text("# SPDX-License-Identifier: GPL-3.0-only\n", encoding="utf-8")
+        binary = b"\x89PNG\r\n\x1a\n\x00\x01\xfe\xff"
+        (workspace / "image.png").write_bytes(binary)
+        diff, files = git.worker_diff(workspace, run.start_commit)
+        self.assertIn("image.png", files)
+        self.assertIn("notice.py", files)
+        self.assertTrue(dc.FOREIGN_LICENCE.search(diff.decode(errors="replace")))
+        verify = self.tmp / "binary-verify"
+        git.add_worktree(self.repo, verify, run.start_commit)
+        git.apply(verify, diff)
+        self.assertEqual((verify / "image.png").read_bytes(), binary)
+        git.remove_worktree(self.repo, verify)
+
+    def test_tick_continues_after_a_run_fails_then_returns_nonzero(self) -> None:
+        first, second = uuid.uuid4(), uuid.uuid4()
+        query = mock.Mock()
+        query.values_list.return_value = [first, second]
+        ctl = mock.Mock()
+        ctl.step.side_effect = [RuntimeError("first run failed"), "READY"]
+        with (
+            mock.patch("presence_core.management.commands.devctl.dc.Controller", return_value=ctl),
+            mock.patch("presence_core.management.commands.devctl.settings.DATABASES", {"default": {}}),
+            mock.patch("presence_core.management.commands.devctl.DevelopmentRun.objects.filter", return_value=query),
+            self.assertLogs("presence.devctl", "ERROR") as logs,
+            self.assertRaisesRegex(CommandError, "one or more development runs failed"),
+        ):
+            call_command("devctl", "tick")
+        self.assertEqual(ctl.step.call_args_list, [mock.call(first), mock.call(second)])
+        self.assertEqual(len(logs.records), 1)
+        ctl.shutdown.assert_called_once()
+
     def test_credential_class_is_exact_or_refused(self) -> None:
         self.assertEqual({parse_credential_class(str(c)) for c in CredentialClass}, set(CredentialClass))
         self.assertEqual(set(sandbox.CREDENTIAL_MODES), {str(c) for c in CredentialClass})
@@ -2037,6 +2073,159 @@ class ControllerTests(FixtureMixin):
         newer = dataclasses.replace(config, sandbox_profile="dev-worker@2", sandbox_verify=ok)
         run = self.settle(self.submit(config=dataclasses.replace(newer, sandbox_profile="dev-worker@1")), newer)
         self.assertEqual(run.state_reason, "sandbox_unverified:profile_changed")
+
+    def test_approval_and_audit_are_atomic(self) -> None:
+        run = self.submit()
+        with mock.patch.object(dc, "append_audit", side_effect=RuntimeError("audit unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "audit unavailable"):
+                dc.approve(run.id, "operator:owner", OWNER)
+        run.refresh_from_db()
+        self.assertIsNone(dc.live_approval(run))
+
+    def test_invalid_worker_paths_are_rejected_before_jsonb_updates(self) -> None:
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        run.refresh_from_db()
+        workspace = self.config.work_root / str(run.id) / "workspace"
+        bad = os.fsdecode(b"bad\xff.py")
+        (workspace / bad).write_bytes(b"x = 1\n")
+        self.assertIn(bad, ctl._worker_change(run)[1])
+        ctl.launch_worker(run)
+        run.refresh_from_db()
+        self.assertEqual((run.state, run.state_reason), (State.WORKER_FAILED, "invalid_changed_filename"))
+        self.assertNotIn(bad, json.dumps(run.result, ensure_ascii=True))
+        self.assertTrue(workspace.exists())
+
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        run.refresh_from_db()
+        bad_touched = os.fsdecode(b"x\xff/.git")
+        workspace = self.config.work_root / str(run.id) / "workspace"
+        (workspace / bad_touched).mkdir(parents=True)
+        self.assertIn(bad_touched, ctl._worker_change(run)[2])
+        ctl.launch_worker(run)
+        run.refresh_from_db()
+        self.assertEqual((run.state, run.state_reason), (State.WORKER_FAILED, "invalid_changed_filename"))
+        self.assertNotIn(bad_touched, json.dumps(run.result, ensure_ascii=True))
+
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        run.refresh_from_db()
+        with mock.patch.object(ctl, "_sweep_state", return_value=["state\x00.json"]):
+            ctl.launch_worker(run)
+        run.refresh_from_db()
+        self.assertEqual((run.state, run.state_reason), (State.WORKER_FAILED, "invalid_persistent_state_path"))
+
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.VERIFYING)
+        run.refresh_from_db()
+        bad_touched = os.fsdecode(b".claude/\xff.json")
+        workspace = self.config.work_root / str(run.id) / "workspace"
+        (workspace / bad_touched).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / bad_touched).write_bytes(b"{}")
+        self.assertIn(bad_touched, ctl._worker_change(run)[2])
+        ctl._verify_change(run, self.config.work_root / str(run.id) / "verify-bad")
+        run.refresh_from_db()
+        self.assertEqual((run.state, run.state_reason), (State.GATE_FAILED, "invalid_changed_filename"))
+        self.assertNotIn(bad_touched, json.dumps(run.result, ensure_ascii=True))
+
+    def test_gate_tail_replaces_nul_bytes(self) -> None:
+        result: dict[str, Any] = {"gates": []}
+        policy = dc.GatePolicy(revision=1, commands=[["true"]])
+        with mock.patch.object(dc, "_run_interruptible", return_value=(0, b"out\x00", b"err\x00")):
+            dc.Controller._run_gates(policy, self.tmp, {}, result)
+        self.assertEqual(result["gates"][0]["tail"], "out�err�")
+
+    def test_same_profile_requeue_refreshes_revision_and_launch_blocks_stale_or_missing_profile(self) -> None:
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        profile = ExecutionProfile.objects.using(OWNER).get(id=run.execution_profile_id)
+        original_revision, original_status, original_reasoning = profile.revision, profile.status, profile.reasoning
+        profile.reasoning = {**profile.reasoning, "effort": "low"}
+        profile.revision += 1
+        profile.save(using=OWNER, update_fields=["revision", "reasoning"])
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        run.refresh_from_db()
+        self.assertEqual(run.state_reason, "execution_profile_unavailable_or_changed")
+        ExecutionProfile.objects.using(OWNER).filter(id=run.execution_profile_id).update(status=original_status)
+        stale_approval = RunApproval.objects.using(OWNER).create(
+            task_id=run.task_id,
+            run_id=run.id,
+            execution_profile_id=profile.id,
+            approved_by="operator:owner",
+            expires_at=timezone.now() + timedelta(hours=1),
+        )
+        DevelopmentRun.objects.using(OWNER).filter(id=run.id).update(approval_id=stale_approval.id)
+        run = dc.requeue(run.id, "operator:owner")
+        self.assertEqual(run.profile_revision, profile.revision)
+        self.assertEqual(run.pins, dc._pins(profile))
+        self.assertIsNone(run.approval_id)
+        self.assertEqual(self.settle(run).state, State.MERGE_CANDIDATE)
+        ExecutionProfile.objects.using(OWNER).filter(id=run.execution_profile_id).update(
+            revision=original_revision, reasoning=original_reasoning
+        )
+
+        # A subscription run whose profile revision bumped cannot be silently requeued on an old approval.
+        sub_profile = ExecutionProfile.objects.using(OWNER).get(id=CLAUDE)
+        sub_orig_rev, sub_orig_reasoning = sub_profile.revision, sub_profile.reasoning
+        sub_run = self.submit(profile=CLAUDE)
+        dc.approve(sub_run.id, "operator:owner", OWNER)
+        ctl = dc.Controller(self.config)
+        self.until(ctl, sub_run, State.WORKSPACE_READY)
+        sub_profile.revision += 1
+        sub_profile.reasoning = {**sub_profile.reasoning, "effort": "low"}
+        sub_profile.save(using=OWNER, update_fields=["revision", "reasoning"])
+        try:
+            self.assertEqual(ctl.step(sub_run.id), State.BLOCKED)
+            with self.assertRaises(dc.Refused) as caught:
+                dc.requeue(sub_run.id, "operator:owner")
+            self.assertEqual(caught.exception.reason, "subscription_profile_revision_changed")
+        finally:
+            ExecutionProfile.objects.using(OWNER).filter(id=CLAUDE).update(
+                revision=sub_orig_rev, reasoning=sub_orig_reasoning
+            )
+
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        ExecutionProfile.objects.using(OWNER).filter(id=run.execution_profile_id).update(status="REJECTED")
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        run.refresh_from_db()
+        self.assertEqual(run.state_reason, "execution_profile_unavailable_or_changed")
+        ExecutionProfile.objects.using(OWNER).filter(id=run.execution_profile_id).update(status=original_status)
+
+        run = self.submit()
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.WORKSPACE_READY)
+        ExecutionProfile.objects.using(OWNER).filter(id=run.execution_profile_id).delete()
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        run.refresh_from_db()
+        self.assertEqual(run.state_reason, "execution_profile_unavailable_or_changed")
+        profile.revision, profile.status = original_revision, original_status
+        profile.save(using=OWNER, force_insert=True)
+
+    def test_failed_takeover_expires_only_its_own_lease(self) -> None:
+        run = self.submit(task="R9-001")
+        ctl = dc.Controller(self.config)
+        self.until(ctl, run, State.VERIFYING)
+        self.expire_lease(run)
+        successor_run = self.submit(task="R9-002")
+        future = timezone.now() + timedelta(minutes=5)
+        successor_lease = TaskLease.objects.create(
+            task_id=successor_run.task_id, run=successor_run, holder="successor-controller", expires_at=future
+        )
+        with mock.patch.object(ctl, "_stop_sandbox", return_value=False):
+            self.assertFalse(ctl._take_over(DevelopmentRun.objects.get(id=run.id)))
+        own_lease = TaskLease.objects.get(run=run, holder=ctl.holder, released_at__isnull=True)
+        self.assertLess(own_lease.expires_at, timezone.now())
+        successor_lease.refresh_from_db()
+        self.assertEqual(successor_lease.holder, "successor-controller")
+        self.assertEqual(successor_lease.expires_at, future)
 
     def test_failed_sandbox_stop_moves_run_to_orphaned_not_verifying(self) -> None:
         config = dataclasses.replace(self.config, sandbox_stop=[sys.executable, "-c", "import sys; sys.exit(1)"])
@@ -2807,6 +2996,8 @@ class ControllerTests(FixtureMixin):
         for path in (transcript, state / "hooks/evil.sh"):
             path.parent.mkdir(parents=True)
             path.write_text("{}\n")
+        undecodable_name = os.fsdecode(b"legacy-\xed\xa0\x80.txt")
+        (state / undecodable_name).write_text("legacy\n")
         dc.requeue(run.id, "operator:owner")
         run = self.settle(run)
         self.assertEqual((run.state, run.worker_session_id), (State.MERGE_CANDIDATE, session), run.state_reason)
@@ -2819,7 +3010,8 @@ class ControllerTests(FixtureMixin):
                 "SELECT detail->'quarantined' FROM audit.platform_event WHERE development_run_id = %s AND action = %s",
                 [str(run.id), "devctl.legacy_session_adopted"],
             )
-            self.assertEqual([json.loads(row[0]) for row in cursor.fetchall()], [["hooks/evil.sh"]])
+            quarantined = json.loads(cursor.fetchone()[0])
+            self.assertCountEqual(quarantined, ["hooks/evil.sh", "legacy-���.txt"])
 
     def test_a_session_from_before_the_upgrade_is_refused_without_its_state(self) -> None:
         for kind in ("missing", "link"):

@@ -1,6 +1,7 @@
 [Unit]
 Description=Presence development sandbox egress proxy
 Requires=docker.service
+PartOf=nftables.service
 After=docker.service network-online.target nftables.service systemd-tmpfiles-setup.service
 Wants=network-online.target
 

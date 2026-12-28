@@ -41,10 +41,10 @@ typecheck:
 
 test:
 	$(TEST_ENV) uv run python apps/core/manage.py test presence_core --exclude-tag integration
-	uv run python -m unittest discover -s contracts/tests
-	uv run python -m unittest discover -s tools/tests
-	uv run python -m unittest discover -s infra/tests
-	uv run python -m unittest discover -s apps/worker -t apps/worker -p 'test_unit.py'
+	uv run python -I -m unittest discover -s contracts/tests
+	uv run python -I -m unittest discover -s tools/tests
+	uv run python -I -m unittest discover -s infra/tests
+	uv run python -I -m unittest discover -s apps/worker -t apps/worker -p 'test_unit.py'
 	$(WEB) build
 	$(WEB) test
 
@@ -54,24 +54,24 @@ check: fmt-check lint typecheck test
 test-integration: services-up
 	$(TEST_ENV) uv run python apps/core/manage.py makemigrations --check --dry-run
 	$(TEST_ENV) uv run python apps/core/manage.py test presence_core --tag integration --noinput
-	uv run python -m unittest discover -s apps/worker -t apps/worker -p 'test_integration.py'
+	uv run python -I -m unittest discover -s apps/worker -t apps/worker -p 'test_integration.py'
 
 services-up:
-	docker compose up -d --wait postgres temporal
-	docker compose exec -T -e PRESENCE_DB_MIGRATOR_PASSWORD -e PRESENCE_DB_APP_PASSWORD postgres sh -s < infra/postgres/roles.sh
+	docker compose -f compose.yaml up -d --wait postgres temporal
+	docker compose -f compose.yaml exec -T -e PRESENCE_DB_MIGRATOR_PASSWORD -e PRESENCE_DB_APP_PASSWORD postgres sh -s < infra/postgres/roles.sh
 
 migrate: services-up
 	uv run python apps/core/manage.py migrate --database migrator
 
 services-down:
-	docker compose down
+	docker compose -f compose.yaml down
 
 audit:
 	uv audit --locked --preview-features audit-command
 	$(WEB) audit --audit-level high
 
 supply-chain:
-	python3 tools/supply_chain_check.py
+	python3 -I tools/supply_chain_check.py
 
 scan-secrets:
 	$(GITLEAKS) git --redact --log-opts=HEAD /repo  # this branch's history only, not every fetched branch

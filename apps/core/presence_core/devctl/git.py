@@ -205,7 +205,7 @@ def worker_diff(workspace: Path, start_commit: str) -> tuple[bytes, list[str]]:
         files = _nul_paths(
             run(workspace, "diff", "--cached", "--name-only", "--no-renames", "-z", start_commit, env=env)
         )
-        return run(workspace, "diff", "--cached", "--binary", "--no-renames", start_commit, env=env), files
+        return run(workspace, "diff", "--cached", "--text", "--binary", "--no-renames", start_commit, env=env), files
 
 
 def apply(worktree: Path, diff: bytes) -> None:

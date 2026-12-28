@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-23 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-28 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -8464,7 +8464,7 @@ What `install.sh` applies (idempotently, failing closed on unexpected state):
 - Validates (`visudo -cf`) and installs `/etc/sudoers.d/presence-devsandbox` (`0440`) granting `presence-devctl` `NOPASSWD` only on `/usr/local/libexec/presence/run-sandbox` with `!setenv, env_reset`.
 - Enables, starts, and confirms active `presence-devsandbox-proxy.service` (`10.88.0.1:3128` + `10.88.1.1:3128` CONNECT allow-list, and `10.88.1.1:3129` API-key reverse proxy with `--leases-dir /run/presence-proxy/leases`).
 
-**Boot persistence:** Ensure `/etc/nftables.conf` includes `/etc/nftables.d/presence-sandbox.nft` (for example `include "/etc/nftables.d/*.nft"`) so firewall isolation loads automatically on reboot before any run starts.
+**Boot persistence:** Including `presence-sandbox.nft` in `/etc/nftables.conf` is mandatory. This ensures firewall isolation loads at boot. `PartOf=nftables.service` propagates stop and restart to the proxy; reload does not propagate, so the firewall table must remain loaded across reloads.
 
 ## 4. Configure Development Credentials (No Production Secrets)
 - **For `API`-class runs (`ADR-0042`):** Place development-only provider keys (never production/client keys) in `/etc/presence/proxy/keys/` as `root`, then lock ownership:
