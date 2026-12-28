@@ -90,8 +90,9 @@ Documented here versus what the code assumes. Nothing below has been observed on
 |---|---|---|
 | Launch | `--mode rpc` | `prime-agent --mode rpc --model … --thinking … --session-dir … --no-self-refine --session-id …` (or `--resume …`) |
 | Handshake | version, model, reasoning, session dir, cwd, context files, tools, limits, stale children | first message `{"type":"ready"}` with version, model, thinking, cwd, session_dir, session_id, children; context files, tools and limits are not reported, so they are not checked |
-| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end`, `limit`, `error`, `agent_end`; names are assumed |
-| Usage | per actor | parent and each child separately, grade C (API) or D (subscription) |
+| Events | normalised set | `turn_start/end`, `message_end` (usage), `tool_execution_start/end`, `auto_compaction_*`, `auto_retry_*`, `child_start/end` (the end names the child in `child` or `id`), `limit`, `error`, `agent_end`; names are assumed |
+| Usage | per actor | parent and each child separately; tokens grade B, cost grade C, and grade X for a metric once a usage report lacks a required value. A child's cost is added to the parent's |
+| Credential | API profiles only (`HARNESS_CREDENTIALS`); a credential source reported in the handshake must be `API` |
 | Self-refinement | disabled for pinned profiles | `--no-self-refine` always passed |
 
 Before the first real run: start `prime-agent --mode rpc` once by hand on the Worker VM, compare its first lines with the table, and correct the adapter and this table.

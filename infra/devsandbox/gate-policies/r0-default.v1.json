@@ -1,0 +1,7 @@
+{
+  "id": "r0-default",
+  "revision": 1,
+  "description": "R0-011 gate policy: the deterministic checks only.",
+  "commands": [["make", "check"]],
+  "timeout_seconds": 3600
+}

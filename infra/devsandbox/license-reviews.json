@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "description": "Reviewed dependency license notes allowed under ADR-0033 section 3. Strong copyleft and source-available licenses (GPL, AGPL, SSPL, Elastic, BUSL) are refused regardless of this file. Protected path (infra/devsandbox/*): only the owner approves changes.",
+  "reviews": [
+    {
+      "ecosystem": "python",
+      "package": "psycopg",
+      "license": "LGPL-3.0-only",
+      "reviewed_on": "2026-12-22",
+      "reason": "Dynamically imported PostgreSQL client library from PyPI (ADR-0033 section 3 LGPL review note)."
+    },
+    {
+      "ecosystem": "python",
+      "package": "psycopg-binary",
+      "license": "LGPL-3.0-only",
+      "reviewed_on": "2026-12-22",
+      "reason": "Unmodified PyPI binary wheel wrapping libpq for psycopg (ADR-0033 section 3 LGPL review note)."
+    },
+    {
+      "ecosystem": "npm",
+      "package": "@img/sharp-libvips-linux-x64",
+      "license": "LGPL-3.0-or-later",
+      "reviewed_on": "2026-12-22",
+      "reason": "Transitive optional native libvips shared library used by Next.js/sharp, linked dynamically (ADR-0033 section 3 LGPL review note)."
+    },
+    {
+      "ecosystem": "npm",
+      "package": "caniuse-lite",
+      "license": "CC-BY-4.0",
+      "reviewed_on": "2026-12-22",
+      "reason": "Browser-compatibility data table (not copyleft code) bundled transitively by Next.js."
+    },
+    {
+      "ecosystem": "npm",
+      "package": "node",
+      "version": "26.13.1",
+      "license": "UNKNOWN",
+      "reviewed_on": "2026-12-22",
+      "reason": "pnpm devEngines Node.js runtime wrapper (node@runtime:26.13.1); Node.js itself is MIT-licensed and runs only as the development runtime binary."
+    }
+  ]
+}

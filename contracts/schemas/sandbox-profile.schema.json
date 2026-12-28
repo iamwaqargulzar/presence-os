@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SandboxProfile",
+  "description": "A versioned sandbox for development runs (R0-012). Stored as infra/devsandbox/profiles/<id>.v<revision>.json; a run references it as '<id>@<revision>'. A changed profile is a new revision, never an edit.",
+  "type": "object",
+  "required": [
+    "id",
+    "revision",
+    "runtime",
+    "image",
+    "worker_user",
+    "gate_user",
+    "read_only_root",
+    "docker_socket",
+    "network",
+    "resources",
+    "limits",
+    "harness_login_path",
+    "artifact_retention_days"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "runtime": {
+      "const": "runsc"
+    },
+    "image": {
+      "type": "string"
+    },
+    "worker_user": {
+      "type": "string"
+    },
+    "gate_user": {
+      "type": "string"
+    },
+    "read_only_root": {
+      "const": true
+    },
+    "docker_socket": {
+      "const": false
+    },
+    "network": {
+      "type": "object",
+      "required": [
+        "mode",
+        "docker_network",
+        "proxy",
+        "allow_hosts",
+        "deny_cidrs"
+      ],
+      "properties": {
+        "mode": {
+          "const": "egress-proxy"
+        },
+        "docker_network": {
+          "type": "string"
+        },
+        "proxy": {
+          "type": "string",
+          "pattern": "^http://"
+        },
+        "allow_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9.-]+$"
+          },
+          "minItems": 1
+        },
+        "deny_cidrs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "resources": {
+      "type": "object",
+      "required": [
+        "vcpus",
+        "memory_mb",
+        "disk_gb",
+        "pids"
+      ],
+      "properties": {
+        "vcpus": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "memory_mb": {
+          "type": "integer",
+          "minimum": 256
+        },
+        "disk_gb": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pids": {
+          "type": "integer",
+          "minimum": 16
+        }
+      },
+      "additionalProperties": false
+    },
+    "limits": {
+      "type": "object",
+      "required": [
+        "wall_seconds",
+        "model_calls",
+        "tokens",
+        "children",
+        "child_depth",
+        "retries",
+        "usd",
+        "tool_calls"
+      ],
+      "properties": {
+        "model_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "children": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "child_depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wall_seconds": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "usd": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]+)?$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "harness_login_path": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "artifact_retention_days": {
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "additionalProperties": false
+}

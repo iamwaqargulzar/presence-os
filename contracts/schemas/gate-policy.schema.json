@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GatePolicy",
+  "description": "A versioned gate policy (R0-012). Stored as infra/devsandbox/gate-policies/<id>.v<revision>.json; a run pins id and revision at submission and is refused at verification if the revision it runs is not the one it pinned.",
+  "type": "object",
+  "required": ["id", "revision", "commands", "timeout_seconds"],
+  "properties": {
+    "id": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+    "revision": {"type": "integer", "minimum": 1},
+    "description": {"type": "string"},
+    "commands": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+    },
+    "timeout_seconds": {"type": "number", "exclusiveMinimum": 0}
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,43 @@
+#!/usr/sbin/nft -f
+# Worker VM only. Reload just this table, leaving Docker and host rules intact.
+# Two internal Docker bridges enforce network-layer separation between subscription/gate runs (br-presence,
+# CONNECT :3128 only) and API-class worker runs (br-presence-api, CONNECT :3128 + key-injecting proxy :3129).
+table inet presence_sandbox
+flush table inet presence_sandbox
+
+table inet presence_sandbox {
+	# Rate-limit log messages only. Every denied packet is dropped.
+	chain deny_input {
+		limit rate 10/second burst 20 packets log prefix "presence-sandbox input: "
+		counter drop
+	}
+	chain deny_forward {
+		limit rate 10/second burst 20 packets log prefix "presence-sandbox forward: "
+		counter drop
+	}
+
+	chain input {
+		type filter hook input priority filter; policy accept;
+		iifname { "br-presence", "br-presence-api" } meta nfproto ipv6 jump deny_input
+		# Subscription workers, verify, and gate containers: CONNECT allow-list (:3128) only, NEVER API proxy (:3129).
+		ip saddr 10.88.0.0/24 iifname "br-presence" ct state established,related accept
+		ip saddr 10.88.0.0/24 iifname "br-presence" ip daddr 10.88.0.1 tcp dport 3128 accept
+		# API-class worker containers only: CONNECT (:3128) and key-injecting reverse proxy (:3129).
+		ip saddr 10.88.1.0/24 iifname "br-presence-api" ct state established,related accept
+		ip saddr 10.88.1.0/24 iifname "br-presence-api" ip daddr 10.88.1.1 tcp dport { 3128, 3129 } accept
+		# Drop everything else from either bridge (host SSH, DNS, loopback, management, cross-bridge).
+		ip saddr { 10.88.0.0/24, 10.88.1.0/24 } jump deny_input
+		iifname { "br-presence", "br-presence-api" } jump deny_input
+		# Keep proxy ports private to their respective bridges.
+		ip daddr 10.88.0.1 tcp dport { 3128, 3129 } jump deny_input
+		ip daddr 10.88.1.1 tcp dport { 3128, 3129 } jump deny_input
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		# No forwarding, even for established connections. Only the host proxy dials out.
+		ip saddr { 10.88.0.0/24, 10.88.1.0/24 } jump deny_forward
+		iifname { "br-presence", "br-presence-api" } meta nfproto ipv6 jump deny_forward
+		iifname { "br-presence", "br-presence-api" } jump deny_forward
+	}
+}

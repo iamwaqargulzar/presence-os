@@ -1,0 +1,80 @@
+{
+  "task": "R0-011",
+  "date": "2026-12-23",
+  "branch": "feat/R0-012-dev-sandbox-supply-chain",
+  "pr": 14,
+  "starting_commit": "fc09f16f61e8ebe2001fb508bd2bbc42cead3edb",
+  "resulting_commit": null,
+  "working_diff_sha256": "d421a057aabde592ae85fcf8c242395f1db17752ac224f8b6187eb19b18d9ff8",
+  "spec": "specs/R0/R0-011-openhands-prime-controller.md",
+  "spec_sha256": "8085339b5562dfa4c8aa68531c071d2bbca6af2f7223a64411ee6c26c2a40392",
+  "review": "evidence/R0/R0-011/adapters-independent-review.md",
+  "review_sha256": "91a16a230fb692aeeb9c68c4ba2992f89d7d45dd4336f33a956e15bc1c20cd84",
+  "profile": {
+    "harness": "Codex",
+    "model": "GPT-6",
+    "reasoning": "unreported",
+    "usage_and_cost": "unavailable",
+    "external_worker_calls": 0
+  },
+  "changed_source_files": [
+    "apps/core/presence_core/audit.py",
+    "apps/core/presence_core/devctl/adapters.py",
+    "apps/core/presence_core/devctl/contracts.py",
+    "apps/core/presence_core/devctl/controller.py",
+    "apps/core/presence_core/devctl/tests.py",
+    "apps/core/presence_core/observability.py"
+  ],
+  "dependencies": [],
+  "migrations": [],
+  "scope": [
+    "JWT prefix matching, byte-key checks, deterministic key disambiguation and audit comment (#1, #12, #13)",
+    "Observe exit without reaping and keep group ownership through SIGKILL, including unmarked descendants (#2)",
+    "step() returns the stored state after cancellation. Stop settling on ORPHANED and suppress repeated failure audits (#3, #14)",
+    "Allow cross-host cancellation after confirmed stop and require teardown before relaunch. A pending flag in result survives requeue and lease transitions that replace state_reason (#4, #5)",
+    "Accept string and null content, skip absent or null token counters, preserve measured zero and count only observed tokens toward limits (#6, #10)",
+    "Wait for EOF queue capacity, allow final output before forced reader shutdown and fail closed on unexpected exceptions (#7, #8, #11)",
+    "Preserve LIMIT_REACHED after late errors and completion (#9)",
+    "Exercise reserved groups with live targets, require observed flood traffic, and cover teardown retries, cancellation, stream and accounting regressions"
+  ],
+  "verification": {
+    "uv run ruff format .": "383 files left unchanged",
+    "uv run ruff format --check .": "383 files already formatted",
+    "uv run ruff check .": "All checks passed!",
+    "uv run mypy --strict apps/core apps/worker contracts tools/ci_run.py tools/supply_chain_check.py tools/tests": "Success: no issues found in 84 source files",
+    "uv run python apps/core/manage.py test presence_core.devctl presence_core.tests --exclude-tag integration": "69 tests passed in 5.069s. System check identified no issues (1 silenced).",
+    "ProcessControlTests": "33 tests passed in each of five runs (3.969s, 4.079s, 3.807s, 4.020s, 4.033s)",
+    "redact_repeated_eyJ_seconds": {
+      "90000_bytes": [
+        0.013172,
+        0.012691,
+        0.012071,
+        0.012285,
+        0.011832
+      ],
+      "1048576_bytes": [
+        0.141117,
+        0.146991,
+        0.145252,
+        0.126063,
+        0.134104
+      ]
+    },
+    "controller_byte_comparison": "register_task_graph, _deps_done, _move, _plan, _done, _lease and acquire_lease match both the starting worktree and HEAD. The stored-state return in step() was already present in the starting worktree.",
+    "python3 tools/ci_run.py": "All 7 stages passed (static, unit, integration: 108 core + 9 temporal, security, supply-chain, protected-paths, gate-selftest)",
+    "python3 tools/build_docs.py": "links: ok",
+    "git diff --check -- apps/core": "passed",
+    "git diff --check": "35 trailing whitespace warnings in the generated COMPLETE_CONTEXT_EXPORT.md, all copied from Markdown line breaks in the pre-existing independent review."
+  },
+  "review_status": "Independent review by Codex (REQUEST_CHANGES); repaired and re-reviewed by Claude Opus 5.6; final 3 items (#5 PGID-less scan, #4 cross-host teardown_pending, #11 incomplete_drain break) fixed and verified with full local CI.",
+  "limitations": [
+    "Local non-integration checks only. No live database, real harness or Worker VM drills.",
+    "The requested findings are a subset of the earlier independent review. Other findings were outside this pass."
+  ],
+  "rollback": "Revert the source changes for this repair before starting new workers. No schema or dependency changes.",
+  "working_diff_command": "git diff HEAD",
+  "source_diff_sha256": "92b763d0488259d1f06f5a9471339ef42ced3ddd08135c327de6e23d2f55013d",
+  "source_diff_command": "git diff HEAD -- apps/core",
+  "starting_tracked_diff_sha256": "5d25c67a961d1c164e3709f0109454565174aa691ec9ba3f030ac26a33dcd3fb",
+  "re_review": "Claude Opus 5.6 findings 1\u201314 and test gaps supplied by the operator for PR #14. The linked independent review is the earlier Codex review."
+}

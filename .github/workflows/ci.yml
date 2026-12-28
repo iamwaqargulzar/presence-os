@@ -5,7 +5,7 @@ name: ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
   push:
     branches: [main]
 
@@ -17,6 +17,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  protected-paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check protected paths in isolated runner
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved-protected-change') }}
+        run: |
+          python3 -I - <<'PY'
+          import fnmatch, os, subprocess, sys
+          base = os.environ["BASE_SHA"]
+          pattern_sets = []
+          for ref in (base, "origin/main"):
+              result = subprocess.run(["git", "show", f"{ref}:.github/protected-paths"], capture_output=True, text=True)
+              if result.returncode == 0:
+                  pattern_sets.append([line.strip() for line in result.stdout.splitlines() if line.strip() and not line.lstrip().startswith("#")])
+          patterns = set().union(*map(set, pattern_sets)) if pattern_sets else set()
+          if not patterns:
+              print("FAIL: neither base nor origin/main has .github/protected-paths")
+              sys.exit(1)
+          changed = [p.decode("utf-8", errors="surrogateescape") for p in subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"]).split(b"\0") if p]
+          touched = [f for f in changed if any(fnmatch.fnmatchcase(f, p) for p in patterns)]
+          tracked = subprocess.check_output(["git", "ls-files", "-z"])
+          env_files = [p.decode("utf-8", errors="surrogateescape") for p in tracked.split(b"\0") if p and (p.rsplit(b"/", 1)[-1] == b".env" or p.rsplit(b"/", 1)[-1].startswith(b".env.")) and not p.rsplit(b"/", 1)[-1].endswith(b".example")]
+          if env_files:
+              print("FAIL: tracked environment files: " + ", ".join(env_files))
+              sys.exit(1)
+          if touched and os.environ.get("APPROVED", "").lower() != "true":
+              for f in touched: print(f"protected path changed: {f}")
+              print("FAIL: owner approval label required")
+              sys.exit(1)
+          print(f"ok: base + main protected-paths check ({len(touched)} touched)")
+          PY
   gates:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -25,6 +65,44 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check protected paths (base commit, independent of PR tools)
+        id: pre_protected
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved-protected-change') }}
+        run: |
+          python3 -I - <<'PY'
+          import fnmatch, os, subprocess, sys
+          base = os.environ["BASE_SHA"]
+          pattern_sets = []
+          for ref in (base, "origin/main"):
+              result = subprocess.run(["git", "show", f"{ref}:.github/protected-paths"], capture_output=True, text=True)
+              if result.returncode == 0:
+                  pattern_sets.append([line.strip() for line in result.stdout.splitlines() if line.strip() and not line.lstrip().startswith("#")])
+          patterns = set().union(*map(set, pattern_sets)) if pattern_sets else set()
+          if not patterns:
+              print("FAIL: neither base nor origin/main has .github/protected-paths")
+              sys.exit(1)
+          raw_diff = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"])
+          changed = [p.decode("utf-8", errors="surrogateescape") for p in raw_diff.split(b"\0") if p]
+          touched = [f for f in changed if any(fnmatch.fnmatchcase(f, p) for p in patterns)]
+          tracked = subprocess.check_output(["git", "ls-files", "-z"])
+          env_files = [p.decode("utf-8", errors="surrogateescape") for p in tracked.split(b"\0") if p
+                       and (p.rsplit(b"/", 1)[-1] == b".env" or p.rsplit(b"/", 1)[-1].startswith(b".env."))
+                       and not p.rsplit(b"/", 1)[-1].endswith(b".example")]
+          if env_files:
+              print("FAIL: tracked environment files: " + ", ".join(env_files))
+              sys.exit(1)
+          if touched and os.environ.get("APPROVED", "").lower() != "true":
+              for f in touched:
+                  print(f"protected path changed: {f}")
+              print("FAIL: add the label 'owner-approved-protected-change' after owner review")
+              sys.exit(1)
+          print(f"ok: base + main protected-paths check ({len(touched)} touched)")
+          PY
 
       - name: Install uv and pnpm (exact versions; they install Python and Node)
         run: |
@@ -47,7 +125,7 @@ jobs:
           PRESENCE_CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PRESENCE_CI_PROTECTED_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'owner-approved-protected-change') }}
           PRESENCE_CI_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 tools/ci_run.py
+        run: python3 -I tools/ci_run.py
 
       - name: Keep reports for 30 days
         if: always()
@@ -57,3 +135,10 @@ jobs:
           path: reports/
           retention-days: 30
           if-no-files-found: error
+
+      - name: Enforce pre-bootstrap protected-paths verdict
+        if: always() && steps.pre_protected.outcome == 'failure'
+        shell: sh
+        run: |
+          echo "FAIL: pre-bootstrap protected-paths check failed"
+          exit 1

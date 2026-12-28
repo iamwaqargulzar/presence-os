@@ -1,0 +1,85 @@
+{
+  "task": "R0-011",
+  "date": "2026-12-23",
+  "branch": "feat/R0-012-dev-sandbox-supply-chain",
+  "pr": 14,
+  "starting_commit": "9eb4671",
+  "resulting_commit": null,
+  "source_diff_command": "git diff 9eb4671 -- apps infra",
+  "source_diff_sha256": "8a52e463ac5726a414f23cb145982e450a50cdf0e90a4e64e0a220cc5dd18cc2",
+  "review": "evidence/R0/R0-011/adapters-independent-review.md",
+  "findings_closed": {
+    "first_round": [
+      "B02",
+      "M02",
+      "M05",
+      "M06"
+    ],
+    "second_round_codex": [
+      "B1",
+      "B2",
+      "B3",
+      "B4",
+      "M1",
+      "M2",
+      "M3",
+      "M4",
+      "M5",
+      "M6",
+      "M7",
+      "m1",
+      "m2",
+      "m3",
+      "m4",
+      "n1"
+    ],
+    "co_located": [
+      "17 gate-policy reasons",
+      "18 observability redaction"
+    ],
+    "third_round_codex": [
+      "B1 recovery teardown",
+      "B2/M1 second run of an orphaned task",
+      "observability (5 cases)",
+      "B2/M1/M2 claims stored by 93bfa67",
+      "M4 records without credential_class",
+      "M6 verification worktree",
+      "M7 repeated child_end",
+      "m1 limits"
+    ]
+  },
+  "profile": {
+    "harness": "Claude Code",
+    "model": "claude-opus-5-6",
+    "reasoning": "unreported",
+    "usage_and_cost": "unavailable"
+  },
+  "dependencies": [],
+  "migrations": [],
+  "verification": {
+    "uv run ruff format --check . && uv run ruff check .": "385 files already formatted; all checks passed",
+    "make -s typecheck": "mypy: no issues found in 85 source files; tsc: no errors",
+    "manage.py test presence_core --exclude-tag integration --noinput": "163 passed",
+    "manage.py test presence_core.devctl --tag integration --noinput": "56 passed, run as two shards of 28, each with its own database and PID namespace; the processes then exit 1 because Django cannot drop the test database while a connection is open. The same happened before this round's changes.",
+    "manage.py test presence_core.identity presence_core.ai presence_core.tests --tag integration --noinput": "62 passed",
+    "unittest discover -s infra/tests -p 'test_*.py'": "40 passed",
+    "unittest discover -s contracts/tests and tools/tests": "3 and 17 passed",
+    "protected controller.py methods": "submit, register_task_graph, ready_tasks, _deps_done, _move, _plan, _done, _lease, acquire_lease and request_review are byte-identical to 9eb4671, and in AST",
+    "fix removal": "Third round: 25 fixes removed one at a time in private copies; a matching regression test failed each time. Second round: 19 (not repeated).",
+    "merge with PR #16, PR #20 and PR #21, each on its own": "no conflicts; devctl tests on the merged trees: 84+56, 80+75 and 127+76 passed (unit+integration)"
+  },
+  "limitations": [
+    "Fake harness only. No real Claude Code or Prime session, container or Worker VM drill.",
+    "The claude-state allow-list follows the known Claude Code layout and was not checked against a real session.",
+    "Prime's event, usage and credential field names are assumed. Prime runs on API profiles only until a real session has been observed.",
+    "Containers are named and labelled by launch attempt, tested through docker arguments and mocks, not a real Docker daemon.",
+    "Structural child caps (children=2 at once, child_depth=1) are kept exclusive (>) per ADR-0033 while cumulative budgets remain inclusive (>=).",
+    "A run whose controller died before the first usage checkpoint cannot be resumed (limit:usage_unknown); submit it again.",
+    "First round: cross-checked by Gemini reviewer after Codex usage quota exhausted mid-review (Codex verified all protected controller.py methods matched 9eb4671 before quota limit).",
+    "Third-round fixes have not been re-reviewed by Codex yet.",
+    "A 93bfa67 run stored in BUDGET_EXHAUSTED or BLOCKED counts as outstanding, and holds a worker place, until it is requeued or cancelled on its own host.",
+    "A usage record from before 93bfa67 takes the run's current credential class. If the run was rerouted between API and subscription on the same harness, the record itself cannot show it."
+  ],
+  "rollback": "Revert the source changes before starting new workers. The launcher, settings.py and devctl must be reverted together.",
+  "source_diff_note": "Includes the new file apps/core/presence_core/test_observability_hardening.py. Until that file is committed or added with `git add -N`, the command leaves it out and prints another digest."
+}
