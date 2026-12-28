@@ -1,6 +1,6 @@
 # COMPLETE CONTEXT EXPORT — Presence OS Specification Package
 
-Generated: 2026-12-08 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
+Generated: 2026-12-22 by `tools/build_docs.py`. This disaster-recovery file concatenates the current Markdown sources. Original file paths remain the authoritative organization. Archived files are not included.
 
 
 ---
@@ -323,6 +323,10 @@ A future need is not sufficient reason to deploy Kubernetes, Kafka, Neo4j, a sep
 # FILE: `CHANGELOG.md`
 
 # Changelog
+
+## 2026-12-22 — Security patch: Django 6.1.4
+
+- Upgraded `django` from `6.1.3` to `6.1.4` in `pyproject.toml` and `uv.lock` to resolve 7 published security advisories (`CVE-2026-115868`, `CVE-2026-119642`, `CVE-2026-124827`, `CVE-2026-125673`, `CVE-2026-127929`, `CVE-2026-132092`, `CVE-2026-132809`) flagged by `make audit`.
 
 ## 2026-12-02 — R0-011 development controller
 
