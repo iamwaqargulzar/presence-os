@@ -50,7 +50,12 @@ Every string and the whole `detail` object pass through the redaction layer befo
 | `workflow.start` | workflow runner (R0-005) | success, failure |
 | `workflow.complete` | workflow runner (R0-005) | success, failure |
 | `ai.profile_status` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.harness_status` | registry sync after `migrate` (R0-007, PR #24), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
+| `ai.controller_status` | registry sync after `migrate` (R0-007, PR #24), actor `service:migrate`; platform event, `detail` has from, to, revision | success |
 | `ai.registry_apply` | registry sync after `migrate` (R0-007), actor `service:migrate`; platform event, `detail` lists the changed entries | success |
+| `file.uploaded` | file ingestion `submit()` (R0-008, PR #24); tenant event | success |
+| `file.state` | file ingestion pipeline state transitions (R0-008); tenant event, `detail` records transition and rejection reason | success, denied, failure |
+| `devctl.step_up` | operator console step-up verification (R0-011/E-093, PR #21); platform event | success, denied |
 | `devctl.run_submitted` | development controller (R0-011), actor from `started_by`; platform event; refused submissions are not recorded | success |
 | `devctl.run_approved` | `manage.py devctl approve` by the owner at a terminal (R0-011), actor `operator:<id>`; platform event, `detail` has `approval_id` | success |
 | `devctl.cancel_requested` | development controller (R0-011); platform event | success |

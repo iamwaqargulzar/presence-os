@@ -21,6 +21,7 @@ Keep a console open to host A (keyboard and screen, or the IPMI console) for the
    # edit /root/presence-fw/cluster.fw: management LAN, WireGuard range, inference host address
    grep -n 'REPLACE\|192\.0\.2\.\|198\.51\.100\.' /root/presence-fw/*.fw   # must print nothing
    cp /root/presence-fw/*.fw /etc/pve/firewall/
+   pve-firewall localnet   # check whether Proxmox auto-adds the full local subnet to management; override local_network if needed
    pve-firewall compile    # read the output: the management ipset holds your real ranges
    ```
 3. Arm a dead-man switch, then enable: `systemd-run --on-active=10m --unit presence-fw-deadman /usr/sbin/pve-firewall stop`; set `enable: 1` in `/etc/pve/firewall/cluster.fw`; wait 10 seconds; `pve-firewall status`.
@@ -47,7 +48,7 @@ Before any configuration change to a VM that already exists (steps 3–4 here, s
    echo '76488ba3bea2349cc595fedad7748b8ba98d6b36da398eaf2bbbae3db896ba1017d4ff41cd277926784cef2c1c11145a0d600f9b4afde9b8f174d698db0cda03  debian-13-genericcloud-amd64-20261123-2671.qcow2' | sha512sum -c
    ```
    To move to a newer image, take the sum from that dated directory's `SHA512SUMS` and update this runbook and `IMAGE` in `vms.sh`.
-2. `SSH_KEYS=/root/operator.pub infra/proxmox/vms.sh`, then start the VMs.
+2. `SSH_KEYS=/root/operator.pub IMAGE_SHA512=76488ba3bea2349cc595fedad7748b8ba98d6b36da398eaf2bbbae3db896ba1017d4ff41cd277926784cef2c1c11145a0d600f9b4afde9b8f174d698db0cda03 infra/proxmox/vms.sh` (with PR #26's checksum-verified, resumable `vms.sh`), then start the VMs.
 3. On every VM: `apt install qemu-guest-agent`, append `infra/proxmox/presence.internal.hosts` to `/etc/hosts` (set the inference address), enable unattended security upgrades.
 4. Data VM:
    - PostgreSQL 18 with pgvector from the PostgreSQL project's apt repository (Debian 13 ships 17; the project baseline is 18, ADR-0035): follow the "Debian" instructions on postgresql.org/download to add `apt.postgresql.org`, then `apt install postgresql-18 postgresql-18-pgvector`. Record `psql --version` in the evidence.
@@ -77,8 +78,9 @@ Run `infra/proxmox/scripts/verify.sh` with the variables it lists:
 1. `verify.sh worker` on the Worker VM.
 2. `verify.sh edge` on the Edge VM. Core's port 3000 needs a listener; before the application exists, run `python3 -m http.server 3000 --bind 10.77.10.20` on Core for the check.
 3. `verify.sh core` on the Core VM, once with host B on and once with `INFERENCE_OFF=1` and host B off (E-062); add `OBJECT_STORE_OFF=1` until R0-008.
-4. `verify.sh internet` from outside the site (a phone hotspot). Optionally an `nmap -Pn` of the public address from the same place.
-5. One restore drill (section 8), recorded in `evidence/R0/R0-009/restore-drill.md`.
+4. `verify.sh data` on the Data VM (added in PR #26).
+5. `verify.sh internet` from outside the site (a phone hotspot). Optionally an `nmap -Pn` of the public address from the same place.
+6. One restore drill (section 8), recorded in `evidence/R0/R0-009/restore-drill.md`.
 
 Paste the outputs into `evidence/R0/R0-009/` with the hostnames and addresses redacted.
 
