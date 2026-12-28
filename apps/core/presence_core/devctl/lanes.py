@@ -5,6 +5,7 @@ conflict: a run that waits needlessly is cheaper than two workers that collide.
 """
 
 import glob
+import posixpath
 import re
 import subprocess
 from collections.abc import Iterable, Sequence
@@ -16,7 +17,7 @@ from typing import Any
 from django.db import connections, transaction
 
 from presence_core.devctl import git
-from presence_core.devctl.contracts import State
+from presence_core.devctl.contracts import LEASED_STATES, State
 from presence_core.devctl.models import DevelopmentRun, TaskLease
 
 LEASE_LANE_LOCK_NAME = "presence_devctl_lease_lanes"
@@ -108,17 +109,52 @@ def paths_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> bool:
 
 
 def discover_migration_globs(repo: Path | None, commit: str | None) -> tuple[str, ...]:
-    """The known migration directories, plus every `migrations` directory in the tree at `commit`.
+    """The known migration directories, plus every `migrations` directory (or symlink target) in `commit`.
 
-    Raises GitError if the tree cannot be read: guessing would silently drop a migration directory from the lane.
+    Raises GitError if the tree cannot be read or contains an unsafe or chained `migrations` symlink:
+    guessing would silently drop a migration directory from the lane.
     """
     found: set[str] = set()
     if repo is not None and commit:
-        names = git.run(repo, "ls-tree", "-r", "-z", "--name-only", commit).decode(errors="replace").split("\0")
-        for name in names:
+        entries = git.run(repo, "ls-tree", "-r", "-z", commit).split(b"\0")
+        symlinks: dict[str, str] = {}
+        migration_symlinks: list[tuple[str, str]] = []
+        for entry in entries:
+            if not entry or b"\t" not in entry:
+                continue
+            meta, raw_name = entry.split(b"\t", 1)
+            parts = meta.decode("ascii", errors="replace").split()
+            if len(parts) < 3:
+                continue
+            mode, sha = parts[0], parts[2]
+            name = raw_name.decode("utf-8", errors="surrogateescape")
+            norm_name = name.replace("\\", "/")
+            segments = [s for s in norm_name.lower().split("/") if s not in ("", ".")]
+            if mode == "120000":
+                symlinks[norm_name] = sha
+                if "migrations" in segments:
+                    migration_symlinks.append((norm_name, sha))
+                continue
             parents = name.split("/")[:-1]
             if "migrations" in parents:
                 found.add(glob.escape("/".join(parents[: parents.index("migrations") + 1])) + "/*")
+        for norm_name, sha in migration_symlinks:
+            target = git.run(repo, "cat-file", "-p", sha).decode("utf-8", errors="surrogateescape").strip()
+            if not target or target.startswith("/"):
+                raise git.GitError(f"unsafe migration symlink target: {norm_name}")
+            base_dir = posixpath.dirname(norm_name)
+            resolved = posixpath.normpath(posixpath.join(base_dir, target) if base_dir else target)
+            if resolved in ("", ".", "..") or resolved.startswith("../"):
+                raise git.GitError(f"migration symlink escapes repo: {norm_name}")
+            # Reject chained symlinks (target itself or any parent prefix is another symlink).
+            prefix_parts = resolved.split("/")
+            for idx in range(1, len(prefix_parts) + 1):
+                if "/".join(prefix_parts[:idx]) in symlinks:
+                    raise git.GitError(f"chained migration symlink not allowed: {norm_name}")
+            found.add(glob.escape(norm_name))
+            found.add(glob.escape(norm_name) + "/*")
+            found.add(glob.escape(resolved))
+            found.add(glob.escape(resolved) + "/*")
     return tuple(dict.fromkeys((*DEFAULT_MIGRATION_GLOBS, *sorted(found))))
 
 
@@ -132,7 +168,8 @@ def _discover_all(repo: Path | None, commits: Iterable[str | None]) -> tuple[str
 def is_migration_path(path: str) -> bool:
     """True if a change to this file can alter the database schema."""
     name = path.replace("\\", "/").lower()
-    return "migrations" in name.split("/")[:-1] or name.startswith("infra/postgres/") or name.endswith(".sql")
+    segments = [segment for segment in name.split("/") if segment not in ("", ".")]
+    return "migrations" in segments or name.startswith("infra/postgres/") or name.endswith(".sql")
 
 
 def _names_migration(pattern: str) -> bool:
@@ -177,8 +214,9 @@ def undeclared_migration_files(
 
     Raises LaneConflict if the migration directories at `commit` cannot be read.
     """
-    touched = [f for f in changed_files if is_migration_path(f)]
-    if not touched or migration_lanes(allowed_paths, migration_globs=_discover_all(repo, [commit])):
+    globs = _discover_all(repo, [commit]) if repo is not None and commit else DEFAULT_MIGRATION_GLOBS
+    touched = [f for f in changed_files if is_migration_path(f) or any(git.matches(f, [g]) for g in globs)]
+    if not touched or migration_lanes(allowed_paths, migration_globs=globs):
         return []
     return touched
 
@@ -235,6 +273,29 @@ def _require_merged(run: DevelopmentRun, other: DevelopmentRun, lane: str, repo:
         raise unmerged
 
 
+def check_migration_base(
+    run: DevelopmentRun, repo: Path | None, *, migration_globs: Sequence[str] | None = None
+) -> None:
+    """Reject a migration run pinned before any migration change now present on its base ref."""
+    if repo is None:
+        raise LaneConflict("waiting:migration_base_check_failed")
+    globs = (
+        tuple(migration_globs) if migration_globs is not None else _discover_all(repo, [run.start_commit, run.base_ref])
+    )
+    if not migration_lanes(run.allowed_paths, migration_globs=globs):
+        return
+    try:
+        changed = git.run(repo, "diff", "--name-only", "--no-renames", "-z", f"{run.start_commit}..{run.base_ref}")
+    except git.GitError as e:
+        raise LaneConflict("waiting:migration_base_check_failed") from e
+    for raw_path in changed.split(b"\0"):
+        if not raw_path:
+            continue
+        path = raw_path.decode("utf-8", errors="surrogateescape")
+        if is_migration_path(path) or any(git.matches(path, [g]) for g in globs):
+            raise StaleMigrationBase("migration_base_stale")
+
+
 def check_and_lock_lanes(run: DevelopmentRun, *, repo: Path | None = None) -> None:
     """Raise LaneConflict if another run blocks this one, or StaleMigrationBase if it must be submitted again.
 
@@ -247,29 +308,46 @@ def check_and_lock_lanes(run: DevelopmentRun, *, repo: Path | None = None) -> No
     with connection.cursor() as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [LEASE_LANE_LOCK_NAME])
     run = DevelopmentRun.objects.get(id=run.id)  # the stored row decides, not the caller's copy
+    # Preserve lease_held when the row exists; state-only holders below cover missing rows.
+    if TaskLease.objects.filter(task_id=run.task_id, released_at__isnull=True).exists():
+        raise LaneConflict("lease_held")
     # An expired lease still blocks: its worker may be alive until recovery releases it. Leases on the same task
-    # (this run's own included) are left to the one_active_lease index, which reports them as lease_held.
+    # are handled above by the one-active-lease guard.
     leases = TaskLease.objects.filter(released_at__isnull=True).exclude(task_id=run.task_id).select_related("run")
     # Read in this order: a run that pauses or finishes meanwhile only moves to a later list, so none is missed.
-    active = [lease.run for lease in leases]
+    active_by_id = {str(lease.run_id): lease.run for lease in leases}
     peers = DevelopmentRun.objects.exclude(id=run.id).order_by("id")
-    # A BLOCKED run that never created a workspace (e.g. migration_base_stale or spec_changed) holds no schema work.
+    # A run in a leased state still owns its lane even when a failed takeover lost or released its lease row.
+    for holder in peers.filter(state__in=LEASED_STATES):
+        active_by_id[str(holder.id)] = holder
+    active = list(active_by_id.values())
+    # Recovery and requeue leave the workspace in place. It remains a holder; stale-base blocks are exempt.
     paused = [
         r
-        for r in peers.filter(state__in=RESUMABLE_STATES).exclude(task_id=run.task_id)
-        if r.state != State.BLOCKED or bool(r.workspace_path)
+        for r in peers
+        if bool(r.workspace_path)
+        and (r.state == State.READY or (r.state in RESUMABLE_STATES and r.task_id != run.task_id))
+        and not r.state_reason.startswith("migration_base_stale")
     ]
     # shortcut: STAGING_READY runs are not checked; include them when R0-010 adds the promotion that creates them.
     candidates = list(peers.filter(state=State.MERGE_CANDIDATE))
     globs = _discover_all(repo, sorted({r.start_commit for r in (run, *active, *paused, *candidates)}))
+    my_lanes = migration_lanes(run.allowed_paths, migration_globs=globs)
     reason = find_lease_conflict(
         run.id, run.allowed_paths, [(other.id, other.allowed_paths) for other in active], migration_globs=globs
     )
     if reason:
         raise LaneConflict(reason)
-    my_lanes = migration_lanes(run.allowed_paths, migration_globs=globs)
     for other in (*paused, *candidates):
         for lane in sorted(my_lanes & migration_lanes(other.allowed_paths, migration_globs=globs)):
+            if (
+                other.state == State.READY
+                and bool(run.workspace_path)
+                and (other.created_at, other.id) > (run.created_at, run.id)
+            ):
+                continue
             if other.state != State.MERGE_CANDIDATE:
                 raise LaneConflict(f"waiting:migration_lane:{lane}:{other.id}")
             _require_merged(run, other, lane, repo)
+    if my_lanes:
+        check_migration_base(run, repo, migration_globs=globs)

@@ -731,6 +731,13 @@ class Controller:
 
     def integrate_candidate(self, run: DevelopmentRun) -> None:
         """Commit the verified change on a candidate branch. Merging it stays a reviewed pull request."""
+        from presence_core.devctl import lanes
+
+        try:
+            lanes.check_migration_base(run, self.config.repo)
+        except (lanes.StaleMigrationBase, lanes.LaneConflict) as blocked:
+            self._move(run, State.CONFLICT, blocked.reason)
+            return
         _, _, verify = self._paths(run)
         branch = f"dev/{run.task_id}-{str(run.id)[:8]}"
         message = f"feat({run.task_id}): development run {run.id}\n\nSpec sha256 {run.spec_sha256}."

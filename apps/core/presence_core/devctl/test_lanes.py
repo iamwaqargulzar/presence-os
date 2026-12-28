@@ -143,6 +143,8 @@ class LaneTests(SimpleTestCase):
     def test_is_migration_path(self) -> None:
         for path, expected in (
             ("shop/migrations/0001.py", True),
+            ("shop/migrations", True),
+            ("./shop//migrations/", True),
             ("shop\\Migrations\\0001.py", True),
             ("infra/postgres/roles.sh", True),
             ("db/seed.SQL", True),
@@ -195,10 +197,25 @@ class DiscoveryTests(FixtureMixin):
         new = ["shop/models.py", "shop/migrations/0001.py", "shop/seed.sql"]
         self.assertEqual(undeclared(new, ["shop/*"]), new[1:])
         self.assertEqual(undeclared(new, ["shop/*", "shop/migrations/*"]), [])
-        self.assertEqual(undeclared(["shop/models.py"], ["shop/*"], "0" * 40), [])  # nothing to serialize
-        with self.assertRaises(lanes.LaneConflict) as caught:
-            undeclared(new, ["shop/*"], "0" * 40)
-        self.assertEqual(caught.exception.reason, "waiting:migration_discovery_failed")
+        before = git.rev_parse(self.repo, "main")
+        # Worker adds a symlink `shop/migrations -> schema` not present on the base commit -> caught as undeclared.
+        self.assertEqual(
+            undeclared(["shop/migrations", "shop/schema/0001_initial.py"], ["shop/*"], commit=before),
+            ["shop/migrations"],
+        )
+        # Once `shop/migrations -> schema` is on the base commit, `shop/*` claims the lane;
+        # unrelated paths still catch `shop/schema/*`.
+        (self.repo / "shop/schema").mkdir(parents=True, exist_ok=True)
+        (self.repo / "shop/schema/0001_initial.py").write_text("# fixture\n")
+        (self.repo / "shop/migrations").symlink_to("schema", target_is_directory=True)
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "symlink migration", env=FIXTURE_ENV)
+        self.assertEqual(undeclared(["shop/migrations", "shop/schema/0001_initial.py"], ["shop/*"]), [])
+        self.assertEqual(undeclared(["shop/schema/0001_initial.py"], ["docs/*"]), ["shop/schema/0001_initial.py"])
+        for sample in (["shop/models.py"], new):
+            with self.subTest(sample=sample), self.assertRaises(lanes.LaneConflict) as caught:
+                undeclared(sample, ["shop/*"], "0" * 40)
+            self.assertEqual(caught.exception.reason, "waiting:migration_discovery_failed")
 
     def test_is_ancestor_never_guesses(self) -> None:
         old = git.rev_parse(self.repo, "main")
@@ -248,7 +265,10 @@ class LeaseLaneTests(FixtureMixin):
         for model in (DevelopmentEvent, UsageRecord, TaskLease):
             model.objects.using(OWNER).filter(run_id__in=ids).delete()
         DevelopmentRun.objects.using(OWNER).filter(id__in=ids).delete()
-        super().tearDown()
+        try:
+            super().tearDown()
+        finally:
+            connections.close_all()
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -318,6 +338,131 @@ class LeaseLaneTests(FixtureMixin):
         migration.parent.mkdir(parents=True)
         migration.write_text("# fixture\n")
         self.assertEqual(ctl.run_until_settled(fresh.id, timeout=60), State.MERGE_CANDIDATE)
+
+    def _commit_human_migration(self) -> None:
+        path = self.repo / "shop/migrations/0009_owner.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# owner migration\n")
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "human migration", env=FIXTURE_ENV)
+
+    def test_human_migration_after_pin_blocks_lane_claim(self) -> None:
+        run = self.submit("R9-001", [IDENTITY_MIGRATIONS])
+        self._commit_human_migration()
+        ctl = dc.Controller(self.config)
+        self.assertEqual(ctl.step(run.id), State.READY)
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        self.assert_state(run, State.BLOCKED, "migration_base_stale")
+        self.assertFalse(TaskLease.objects.filter(run=run).exists())
+
+    def test_human_migration_during_worker_is_checked_before_candidate(self) -> None:
+        run = self.submit("R9-001", [IDENTITY_MIGRATIONS])
+        ctl = dc.Controller(self.config)
+        self.lease(ctl, run)
+        for state in (
+            State.WORKSPACE_READY,
+            State.WORKER_RUNNING,
+            State.VERIFYING,
+            State.REVIEWING,
+            State.INTEGRATING,
+        ):
+            run.refresh_from_db()
+            ctl._move(run, state)
+        self._commit_human_migration()
+        with (
+            mock.patch.object(ctl, "_paths", return_value=(self.repo, self.repo, self.repo)),
+            mock.patch.object(git, "commit_candidate") as commit_candidate,
+        ):
+            self.assertEqual(ctl.step(run.id), State.CONFLICT)
+        commit_candidate.assert_not_called()
+        self.assert_state(run, State.CONFLICT, "migration_base_stale")
+        self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+
+    def test_integration_git_failure_moves_to_conflict_and_releases_lease(self) -> None:
+        run = self.submit("R9-001", [IDENTITY_MIGRATIONS])
+        ctl = dc.Controller(self.config)
+        self.lease(ctl, run)
+        for state in (
+            State.WORKSPACE_READY,
+            State.WORKER_RUNNING,
+            State.VERIFYING,
+            State.REVIEWING,
+            State.INTEGRATING,
+        ):
+            run.refresh_from_db()
+            ctl._move(run, state)
+        unreadable = lanes.LaneConflict("waiting:migration_base_check_failed")
+        with mock.patch.object(lanes, "check_migration_base", side_effect=unreadable):
+            self.assertEqual(ctl.run_until_settled(run.id, timeout=5), State.CONFLICT)
+        self.assert_state(run, State.CONFLICT, "waiting:migration_base_check_failed")
+        self.assertFalse(TaskLease.objects.filter(run=run, released_at__isnull=True).exists())
+
+    def test_chained_migration_symlink_fails_closed(self) -> None:
+        (self.repo / "shop/schema").mkdir(parents=True, exist_ok=True)
+        (self.repo / "shop/schema/0001_init.py").write_text("# init\n")
+        (self.repo / "shop/link").symlink_to("schema")
+        (self.repo / "shop/migrations").symlink_to("link")
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "chained symlinked migrations", env=FIXTURE_ENV)
+        head = git.rev_parse(self.repo, "main")
+        with self.assertRaises(git.GitError):
+            lanes.discover_migration_globs(self.repo, head)
+
+    def test_preexisting_symlink_migration_dir_claims_lane_and_blocks_external_edit(self) -> None:
+        (self.repo / "shop/schema").mkdir(parents=True, exist_ok=True)
+        (self.repo / "shop/schema/0001_init.py").write_text("# init\n")
+        (self.repo / "shop/migrations").symlink_to("schema")
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "symlinked migrations", env=FIXTURE_ENV)
+        head = git.rev_parse(self.repo, "main")
+        globs = lanes.discover_migration_globs(self.repo, head)
+        self.assertIn("shop/schema/*", globs)
+        self.assertEqual(
+            lanes.migration_lanes(["shop/schema/*"], migration_globs=globs), frozenset({lanes.SCHEMA_LANE})
+        )
+        # A run that did NOT claim the lane still gets caught if it edits through the symlink target.
+        self.assertEqual(
+            lanes.undeclared_migration_files(["shop/schema/0002.py"], ["docs/*"], repo=self.repo, commit=head),
+            ["shop/schema/0002.py"],
+        )
+        # External commit modifying shop/schema/0002.py makes a pinned migration run stale.
+        run = self.submit("R9-001", ["shop/schema/*"])
+        (self.repo / "shop/schema/0002.py").write_text("# external\n")
+        git.run(self.repo, "add", "--all")
+        git.run(self.repo, "commit", "-q", "-m", "external schema edit", env=FIXTURE_ENV)
+        ctl = dc.Controller(self.config)
+        self.assertEqual(ctl.step(run.id), State.READY)
+        self.assertEqual(ctl.step(run.id), State.BLOCKED)
+        self.assert_state(run, State.BLOCKED, "migration_base_stale")
+
+    def test_recovered_ready_workspace_keeps_lane_oldest_first_and_blocks_older_fresh_run(self) -> None:
+        older_fresh, newer_recovered = self.pair([IDENTITY_MIGRATIONS], [CORE_MIGRATIONS])
+        DevelopmentRun.objects.filter(id=older_fresh.id).update(state=State.READY, workspace_path="")
+        DevelopmentRun.objects.filter(id=newer_recovered.id).update(state=State.READY, workspace_path="newer-workspace")
+        ctl = dc.Controller(self.config)
+        # An older fresh READY run with NO workspace must NOT steal the lane from a newer recovered workspace.
+        with self.assertRaises(lanes.LaneConflict) as caught:
+            ctl.acquire_lease(older_fresh)
+        self.assertEqual(caught.exception.reason, f"waiting:migration_lane:schema:public:{newer_recovered.id}")
+        # When BOTH READY runs have workspaces, the older one wins deterministically.
+        DevelopmentRun.objects.filter(id=older_fresh.id).update(workspace_path="older-workspace")
+        with self.assertRaises(lanes.LaneConflict) as caught:
+            ctl.acquire_lease(newer_recovered)
+        self.assertEqual(caught.exception.reason, f"waiting:migration_lane:schema:public:{older_fresh.id}")
+        ctl.acquire_lease(older_fresh)
+
+    def test_leased_state_without_lease_row_still_holds_lane(self) -> None:
+        first, second = self.pair([CORE_MIGRATIONS], [IDENTITY_MIGRATIONS])
+        ctl = dc.Controller(self.config)
+        self.assertEqual(ctl.step(first.id), State.READY)
+        self.assertEqual(ctl.step(first.id), State.LEASED)
+        for state in (State.WORKSPACE_READY, State.WORKER_RUNNING, State.VERIFYING):
+            first.refresh_from_db()
+            ctl._move(first, state)
+        TaskLease.objects.using(OWNER).filter(run=first).delete()
+        with self.assertRaises(lanes.LaneConflict) as caught:
+            ctl.acquire_lease(second)
+        self.assertEqual(caught.exception.reason, f"waiting:migration_lane:schema:public:{first.id}")
 
     def test_paused_migration_run_keeps_the_lane(self) -> None:
         first, second = self.pair(["calc.py", CORE_MIGRATIONS], [IDENTITY_MIGRATIONS])
@@ -456,6 +601,7 @@ class LeaseLaneTests(FixtureMixin):
         ctl = dc.Controller(self.config)
         self.assertEqual(ctl.run_until_settled(first.id), State.MERGE_CANDIDATE)
         self.merge(first)
+        DevelopmentRun.objects.filter(id=stale.id).update(workspace_path="stale-migration-workspace")
         self.assertEqual(ctl.step(stale.id), State.READY)
         self.assertEqual(ctl.step(stale.id), State.BLOCKED)
         self.assert_state(stale, State.BLOCKED, f"migration_base_stale:{first.id}")
@@ -500,7 +646,7 @@ class LeaseLaneTests(FixtureMixin):
                     t1_locked.set()
                     release_t1.wait(30)
             finally:
-                connections["default"].close()
+                connections.close_all()
 
         def attempt() -> str:
             try:
@@ -510,7 +656,7 @@ class LeaseLaneTests(FixtureMixin):
                 return conflict.reason
             finally:
                 t2_done.set()
-                connections["default"].close()
+                connections.close_all()
 
         def lock_waiters() -> int:
             with connections["default"].cursor() as cursor:
@@ -553,7 +699,7 @@ class LeaseLaneTests(FixtureMixin):
             except lanes.LaneConflict as conflict:
                 return conflict.reason
             finally:
-                connections["default"].close()
+                connections.close_all()
 
         with mock.patch.object(lanes, "find_lease_conflict", slow_check), ThreadPoolExecutor(2) as pool:
             results = list(pool.map(attempt, runs))
