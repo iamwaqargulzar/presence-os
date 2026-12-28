@@ -2206,7 +2206,7 @@ class ControllerTests(FixtureMixin):
         self.assertEqual(ctl.step(run.id), State.BLOCKED)
         run.refresh_from_db()
         self.assertEqual(run.state_reason, "execution_profile_unavailable_or_changed")
-        profile.revision, profile.status = original_revision, original_status
+        profile.revision, profile.status, profile.reasoning = original_revision, original_status, original_reasoning
         profile.save(using=OWNER, force_insert=True)
 
     def test_failed_takeover_expires_only_its_own_lease(self) -> None:
